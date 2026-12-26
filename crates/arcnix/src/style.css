@@ -3833,6 +3833,10 @@ button,
 .terminal-agent-proposal { padding: 8px 10px; border: 1px solid var(--accent); border-radius: 6px; }
 .terminal-agent-proposal-title { display: flex; align-items: center; gap: 8px; }
 .terminal-agent-badge { padding: 0 6px; border-radius: 4px; background: var(--accent-bg); font-size: var(--font-small); }
+.octoscode-program, .octoscode-facts { user-select: text; overflow-wrap: anywhere; }
+.octoscode-problem { color: var(--danger); line-height: 1.6; }
+.octoscode-facts { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid var(--line); border-radius: 6px; font-size: var(--font-label); line-height: 1.6; }
+.octoscode-command { overflow-wrap: anywhere; }
 .terminal-body { display: flex; flex: 1; min-height: 0; min-width: 0; }
 .terminal-body > .terminal-surface { flex: 1; }
 .terminal-commands { display: flex; flex-direction: column; gap: 8px; width: 300px; min-width: 220px; max-width: 45%; padding: 10px; border-left: 1px solid var(--line); background: var(--surface); overflow: hidden; }

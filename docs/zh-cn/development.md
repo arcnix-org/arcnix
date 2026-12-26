@@ -289,6 +289,27 @@ Arcnix 没有为 Copilot 提供花费限额，因为固定版本的运行时（O
 
 `copilot_runtime_integration.rs` 中的 `a_spending_limit_stops_a_turn_without_a_word` 使用真实运行时检查上述行为。如果它在新版本上失败，就值得重新考虑花费限额。Arcnix 需要 Octos 提供：通过 stdio 读取和设置限额及余额，以及达到限额时的事件。
 
+### 在服务器上使用 Octoscode（M3a）
+
+`octoscode` 功能会在已连接的 Linux 或 macOS 服务器的终端中添加 **Octoscode** 按钮。所有发布版本均关闭此功能。它不属于 Copilot：任何 Copilot 功能都不会启用它，它也不会启用任何 Copilot 功能。
+
+Octoscode 是一个带终端界面的独立编程代理。Arcnix 只负责查找并打开它：
+
+| | Copilot | 服务器上的 Octoscode |
+| --- | --- | --- |
+| 运行位置 | 此计算机 | 服务器，使用当前登录的账号 |
+| 执行操作前询问 | 由 Arcnix 对每条命令和每次编辑询问 | 由 Octoscode 按自己的 `/permissions` 询问；Full Access 不询问 |
+| 脱敏、活动记录 | 有 | 无 |
+| 服务商密钥 | 此计算机的凭据存储 | 在 Octoscode 中输入，保存在服务器上 |
+| 关闭后 | 随 Arcnix 停止 | 其 Octos 服务器继续在后台运行 |
+
+- **查找。**查找功能（`software/octoscode.rs`）先通过账号的登录 shell 查找 `octoscode` 和 `octos`，再查看常用安装文件夹。它只查找路径：不运行找到的任何程序，也不更改任何内容。
+- **检查版本。**对话框中的**检查版本**会对所显示的确切路径各运行一次 `--version`。这不会自动发生，打开 Octoscode 也不需要它。只有检查之后才能知道 Octos 是否过旧。
+- **打开。**对话框显示账号、是否为 root、版本和路径、可选的文件夹以及确切的命令。**在终端中打开**会将该命令输入新标签页，只有用户自己按 Enter 键才会执行。
+- **不下载。**Octoscode 找不到 Octos 服务器时会下载并运行一个。该命令设置了 `OCTOSCODE_NO_AUTO_INSTALL=1`，因此它会报错并停止。对话框会在打开前说明这一点。
+- **不发送凭据。**Arcnix 只发送这条命令：不发送密钥、服务商设置或此计算机的环境变量。
+- **后台服务器。**Octos 2.0.3 以 `octos serve --shared` 运行，监听 127.0.0.1，并在终端关闭后继续运行。结束 `octos` 进程即可停止它。
+
 ### 在这台电脑上使用 Copilot（M3b）
 
 `copilot-local` 功能让 Copilot 可以从本地桌面读取运行 Arcnix 的这台电脑。适用于 Apple 芯片的 macOS 发布版本包含它。其他功能不会启用它，并且需要 `copilot-preview`：
@@ -486,7 +507,7 @@ Terminal 标签栏右侧的“＋”直接新建标签。终端区域右键打�
 
 Ctrl+C 在有选中文字时复制，否则向远程程序发送中断；Ctrl+Shift+C 复制，Ctrl+Shift+V 粘贴。清空仅清除当前显示；关闭终端不影响文件管理与全局 SSH 连接，断开服务器会同时关闭终端并清理显示。
 
-终端通过内置 SSH 库申请 `xterm-256color` PTY，复用当前连接的认证信息与已核对的主机指纹建立独立传输连接，因此不会被文件上传下载阻塞。认证信息仅保留在当前连接的进程内存中，断开后清理，不写入配置；终端输入输出不写入应用操作日志。远程 OSC 52 剪贴板写入及链接激活已禁用。
+终端通过内置 SSH 库申请 `xterm-256color` PTY，复用当前连接的认证信息与已核对的主机指纹建立独立传输连接，因此不会被文件上传下载阻塞。认证信息仅保留在当前连接的进程内存中，断开后清理，不写入配置；终端输入输出不写入应用操作日志。远程 OSC 52 剪贴板写入及链接激活已禁用。程序询问文字或背景颜色（OSC 10 和 11）时，由会话自己的线程（`terminal_colors.rs`）回答，而不是由 xterm.js 回答：经过页面的回答可能在程序停止等待之后才到达（Octoscode 0.3.1 只等待 100 毫秒），程序会把它当作键盘输入。已回答的询问会从输出中移除，因此只有一个回答。其他询问仍由 xterm.js 回答；一旦程序自行设置了其中任一颜色，两种颜色的询问也都由它回答。输入从不被过滤。如果连接本身比程序的等待时间更慢，回答仍会迟到，任何终端都是如此。
 
 终端的命令面板（`terminal_commands.rs`）与右键菜单使用同一个暂存粘贴输入命令。「在终端中运行」会设置粘贴的 `submit` 标志，`terminal.js` 在粘贴文本之后排入回车，因此 shell 先收到命令再收到回车。已保存命令与「脚本」中一样是 `sh -c` 脚本，因此以 `sh -c '…'` 的形式输入，不会关闭或改变交互式 shell。管理员命令会加 `sudo`，SSH 账号为 root 或 Windows 上的 Git Bash 标签页除外。多行脚本或包含 `!`（csh 在引号内也会展开它）或 `\`（fish 单引号内的转义字符）的脚本以 `sh -c 's=<base64>; c=$(… | base64 -d) && … ; eval "$c"'` 的形式输入（脚本会先 unset `s` 和 `c`，解码失败时以状态 1 退出），因此在 bash、zsh、fish、csh 和 tcsh 中都是同样解析的一行，其中的命令仍从终端读取输入；macOS 13 之前的版本改用 `base64 -D`。输入形式超过 4000 字节的命令需在「脚本」中运行，因为没有行编辑器的 shell（如 dash）每行最多读取 4095 字节。cmd、PowerShell、Nushell、Elvish 和 xonsh 标签页中不提供快捷命令，Git Bash 标签页中提供。多行历史命令只能运行，因为在不支持括号粘贴的 shell 中输入它会运行前面的行。历史由 `arcnix-core::shell_history` 按需读取：SSH 上登录 shell 只运行 `exec /bin/sh -s`，由它从标准输入读取脚本，因此 fish 和 csh 账号同样可用；Windows 服务器会提示不支持，读取失败会显示为错误而不是空历史。脚本按写入时间从新到旧（`ls -tL`）输出 `~/.bash_history`、`~/.zsh_history`、`~/.zhistory`、`~/.histfile` 和 fish 的 `fish_history` 各自最后 256 KiB，每个文件前有一行带随机部分的标记（20 秒限时，输出最多约 1.3 MiB）。本机桌面读取相同的文件以及 PSReadLine 的 `ConsoleHost_history.txt`。从中间开始读取的文件会丢弃第一行不完整的内容。会解析 bash 的 `#<秒数>` 行、zsh 扩展历史前缀、续行、zsh 的 metafied 字节，以及 fish 的 `\n`/`\\` 转义。结果按文件从新到旧排列，去重并去掉含控制字符或超过 8 KiB 的条目，最多 1000 条，只保存在当前会话的终端状态中。
 

@@ -71,6 +71,17 @@ Behind the `copilot-local` feature, which is off by default and in every release
 - On macOS ARM64: 905 core tests, 339 desktop tests without the feature and 343 with it, the runtime, command, edit and read integration suites, and the panel tests with the real runtime.
 - Not tested: the panel in the running app on a real desktop. WSL is not part of this step.
 
+## Octoscode on a Server, M3a (2026-12-23)
+
+**Automated checks** on macOS ARM64, all passed: 894 core tests, 350 desktop tests in each of six feature sets, the search and the command over real SSH to the Ubuntu 24.04 VM, and the unchanged Copilot suites.
+
+- **By hand in that VM,** with the published Octoscode 0.3.1 and Octos 2.0.3 and no provider key: the exact command opened Octoscode's first setup screen in a terminal. Without Octos it stopped with a clear error and downloaded nothing.
+- **Found there:** the Octos server Octoscode starts was still running almost seven minutes after the terminal was closed. The dialog says so.
+- **Changed after the owner's review:** finding Octoscode only finds paths. A test with programs that note every run shows that the search runs none of them, and that **Check versions** runs each one once, at the path shown and with `--version` only.
+- **Fixed after the owner's acceptance test:** at startup Octoscode put `10;rgb:…11;rgb:…` into its composer when the terminal's answer to its colour question came late. Arcnix now answers as soon as the question arrives (see the Terminal section of development.md). A stand-in that waits 100 ms like Octoscode 0.3.1, with a page that answers after 400 ms, shows that text without the change and only what was typed with it.
+- **Accepted by the owner** on Ubuntu 24.04 ARM64 over real SSH with Octoscode 0.3.1: version detection, opening only after Enter, working directories, Copilot beside it, and the colour fix. The text no longer appears, typing is preserved, and the first setup screen starts cleanly.
+- Not tested: a real macOS server, and Octoscode with a provider key.
+
 ## Copilot Logs on More Servers, M2d (2026-12-23)
 
 Copilot can now read only the errors of a server's log, and the system logs of macOS and Windows servers, as Investigate can. Each read still asks first and shows the exact redacted lines.

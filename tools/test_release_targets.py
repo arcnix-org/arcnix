@@ -12,7 +12,7 @@ import release_targets
 
 ROOT = Path(__file__).resolve().parents[1]
 READ_ONLY = {"copilot-preview", "copilot-local", "copilot-key-relay"}
-CHANGES = {"copilot-tasks", "copilot-commands", "copilot-edits", "copilot-local-commands"}
+CHANGES = {"copilot-tasks", "copilot-commands", "copilot-edits", "copilot-local-commands", "octoscode"}
 
 
 class ReleaseFeatures(unittest.TestCase):
@@ -77,6 +77,7 @@ class Packager(unittest.TestCase):
             ("macos-arm64", []), ("macos-arm64", released[1:]),
             ("macos-arm64", sorted([*released, "copilot-commands"])),
             ("macos-arm64", [*released, "test-support"]),
+            ("macos-arm64", sorted([*released, "octoscode"])),
             ("macos-amd64", released), ("windows-amd64", ["copilot-preview"]),
         ]:
             with self.subTest(platform=platform, built=built), self.assertRaises(SystemExit):

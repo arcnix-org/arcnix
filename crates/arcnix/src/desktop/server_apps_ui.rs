@@ -669,6 +669,9 @@ impl State {
             Ok(false) => return Ok(SessionFollowUp::None),
             Err(remaining) => *remaining,
         };
+        let Some(result) = octoscode_ui::apply(&mut session, serial, result) else {
+            return Ok(SessionFollowUp::None);
+        };
         let Some(result) = compose_ui::apply(&mut session, serial, result) else {
             return Ok(SessionFollowUp::None);
         };

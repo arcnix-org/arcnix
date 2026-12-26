@@ -72,6 +72,7 @@ pub(crate) fn build_features() -> Vec<&'static str> {
         ),
         ("copilot-preview", COPILOT_PREVIEW),
         ("copilot-tasks", COPILOT_TASKS),
+        ("octoscode", cfg!(feature = "octoscode")),
         (
             "test-support",
             arcnix_core::automation::copilot::TEST_SUPPORT,
@@ -112,6 +113,7 @@ mod tests {
                 ("copilot-local", "[]"),
                 ("copilot-key-relay", "[]"),
                 ("copilot-local-commands", "[]"),
+                ("octoscode", "[]"),
             ]
         );
     }

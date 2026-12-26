@@ -46,6 +46,9 @@ copilot-key-relay = []
 # copilot-local, never reaches WSL, and always keeps the provider's key behind the relay. Off in every
 # release.
 copilot-local-commands = []
+# Offers Octoscode in a connected server's terminal (Octos M3a). It is not part of the copilot: no
+# gate above turns it on, and it turns none of them on. Off in every release until it is accepted.
+octoscode = []
 
 [dependencies]
 portable-pty.workspace = true
