@@ -787,45 +787,42 @@ impl Transcript {
                 while let Some((_, after)) = ends.next_if(|&(next, _)| next > i) {
                     stops.insert(after - 1);
                 }
-                if !stops.is_empty()
-                    && matches!(
-                        current.items[i],
-                        Item::Tool { .. }
-                            | Item::Command { .. }
-                            | Item::Run { .. }
-                            | Item::Task { .. }
-                    )
-                    && !links.durable.contains_key(&i)
+                if stops.is_empty() {
+                    continue;
+                }
+                let floor = links.earliest[i];
+                let stop = stops.range(floor..).next().copied();
+                if let Some(j) = stop {
+                    upper.insert(i, j);
+                }
+                if links.durable.contains_key(&i)
+                    || matches!(current.items[i], Item::Ended { .. } | Item::Notice(_))
                 {
-                    // A concurrent completion preceding an already matched
-                    // row cannot move the live call back across that row.
-                    let before = stops
-                        .range(links.earliest[i]..)
-                        .next()
-                        .map_or(links.earliest[i], |stop| stop + 1);
-                    links.insert_at.insert(i, before);
+                    continue;
                 }
-                if let Some(&stop) = stops.range(links.earliest[i]..).next() {
-                    upper.insert(i, stop);
-                    let before = call_replies
-                        .get(&stop)
-                        .copied()
-                        .filter(|&j| j >= links.earliest[i] && receipts.contains(&j))
-                        .unwrap_or(stop);
-                    // A concurrent tool can start before the earlier call
-                    // finishes. Bound text, not the order of those calls.
-                    if matches!(
-                        current.items[i],
-                        Item::Thinking { .. }
-                            | Item::Reply { .. }
-                            | Item::User { .. }
-                            | Item::Context { .. }
-                            | Item::Attached { .. }
-                    ) && !links.durable.contains_key(&i)
+                // If all future ends precede the cursor, unmatched rows
+                // still belong before the post-end answer. The cursor is
+                // then the only valid insertion point, including for steers.
+                let before = match stop {
+                    None => floor,
+                    Some(j)
+                        if matches!(
+                            current.items[i],
+                            Item::Tool { .. }
+                                | Item::Command { .. }
+                                | Item::Run { .. }
+                                | Item::Task { .. }
+                        ) =>
                     {
-                        links.insert_at.insert(i, before);
+                        j + 1
                     }
-                }
+                    Some(j) => call_replies
+                        .get(&j)
+                        .copied()
+                        .filter(|&reply| reply >= floor && receipts.contains(&reply))
+                        .unwrap_or(j),
+                };
+                links.insert_at.insert(i, before);
             }
             Self::align(&live, saved, &mut links.anchors, |i, j| {
                 matches!((&current.items[i], &self.items[j]),
@@ -998,7 +995,16 @@ impl Transcript {
                         // itself (including a partial match).
                         let mut prior = None;
                         let mut need_next = false;
+                        let mut interval = None;
                         for &i in &fragments {
+                            // End-only events leave no row. Their bounds still
+                            // separate independent intervals on both sides.
+                            let bounds = (links.earliest[i], upper.get(&i).copied());
+                            if interval != Some(bounds) {
+                                prior = None;
+                                need_next = false;
+                                interval = Some(bounds);
+                            }
                             let boundary = tool_limits.contains_key(&i);
                             if let Some(j) = links.anchors[i].take() {
                                 if boundary || need_next {
@@ -4605,6 +4611,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_unsaved_steer_precedes_the_answer_after_reverse_completions() {
+        let t = interrupted(
+            vec![
+                ("tool_start", json!({"tool_call_id":"c1","name":"later"})),
+                ("user_message", json!({"text":"Steer"})),
+                ("tool_end", json!({"tool_call_id":"c0","status":"ok"})),
+            ],
+            json!([
+                {"role":"assistant","thread_id":"T","tool_calls":[{"tool_call_id":"c0","tool_name":"known"},{"tool_call_id":"c1","tool_name":"later"}]},
+                {"role":"assistant","thread_id":"T","content":"Done"}
+            ]),
+        );
+        assert!(
+            matches!(t.items(),[Item::Tool{..},Item::Tool{..},Item::User{text,..},Item::Reply{..}] if text=="Steer")
+        );
+    }
+
+    #[test]
+    fn a_skipped_boundary_cannot_pin_text_beyond_an_independent_end() {
+        let t = interrupted(
+            vec![
+                (
+                    "assistant_delta",
+                    json!({"assistant_segment_id":"s1","text":"Starting"}),
+                ),
+                (
+                    "assistant_delta",
+                    json!({"assistant_segment_id":"s2","text":"Ready"}),
+                ),
+                ("tool_start", json!({"tool_call_id":"c1","name":"first"})),
+                ("reasoning_delta", json!({"text":"Checking logs"})),
+                ("tool_end", json!({"tool_call_id":"c2","status":"ok"})),
+                ("reasoning_delta", json!({"text":"logs"})),
+                (
+                    "assistant_delta",
+                    json!({"assistant_segment_id":"s3","text":"nginx"}),
+                ),
+            ],
+            json!([
+                {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs","content":"Starting"},
+                {"role":"assistant","thread_id":"T","content":"Ready","tool_calls":[{"tool_call_id":"c2","tool_name":"second"}]},
+                {"role":"assistant","thread_id":"T","content":"nginx","tool_calls":[{"tool_call_id":"c3","tool_name":"third"}]},
+                {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs","content":"nginx is running"}
+            ]),
+        );
+        assert_eq!(t.items().len(), 10);
+        assert!(
+            !t.items()
+                .iter()
+                .any(|row| matches!(row,Item::Thinking{text,..} if text=="logs"))
+        );
+    }
+
+    #[test]
     fn a_tie_after_two_missing_calls_prefers_the_last_even_across_a_tool_end() {
         for crossed in [false, true] {
             let mut live = Transcript {
