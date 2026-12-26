@@ -28,6 +28,10 @@ Your provider bills you for what Copilot sends. Arcnix cannot set a spending lim
 
 Conversations belong to one server and account, or to this Mac, and are never mixed. A changed host key or address starts new ones.
 
+## Switching providers
+
+Switching providers starts a new conversation. You can still read older conversations in History. If you choose **Continue with this provider** on an older conversation, your next message sends its entire history to the new provider, including earlier tool results and summaries. Choose **New conversation** to keep that history separate.
+
 ## What it keeps
 
 Conversations, and the results you allowed, stay on this Mac until you use **Settings → Copilot → Delete all copilot data**. That deletes them for all servers and keeps the runtime, your settings and your API key. A single conversation cannot be deleted. What was sent to your provider is subject to its terms.

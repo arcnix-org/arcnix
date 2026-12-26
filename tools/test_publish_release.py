@@ -73,6 +73,8 @@ class PublishTests(unittest.TestCase):
         self.assertEqual({(p["platform"], p["target"]) for p in rows},
                          {(t["platform"], t["target"]) for t in matrix()["include"]})
         for package in rows:
+            target = next(t for t in publish.TARGETS if t.platform == package["platform"])
+            self.assertEqual(package["features"], list(target.features))
             data = package["name"].encode()
             self.assertEqual(package["size"], len(data))
             self.assertEqual(package["sha256"], hashlib.sha256(data).hexdigest())
