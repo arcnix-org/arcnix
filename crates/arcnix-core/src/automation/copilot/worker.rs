@@ -222,7 +222,7 @@ struct Recovery {
     messages: HashMap<usize, String>,
     tool_ends: HashMap<(String, String), ReplayedEnd>,
     // A tool end without a visible start still separates reasoning blocks.
-    last_boundary: Option<usize>,
+    last_boundary: HashMap<String, usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -669,40 +669,67 @@ impl Transcript {
                     }
                 }
             }
-            // First reserve exact text within the established boundaries.
-            // When replay starts and stops mid-reply, only an interior
-            // fragment may survive. It cannot claim an identified row.
-            // Prefer a matching edge to an arbitrary substring when two
-            // different reasoning blocks contain part of the saved text.
-            enum Match {
-                Exact,
-                Edge,
-                Interior,
-            }
-            for pass in [Match::Exact, Match::Edge, Match::Interior] {
-                Self::align(&live, saved, &mut links.anchors, |i, j| {
-                    if j < links.earliest[i]
-                        || reserved.contains(&j)
-                        || recovery.messages.contains_key(&i)
-                    {
-                        return false;
+            // Exact text takes precedence over partial matches, but neither
+            // may cross a durable id or a tool boundary.
+            let text = |i: usize, j: usize| {
+                if j < links.earliest[i]
+                    || reserved.contains(&j)
+                    || recovery.messages.contains_key(&i)
+                {
+                    return None;
+                }
+                match (&current.items[i], &self.items[j]) {
+                    (Item::Thinking { text: a, .. }, Item::Thinking { text: b, .. }) => {
+                        Some((a, b, false))
                     }
-                    let (part, full, complete) = match (&current.items[i], &self.items[j]) {
-                        (Item::Thinking { text: a, .. }, Item::Thinking { text: b, .. }) => {
-                            (a, b, false)
-                        }
-                        (Item::Reply { text: a, done, .. }, Item::Reply { text: b, .. }) => {
-                            (a, b, *done)
-                        }
-                        _ => return false,
-                    };
-                    match pass {
-                        Match::Exact => part == full,
-                        _ if complete || part.trim().is_empty() => false,
-                        Match::Edge => full.starts_with(part) || full.ends_with(part),
-                        Match::Interior => full.contains(part),
+                    (Item::Reply { text: a, done, .. }, Item::Reply { text: b, .. }) => {
+                        Some((a, b, *done))
                     }
-                });
+                    _ => None,
+                }
+            };
+            Self::align(&live, saved, &mut links.anchors, |i, j| {
+                text(i, j).is_some_and(|(part, full, _)| part == full)
+            });
+            // Walk saved rows in order between anchors. Prefer an edge over
+            // an interior match only among fragments competing for *this*
+            // row. A later suffix cannot pull a tool past an earlier reply.
+            let (mut start, mut cursor) = (0, 0);
+            for boundary in 0..=live.len() {
+                let end = match live.get(boundary) {
+                    Some(&i) => {
+                        let Some(j) = links.anchors[i] else { continue };
+                        saved.partition_point(|&index| index < j)
+                    }
+                    None => saved.len(),
+                };
+                for &j in saved.iter().take(end).skip(cursor) {
+                    if start == boundary {
+                        break;
+                    }
+                    let mut candidate = None;
+                    for k in start..boundary {
+                        let Some((part, full, false)) = text(live[k], j) else {
+                            continue;
+                        };
+                        if part.trim().is_empty() {
+                            continue;
+                        }
+                        if full.starts_with(part) || full.ends_with(part) {
+                            candidate = Some(k);
+                            break;
+                        }
+                        if candidate.is_none() && full.contains(part) {
+                            candidate = Some(k);
+                        }
+                    }
+                    if let Some(k) = candidate {
+                        links.anchors[live[k]] = Some(j);
+                        start = k + 1;
+                    }
+                }
+                start = boundary + 1;
+                cursor = end + 1;
             }
         }
         links
@@ -894,7 +921,7 @@ impl Transcript {
             }
             Some("reasoning_delta") => {
                 let part = text("text").unwrap_or_default();
-                let split = matches!(&self.hydration, Hydration::Failed(r) if r.last_boundary == Some(start));
+                let split = matches!(&self.hydration, Hydration::Failed(r) if r.last_boundary.get(turn_id) == Some(&start));
                 match self.items.last_mut() {
                     Some(Item::Thinking { turn_id: t, text }) if t == turn_id && !split => {
                         text.push_str(&part);
@@ -936,7 +963,7 @@ impl Transcript {
                     *ended = Some(status);
                     *duration_ms = duration;
                 } else if let Hydration::Failed(recovery) = &mut self.hydration {
-                    recovery.last_boundary = Some(start);
+                    recovery.last_boundary.insert(turn_id.to_owned(), start);
                     recovery
                         .tool_ends
                         .entry((turn_id.to_owned(), id))
@@ -3073,6 +3100,72 @@ mod tests {
             Item::Thinking {text:b,..}, Item::Tool {tool_call_id:second,..},
             Item::Thinking {text:c,..}, Item::Reply {..}
         ] if a == "Checking" && b == "Checking logs" && c == "Inspecting usage" && first == "c1" && second == "c2" && status == RESTORED));
+    }
+
+    #[test]
+    fn a_later_suffix_cannot_move_an_earlier_tool_past_a_saved_call() {
+        let mut live = Transcript {
+            hydration: Hydration::Failed(Box::default()),
+            ..Transcript::default()
+        };
+        live.apply(&envelope(
+            "S",
+            "T",
+            1,
+            "tool_start",
+            json!({"tool_call_id":"c1","name":"first"}),
+        ));
+        live.apply(&envelope(
+            "S",
+            "T",
+            2,
+            "assistant_delta",
+            json!({"assistant_segment_id":"s","text":"is running"}),
+        ));
+        let saved = json!({"messages":[
+            {"__octos_preview_omitted__":{"count":1,"head_kept":0,"tail_kept":2}},
+            {"role":"assistant","thread_id":"T","message_id":"m1","content":"nginx is running normally",
+                "tool_calls":[{"tool_call_id":"c2","tool_name":"second"}]},
+            {"role":"assistant","thread_id":"T","message_id":"m2","content":"nginx is running"}
+        ]});
+        let restored = live.recover(&saved, None).unwrap();
+        assert!(matches!(restored.items(), [
+            Item::Notice(_), Item::Tool {tool_call_id:first,..}, Item::Reply {segment:a,..},
+            Item::Tool {tool_call_id:second,..}, Item::Reply {segment:b,..}
+        ] if first == "c1" && second == "c2" && a == "m1" && b == "m2"));
+    }
+
+    #[test]
+    fn a_tool_end_in_another_turn_cannot_split_reasoning() {
+        let mut live = Transcript {
+            hydration: Hydration::Failed(Box::default()),
+            ..Transcript::default()
+        };
+        live.apply(&envelope(
+            "S",
+            "T",
+            1,
+            "reasoning_delta",
+            json!({"text":"Check"}),
+        ));
+        live.apply(&envelope(
+            "S",
+            "U",
+            2,
+            "tool_end",
+            json!({"tool_call_id":"c1","status":"complete"}),
+        ));
+        live.apply(&envelope(
+            "S",
+            "T",
+            3,
+            "reasoning_delta",
+            json!({"text":"ing"}),
+        ));
+        assert!(matches!(live.items(),[Item::Thinking {text,..}] if text == "Checking"));
+        let saved = json!({"messages":[{"role":"assistant","thread_id":"T","reasoning_content":"Checking"}]});
+        let restored = live.recover(&saved, None).unwrap();
+        assert!(matches!(restored.items(),[Item::Thinking {text,..}] if text == "Checking"));
     }
 
     #[test]
