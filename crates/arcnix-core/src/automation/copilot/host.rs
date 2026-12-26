@@ -34,6 +34,9 @@ use super::{local_files, server_tools};
 use crate::config::model::AppConfig;
 use crate::config::store::ConfigStore;
 
+const REOPEN_HISTORY: &str = "This conversation is read-only. Reopen it from History to retry.";
+const RETRY_SYNC: &str = "The conversation could not be synced. Reopen it from History to retry.";
+
 /// What the panel asks for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -307,6 +310,9 @@ pub struct Host<H: ToolHost> {
     /// What each registered session was opened for. Any difference from the saved configuration
     /// revokes or renews the registration (slice 5 review 4).
     bindings: HashMap<String, Binding>,
+    /// A first send blocked before the runtime received it. The panel still
+    /// sends session=None on retry, so remember this server's empty session.
+    pending_starts: HashMap<String, String>,
     /// Text a restart interrupted, offered back by session.
     returned: HashMap<String, Vec<String>>,
     /// What each server's reads may use, as last seen: its account and connected SSH generation,
@@ -433,6 +439,7 @@ impl<H: ToolHost> Host<H> {
             provider,
             ssh: HashMap::new(),
             bindings: HashMap::new(),
+            pending_starts: HashMap::new(),
             returned: HashMap::new(),
             transports: HashMap::new(),
             gates: servers::Gates::default(),
@@ -550,6 +557,10 @@ impl<H: ToolHost> Host<H> {
         }
     }
 
+    pub(super) fn index_requires_reload(&self) -> bool {
+        self.index.reload_required()
+    }
+
     pub fn worker(&self) -> &Worker<H> {
         &self.worker
     }
@@ -646,6 +657,11 @@ impl<H: ToolHost> Host<H> {
     /// The server's conversations for History, with what each allows now. Readable whatever the
     /// server allows now: without an identity, every one is read-only.
     fn listed(&self, server: &str) -> Vec<Listed> {
+        // Keep history accessible without opening a session for an unconfirmed binding.
+        let binding_error = self
+            .index
+            .pending_refusal()
+            .map(|refused| refused.message());
         let identity = self.target(server).ok().map(|target| target.identity);
         self.index
             .history(server, identity.as_ref(), self.snapshot.recipient())
@@ -657,7 +673,8 @@ impl<H: ToolHost> Host<H> {
                         .index
                         .opening(&conversation.session_id)
                         .err()
-                        .map(|refused| refused.message()),
+                        .map(|refused| refused.message())
+                        .or(binding_error),
                     Standing::PreviousIdentity => Some(Refused::PreviousIdentity.message()),
                     Standing::OtherRecipient => Some(Refused::OtherRecipient.message()),
                 },
@@ -676,11 +693,10 @@ impl<H: ToolHost> Host<H> {
             Some(session) => session,
             // The most recent one that can continue: an interrupted first open must not hide the
             // previous usable conversation.
-            None => match self
-                .listed(server)
-                .into_iter()
-                .find(|listed| listed.read_only.is_none())
-            {
+            None => match self.listed(server).into_iter().find(|listed| {
+                listed.read_only.is_none()
+                    || listed.read_only == Some(Refused::UnconfirmedBinding.message())
+            }) {
                 Some(listed) => listed.session,
                 None => return Ok(Done::Nothing),
             },
@@ -690,10 +706,26 @@ impl<H: ToolHost> Host<H> {
             .into_iter()
             .find(|listed| listed.session == session)
             .ok_or_else(|| Refusal::Open(Refused::Unknown.message().into()))?;
-        // Cached messages say nothing about the registration on this connection.
-        if listed.read_only.is_none() {
-            self.ensure_open(&session, &target)?;
-        } else if self.worker.server_of(&session).is_none() {
+        // Opening from History retries registration. A failed retry need not
+        // hide messages the worker can still show without a registration.
+        let writable = listed.read_only.is_none()
+            || listed.read_only == Some(Refused::UnconfirmedBinding.message());
+        if writable && let Err(error) = self.ensure_open(&session, &target) {
+            self.worker.revoke(&session);
+            self.bindings.remove(&session);
+            if !self.worker.shows(&session)
+                && self.items(&session).is_empty()
+                && !matches!(
+                    error,
+                    Refusal::Send(SendError::Blocked(Blocked::Conversation(
+                        Refused::UnconfirmedBinding
+                    )))
+                )
+            {
+                return Err(error);
+            }
+        }
+        if self.worker.server_of(&session).is_none() {
             // Read from the runtime's local transcript: the session is not opened, and no
             // tool is registered for it.
             let bound = Bound {
@@ -707,6 +739,9 @@ impl<H: ToolHost> Host<H> {
                 .map_err(|error| Refusal::Open(format!("{error:?}")))?;
         }
         self.worker.restore(&session);
+        if self.pending_starts.get(server) == Some(&session) {
+            self.pending_starts.remove(server);
+        }
         Ok(Done::Shown(session))
     }
 
@@ -809,22 +844,48 @@ impl<H: ToolHost> Host<H> {
                 }) {
                     return Err(Refusal::Moved);
                 }
+                let new = session.is_none();
                 let session = match session {
                     Some(session) => session,
-                    None => {
+                    None => match self.pending_starts.remove(&server).filter(|session| {
                         self.index
-                            .start(
-                                &server,
-                                &target.identity,
-                                self.snapshot.recipient(),
-                                &self.provider,
-                                now(),
-                            )
-                            .map_err(|error| Refusal::Index(format!("{error:#}")))?
-                            .session_id
-                    }
+                            .conversation(session)
+                            .is_some_and(|conversation| {
+                                conversation.identity == target.identity
+                                    && conversation.recipient == self.snapshot.recipient()
+                            })
+                    }) {
+                        Some(pending) => pending,
+                        None => {
+                            self.index
+                                .start(
+                                    &server,
+                                    &target.identity,
+                                    self.snapshot.recipient(),
+                                    &self.provider,
+                                    now(),
+                                )
+                                .map_err(|error| Refusal::Index(format!("{error:#}")))?
+                                .session_id
+                        }
+                    },
                 };
-                self.ensure_open(&session, &target)?;
+                if let Err(error) = self.ensure_open(&session, &target) {
+                    if new
+                        && matches!(
+                            error,
+                            Refusal::Send(SendError::Blocked(Blocked::Conversation(
+                                Refused::UnconfirmedBinding
+                            )))
+                        )
+                    {
+                        self.pending_starts.insert(server, session);
+                    }
+                    return Err(error);
+                }
+                if self.pending_starts.get(&server) == Some(&session) {
+                    self.pending_starts.remove(&server);
+                }
                 let ticket = self
                     .worker
                     .ticket(&session)
@@ -851,7 +912,20 @@ impl<H: ToolHost> Host<H> {
                         }
                         Ok(Done::Shown(session))
                     }
-                    Err(error) => Err(Refusal::Send(error)),
+                    Err(error) => {
+                        // A failed first tool-list flush can block the final checkpoint too.
+                        if new
+                            && matches!(
+                                error,
+                                SendError::Blocked(Blocked::Conversation(
+                                    Refused::UnconfirmedBinding
+                                ))
+                            )
+                        {
+                            self.pending_starts.insert(server, session);
+                        }
+                        Err(Refusal::Send(error))
+                    }
                 }
             }
             Command::Open { server, session } => self.open(&server, session),
@@ -1261,13 +1335,16 @@ impl<H: ToolHost> Host<H> {
     }
 
     fn view_details(&self, session: &str, target: Option<Target>) -> ConversationView {
+        let registered = self.worker.ticket(session).is_some();
         let read_only = match target {
             Some(target) => self
                 .index
-                .check(session, &target.identity, self.snapshot.recipient())
+                .binding(session, &target.identity, self.snapshot.recipient())
                 .err()
                 .map(|refused| refused.message())
-                .or_else(|| self.index.opening(session).err().map(|e| e.message())),
+                .or_else(|| self.index.opening(session).err().map(|e| e.message()))
+                .or_else(|| self.index.pending_refusal().map(|_| RETRY_SYNC))
+                .or_else(|| (!registered).then_some(REOPEN_HISTORY)),
             None => Some("Read-only"),
         };
         ConversationView {
@@ -1303,7 +1380,7 @@ impl<H: ToolHost> Host<H> {
                 .chain(self.returned.get(session).into_iter().flatten().cloned())
                 .collect(),
             running: self.worker.running(session).is_some(),
-            registered: self.worker.ticket(session).is_some(),
+            registered,
             read_only,
             title: self
                 .index
@@ -1313,9 +1390,13 @@ impl<H: ToolHost> Host<H> {
             other_provider: self
                 .index
                 .conversation(session)
-                .filter(|conversation| conversation.recipient != self.snapshot.recipient())
                 .filter(|_| read_only == Some(Refused::OtherRecipient.message()))
-                .map(|conversation| conversation.provider.clone()),
+                .map(|conversation| {
+                    self.index
+                        .previous_provider(session)
+                        .unwrap_or(&conversation.provider)
+                        .to_owned()
+                }),
         }
     }
 }
@@ -1791,6 +1872,176 @@ pub(crate) mod tests {
         );
         assert_eq!(count(&asked, "session/tool_list/get"), 0);
         assert_eq!(count(&asked, "turn/start"), 0, "nothing sent");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_first_send_reuses_its_empty_session_on_retry() {
+        use crate::config::store::{BEFORE_DIRECTORY_SYNC, FAIL_NEXT_DIRECTORY_SYNC};
+        fn keep_failing(_: &std::path::Path) {
+            FAIL_NEXT_DIRECTORY_SYNC.set(true);
+            BEFORE_DIRECTORY_SYNC.set(Some(keep_failing));
+        }
+        let (mut host, asked, _root) = host();
+        let initial = host.listed("server-1").len();
+        BEFORE_DIRECTORY_SYNC.set(Some(keep_failing));
+        for _ in 0..3 {
+            assert!(matches!(
+                host.handle(send_text(&host, None, "First question")),
+                Err(Refusal::Send(SendError::Blocked(Blocked::Conversation(
+                    Refused::UnconfirmedBinding
+                ))))
+            ));
+            assert_eq!(host.listed("server-1").len(), initial + 1);
+        }
+        BEFORE_DIRECTORY_SYNC.set(None);
+        assert_eq!(count(&asked, "turn/start"), 0);
+        let pending = host.pending_starts["server-1"].clone();
+        assert_eq!(
+            host.handle(send_text(&host, None, "First question")),
+            Ok(Done::Shown(pending))
+        );
+        assert_eq!(host.listed("server-1").len(), initial + 1);
+        assert!(host.pending_starts.is_empty());
+        assert_eq!(count(&asked, "turn/start"), 1);
+    }
+
+    #[test]
+    fn a_cached_transcript_remains_readable_when_registration_cannot_save_the_index() {
+        let (mut host, _, _root) = host();
+        let Done::Shown(session) = host
+            .handle(send_text(&host, None, "First question"))
+            .unwrap()
+        else {
+            panic!("expected a conversation")
+        };
+        let open = Command::Open {
+            server: "server-1".into(),
+            session: Some(session.clone()),
+        };
+        let file = host.layout.base().join(super::super::conversations::FILE);
+        let backup = file.with_extension("saved");
+        std::fs::rename(&file, &backup).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        host.worker.revoke(&session);
+        assert_eq!(host.handle(open.clone()), Ok(Done::Shown(session.clone())));
+        let view = host.view("server-1", &session);
+        assert!(!view.items.is_empty() && !view.registered);
+        assert_eq!(view.read_only, Some(REOPEN_HISTORY));
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(backup, file).unwrap();
+        host.handle(open).unwrap();
+        assert!(host.view("server-1", &session).registered);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_history_stays_readable_without_authorizing_sends_during_a_flush_failure() {
+        use crate::config::store::FAIL_NEXT_DIRECTORY_SYNC;
+        let (mut host, _, _root) = host();
+        let Done::Shown(session) = host
+            .handle(send_text(&host, None, "First question"))
+            .unwrap()
+        else {
+            panic!("expected a conversation")
+        };
+        FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        host.index = Index::load(host.layout.base()).unwrap();
+        let open = Command::Open {
+            server: "server-1".into(),
+            session: Some(session.clone()),
+        };
+        FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        assert_eq!(host.handle(open.clone()), Ok(Done::Shown(session.clone())));
+        FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        let view = host.view("server-1", &session);
+        assert!(!view.items.is_empty() && !view.registered);
+        assert_eq!(view.read_only, Some(RETRY_SYNC));
+        FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        assert!(
+            host.handle(send_text(&host, Some(&session), "blocked"))
+                .is_err()
+        );
+        host.handle(open).unwrap();
+        assert!(host.view("server-1", &session).registered);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opening_a_cached_transcript_registers_it_again_after_a_flush_recovers() {
+        use crate::config::store::FAIL_NEXT_DIRECTORY_SYNC;
+        let (mut host, _, _root) = host();
+        let Done::Shown(session) = host
+            .handle(send_text(&host, None, "First question"))
+            .unwrap()
+        else {
+            panic!("expected a conversation")
+        };
+        FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        host.index = Index::load(host.layout.base()).unwrap();
+        FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        host.refresh_session(&session);
+        FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        for _ in 0..3 {
+            let view = host.view("server-1", &session);
+            assert!(!view.items.is_empty() && !view.registered);
+            assert_eq!(view.read_only, Some(RETRY_SYNC));
+            let _ = host.snapshot_views(None);
+            let _ = host.listed("server-1");
+        }
+        assert!(
+            FAIL_NEXT_DIRECTORY_SYNC.replace(false),
+            "display must never retry a folder flush"
+        );
+        host.handle(Command::Open {
+            server: "server-1".into(),
+            session: Some(session.clone()),
+        })
+        .unwrap();
+        assert!(host.view("server-1", &session).registered);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_published_but_unconfirmed_continue_keeps_the_retry_action_until_registration() {
+        let (mut host, asked, _root) = host();
+        let identity = host.target("server-1").unwrap().identity;
+        let session = host
+            .index
+            .start("server-1", &identity, "recipient-b", "Other AI", now())
+            .unwrap()
+            .session_id;
+        host.index.opened(&session, 3, None).unwrap();
+        host.handle(Command::Open {
+            server: "server-1".into(),
+            session: Some(session.clone()),
+        })
+        .unwrap();
+        let recipient = host.snapshot.recipient().to_owned();
+        crate::config::store::FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        assert!(
+            host.index
+                .rebind(&session, &identity, &recipient, "Custom")
+                .is_err()
+        );
+        for _ in 0..2 {
+            let view = host.view("server-1", &session);
+            assert!(view.read_only.is_some() && !view.registered);
+            assert_eq!(view.other_provider.as_deref(), Some("Other AI"));
+        }
+        assert!(
+            host.handle(send_text(&host, Some(&session), "blocked"))
+                .is_err()
+        );
+        assert_eq!(count(&asked, "turn/start"), 0);
+        host.handle(Command::Continue {
+            server: "server-1".into(),
+            session: session.clone(),
+            expected: host.destination("").expected("server-1"),
+        })
+        .unwrap();
+        let view = host.view("server-1", &session);
+        assert!(view.registered && view.read_only.is_none() && view.other_provider.is_none());
     }
 
     /// Continue with this provider (design: Recipient binding): a conversation bound to another

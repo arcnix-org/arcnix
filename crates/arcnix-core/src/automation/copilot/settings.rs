@@ -24,7 +24,7 @@ use zeroize::Zeroizing;
 use super::runtime::Route;
 use crate::automation::ai::AiSettings;
 use crate::config::model::AppConfig;
-use crate::config::store::ConfigStore;
+use crate::config::store::{ConfigStore, Publication, PublicationLost};
 
 /// The lock that serializes key updates, and their recovery, across Arcnix processes.
 pub const CREDENTIAL_LOCK: &str = "credential-update.lock";
@@ -190,14 +190,18 @@ impl CredentialLock {
 /// Loads, changes and saves the configuration. Under the credential lock no other process changes
 /// `settings.ai`, but other settings may change between load and save, so a refused save is tried
 /// again on a fresh load.
-fn update(store: &ConfigStore, change: impl Fn(&mut AppConfig) -> Result<()>) -> Result<AppConfig> {
+fn update(
+    store: &ConfigStore,
+    change: impl Fn(&mut AppConfig) -> Result<()>,
+) -> Result<(AppConfig, Publication)> {
     let mut attempts = 0;
     loop {
         let mut config = store.load()?;
         change(&mut config)?;
-        match store.save(&config) {
-            Ok(()) => return Ok(config),
-            Err(_) if attempts < 3 => attempts += 1,
+        match store.save_with_status(&config) {
+            // A published change must never be retried as a competing edit.
+            Ok(publication) => return Ok((config, publication)),
+            Err(error) if attempts < 3 && !error.is::<PublicationLost>() => attempts += 1,
             Err(error) => return Err(error),
         }
     }
@@ -228,6 +232,7 @@ pub fn save_settings(
         }
         ai.validate()
     })
+    .map(|(config, _)| config)
 }
 
 /// Switches to `provider`, or off when it is empty, starting from the preset's model and endpoint.
@@ -316,7 +321,7 @@ fn update_key(
 ) -> Result<AppConfig> {
     let _lock = CredentialLock::take(config_path)?;
     let store = ConfigStore::at(config_path.to_path_buf());
-    let pending = update(&store, |config| {
+    let (pending, publication) = update(&store, |config| {
         let ai = &mut config.settings.ai;
         expected.check(ai)?;
         let counters = (Freshness::of(ai), ai.account);
@@ -331,6 +336,9 @@ fn update_key(
         ai.account = account_after(ai, account);
         ai.validate()
     })?;
+    // Only this save gates a keychain mutation. A provider change may preserve a
+    // pending flag from an earlier interruption without touching the keychain.
+    publication.require_sync()?;
     let provider = &pending.settings.ai.provider;
     let revision = pending.settings.ai.revision;
     if key.is_empty() {
@@ -348,6 +356,7 @@ fn update_key(
         ai.key_update_pending = false;
         Ok(())
     })
+    .map(|(config, _)| config)
 }
 
 /// Settings and key for one request from a window that shows `expected`, read as a pair under
@@ -889,6 +898,82 @@ pub(crate) mod tests {
         assert_ne!(recipient_of(&ai, true).unwrap(), committed());
         ai.model.clear();
         assert_eq!(recipient_of(&ai, true), None, "no route, no recipient");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changing_provider_after_an_interruption_adopts_the_published_settings() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = config_with(folder.path(), "custom", "m1", "https://llm.example.net/v1");
+        let keys = FakeKeys::default();
+        crate::config::store::FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        assert!(save_key_now(&path, &keys, "fake-key", Account::Same).is_err());
+        crate::config::store::FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        let saved = save_settings_now(&path, |ai| switch_provider(ai, "deepseek")).unwrap();
+        assert_eq!(saved.settings.ai.provider, "deepseek");
+        assert!(saved.settings.ai.key_update_pending);
+        assert_eq!(saved.settings.ai, current(&path).unwrap());
+        assert!(keys.changes.borrow().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_in_place_endpoint_change_during_publication_prevents_keychain_writes() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = config_with(folder.path(), "custom", "m1", "https://llm.example.net/v1");
+        let keys = FakeKeys::default();
+        crate::config::store::BEFORE_DIRECTORY_SYNC.set(Some(|parent| {
+            let path = parent.join("config.json");
+            let text = fs::read_to_string(&path).unwrap();
+            fs::write(path, text.replace("llm.example", "api.example")).unwrap();
+        }));
+        let error = save_key_now(&path, &keys, "fake-key", Account::Same).unwrap_err();
+        assert!(error.is::<PublicationLost>());
+        assert!(keys.changes.borrow().is_empty());
+        assert_eq!(
+            current(&path).unwrap().endpoint,
+            "https://api.example.net/v1"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_marker_never_authorizes_a_keychain_write_even_if_the_folder_syncs() {
+        use crate::config::store::{BEFORE_DIRECTORY_SYNC, FAIL_NEXT_DIRECTORY_SYNC};
+        for fail_flush in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            let path = config_with(folder.path(), "custom", "m1", "https://llm.example.net/v1");
+            let keys = FakeKeys::default();
+            FAIL_NEXT_DIRECTORY_SYNC.set(fail_flush);
+            BEFORE_DIRECTORY_SYNC.set(Some(|parent| {
+                let path = parent.join("config.json");
+                let bytes = fs::read(&path).unwrap();
+                // Even a byte-identical replacement belongs to another writer.
+                fs::remove_file(&path).unwrap();
+                fs::write(&path, bytes).unwrap();
+            }));
+            let error = save_key_now(&path, &keys, "fake-key", Account::Same).unwrap_err();
+            assert!(error.is::<PublicationLost>());
+            assert!(keys.changes.borrow().is_empty());
+            assert!(freshness(&path).unwrap().key_update_pending);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pending_marker_must_be_synced_before_changing_the_keychain() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = config_with(folder.path(), "custom", "m1", "https://llm.example.net/v1");
+        let keys = FakeKeys::default();
+        crate::config::store::FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        let error = save_key_now(&path, &keys, "fake-key", Account::Same).unwrap_err();
+        assert!(error.to_string().contains("could not be synced"));
+        assert!(keys.changes.borrow().is_empty());
+        assert!(freshness(&path).unwrap().key_update_pending);
+        assert!(read_committed(&path, &keys).is_err());
+        save_key_now(&path, &keys, "fake-key", Account::Same).unwrap();
+        assert!(!freshness(&path).unwrap().key_update_pending);
+        assert_eq!(keys.changes.borrow().len(), 1);
     }
 
     #[test]
