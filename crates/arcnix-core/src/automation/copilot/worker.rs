@@ -241,6 +241,90 @@ struct ReplayLinks {
     earliest: Vec<usize>,
 }
 
+/// Score text matches across a whole gap between identified rows. Prefer
+/// the most matches, then complete texts, earlier saved rows and finally
+/// matches at a text boundary. A short fragment cannot claim a later
+/// answer at the expense of two compatible matches in their original order.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Alignment {
+    count: usize,
+    exact: usize,
+    position: std::cmp::Reverse<u128>,
+    edges: usize,
+}
+
+impl Alignment {
+    fn plus(self, other: Self) -> Self {
+        Self {
+            count: self.count + other.count,
+            exact: self.exact + other.exact,
+            position: std::cmp::Reverse(self.position.0 + other.position.0),
+            edges: self.edges + other.edges,
+        }
+    }
+
+    /// Best ordered alignment for every prefix of the live rows.
+    fn scores(
+        live: impl Iterator<Item = usize> + ExactSizeIterator + Clone,
+        saved: impl Iterator<Item = usize>,
+        score: &impl Fn(usize, usize) -> Option<Self>,
+    ) -> Vec<Self> {
+        let mut row = vec![Self::default(); live.len() + 1];
+        for j in saved {
+            let mut diagonal = row[0];
+            for (k, i) in live.clone().enumerate() {
+                let above = row[k + 1];
+                let mut best = above.max(row[k]);
+                if let Some(pair) = score(i, j) {
+                    best = best.max(diagonal.plus(pair));
+                }
+                row[k + 1] = best;
+                diagonal = above;
+            }
+        }
+        row
+    }
+
+    /// Hirschberg's split keeps scratch space linear in the replay length
+    /// even if a large history has no usable message ids.
+    fn link(
+        live: &[usize],
+        saved: &[usize],
+        score: &impl Fn(usize, usize) -> Option<Self>,
+        links: &mut [Option<usize>],
+    ) {
+        if live.is_empty() || saved.is_empty() {
+            return;
+        }
+        if let [j] = saved {
+            if let Some((_, i)) = live
+                .iter()
+                .rev()
+                .filter_map(|&i| score(i, *j).map(|quality| (quality, i)))
+                .max_by_key(|&(quality, _)| quality)
+            {
+                links[i] = Some(*j);
+            }
+            return;
+        }
+        let (left, right) = saved.split_at(saved.len() / 2);
+        let split = {
+            let forward = Self::scores(live.iter().copied(), left.iter().copied(), score);
+            let backward = Self::scores(
+                live.iter().rev().copied(),
+                right.iter().rev().copied(),
+                score,
+            );
+            (0..=live.len())
+                .rev()
+                .max_by_key(|&k| forward[k].plus(backward[live.len() - k]))
+                .unwrap()
+        };
+        Self::link(&live[..split], left, score, links);
+        Self::link(&live[split..], right, score, links);
+    }
+}
+
 /// Why a task proposal can no longer be reviewed.
 pub const PROPOSAL_WITHDRAWN: &str =
     "This proposal is no longer valid here. Ask the copilot again to propose it.";
@@ -669,8 +753,7 @@ impl Transcript {
                     }
                 }
             }
-            // Exact text takes precedence over partial matches, but neither
-            // may cross a durable id or a tool boundary.
+            // Text matches cannot cross a durable id or a tool boundary.
             let text = |i: usize, j: usize| {
                 if j < links.earliest[i]
                     || reserved.contains(&j)
@@ -688,12 +771,19 @@ impl Transcript {
                     _ => None,
                 }
             };
-            Self::align(&live, saved, &mut links.anchors, |i, j| {
-                text(i, j).is_some_and(|(part, full, _)| part == full)
-            });
-            // Walk saved rows in order between anchors. Prefer an edge over
-            // an interior match only among fragments competing for *this*
-            // row. A later suffix cannot pull a tool past an earlier reply.
+            let score = |i, j| {
+                let (part, full, complete) = text(i, j)?;
+                let exact = part == full;
+                if !exact && (complete || part.trim().is_empty() || !full.contains(part)) {
+                    return None;
+                }
+                Some(Alignment {
+                    count: 1,
+                    exact: usize::from(exact),
+                    position: std::cmp::Reverse(j as u128),
+                    edges: usize::from(full.starts_with(part) || full.ends_with(part)),
+                })
+            };
             let (mut start, mut cursor) = (0, 0);
             for boundary in 0..=live.len() {
                 let end = match live.get(boundary) {
@@ -703,30 +793,22 @@ impl Transcript {
                     }
                     None => saved.len(),
                 };
-                for &j in saved.iter().take(end).skip(cursor) {
-                    if start == boundary {
-                        break;
-                    }
-                    let mut candidate = None;
-                    for k in start..boundary {
-                        let Some((part, full, false)) = text(live[k], j) else {
-                            continue;
-                        };
-                        if part.trim().is_empty() {
-                            continue;
-                        }
-                        if full.starts_with(part) || full.ends_with(part) {
-                            candidate = Some(k);
-                            break;
-                        }
-                        if candidate.is_none() && full.contains(part) {
-                            candidate = Some(k);
-                        }
-                    }
-                    if let Some(k) = candidate {
-                        links.anchors[live[k]] = Some(j);
-                        start = k + 1;
-                    }
+                if start < boundary && cursor < end {
+                    let is_text =
+                        |item: &Item| matches!(item, Item::Thinking { .. } | Item::Reply { .. });
+                    let fragments: Vec<_> = live[start..boundary]
+                        .iter()
+                        .copied()
+                        .filter(|&i| {
+                            is_text(&current.items[i]) && !recovery.messages.contains_key(&i)
+                        })
+                        .collect();
+                    let answers: Vec<_> = saved[cursor..end]
+                        .iter()
+                        .copied()
+                        .filter(|j| is_text(&self.items[*j]) && !reserved.contains(j))
+                        .collect();
+                    Alignment::link(&fragments, &answers, &score, &mut links.anchors);
                 }
                 start = boundary + 1;
                 cursor = end + 1;
@@ -3100,6 +3182,38 @@ mod tests {
             Item::Thinking {text:b,..}, Item::Tool {tool_call_id:second,..},
             Item::Thinking {text:c,..}, Item::Reply {..}
         ] if a == "Checking" && b == "Checking logs" && c == "Inspecting usage" && first == "c1" && second == "c2" && status == RESTORED));
+    }
+
+    #[test]
+    fn a_later_fragment_cannot_hide_an_earlier_compatible_match() {
+        let mut live = Transcript {
+            hydration: Hydration::Failed(Box::default()),
+            ..Transcript::default()
+        };
+        live.apply(&envelope(
+            "S",
+            "T",
+            4,
+            "reasoning_delta",
+            json!({"text":"logs"}),
+        ));
+        live.apply(&envelope(
+            "S",
+            "T",
+            5,
+            "assistant_delta",
+            json!({"assistant_segment_id":"s","text":"nginx"}),
+        ));
+        let saved = json!({"messages":[
+            {"role":"assistant","thread_id":"T","message_id":"m1","content":"nginx needs inspection",
+                "tool_calls":[{"tool_call_id":"c1","tool_name":"inspect"}]},
+            {"role":"assistant","thread_id":"T","message_id":"m2","reasoning_content":"Checking logs","content":"nginx is running"}
+        ]});
+        let restored = live.recover(&saved, None).unwrap();
+        assert!(matches!(restored.items(), [
+            Item::Reply {segment:a,..}, Item::Tool {..},
+            Item::Thinking {text,..}, Item::Reply {segment:b,..}
+        ] if a == "m1" && text == "Checking logs" && b == "m2"));
     }
 
     #[test]
