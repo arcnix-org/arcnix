@@ -220,7 +220,17 @@ struct Recovery {
     threads: HashMap<String, String>,
     // An assistant segment names the stream. Only meta.message_id names its saved row.
     messages: HashMap<usize, String>,
-    tool_ends: HashMap<(String, String), (String, Option<u64>)>,
+    tool_ends: HashMap<(String, String), ReplayedEnd>,
+    // A tool end without a visible start still separates reasoning blocks.
+    last_boundary: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReplayedEnd {
+    status: String,
+    duration: Option<u64>,
+    // The end itself adds no row. This is the first possible row after it.
+    next: usize,
 }
 
 /// An exact identity can be replayed out of display order. Such a row
@@ -228,6 +238,7 @@ struct Recovery {
 struct ReplayLinks {
     anchors: Vec<Option<usize>>,
     durable: HashMap<usize, usize>,
+    earliest: Vec<usize>,
 }
 
 /// Why a task proposal can no longer be reviewed.
@@ -516,12 +527,12 @@ impl Transcript {
                     ..
                 } = item
                     && let Some(turn) = transcript.owners.get(&i)
-                    && let Some((status, duration)) = recovery
+                    && let Some(end) = recovery
                         .tool_ends
                         .get(&(turn.clone(), tool_call_id.clone()))
                 {
-                    *ended = Some(status.clone());
-                    *duration_ms = *duration;
+                    *ended = Some(end.status.clone());
+                    *duration_ms = end.duration;
                 }
             }
             transcript.merge_replay(self, &turns, active);
@@ -580,6 +591,7 @@ impl Transcript {
         let mut links = ReplayLinks {
             anchors: vec![None; current.items.len()],
             durable: HashMap::new(),
+            earliest: vec![0; current.items.len()],
         };
         let Hydration::Failed(recovery) = &current.hydration else {
             return links;
@@ -596,6 +608,7 @@ impl Transcript {
             };
             let mut messages = HashMap::new();
             let mut calls = HashMap::new();
+            let mut boundaries = Vec::new();
             for &j in saved {
                 match &self.items[j] {
                     Item::Reply { segment, .. } => {
@@ -603,9 +616,26 @@ impl Transcript {
                     }
                     Item::Tool { tool_call_id, .. } => {
                         calls.insert(tool_call_id, j);
+                        if let Some(end) = recovery
+                            .tool_ends
+                            .get(&(turn.to_owned(), tool_call_id.clone()))
+                        {
+                            boundaries.push((end.next, j + 1));
+                        }
                     }
                     _ => {}
                 }
+            }
+            // A replay can start at tool_end. Later fragments cannot belong
+            // to an answer preceding that call, even if the text is identical.
+            boundaries.sort_unstable();
+            let mut ends = boundaries.into_iter().peekable();
+            let mut earliest = 0;
+            for &i in &live {
+                while let Some((_, after)) = ends.next_if(|&(next, _)| next <= i) {
+                    earliest = earliest.max(after);
+                }
+                links.earliest[i] = earliest;
             }
             let mut reserved = HashSet::new();
             let mut cursor = 0;
@@ -642,9 +672,19 @@ impl Transcript {
             // First reserve exact text within the established boundaries.
             // When replay starts and stops mid-reply, only an interior
             // fragment may survive. It cannot claim an identified row.
-            for exact in [true, false] {
+            // Prefer a matching edge to an arbitrary substring when two
+            // different reasoning blocks contain part of the saved text.
+            enum Match {
+                Exact,
+                Edge,
+                Interior,
+            }
+            for pass in [Match::Exact, Match::Edge, Match::Interior] {
                 Self::align(&live, saved, &mut links.anchors, |i, j| {
-                    if reserved.contains(&j) || recovery.messages.contains_key(&i) {
+                    if j < links.earliest[i]
+                        || reserved.contains(&j)
+                        || recovery.messages.contains_key(&i)
+                    {
                         return false;
                     }
                     let (part, full, complete) = match (&current.items[i], &self.items[j]) {
@@ -656,10 +696,11 @@ impl Transcript {
                         }
                         _ => return false,
                     };
-                    if exact {
-                        part == full
-                    } else {
-                        !complete && !part.trim().is_empty() && full.contains(part)
+                    match pass {
+                        Match::Exact => part == full,
+                        _ if complete || part.trim().is_empty() => false,
+                        Match::Edge => full.starts_with(part) || full.ends_with(part),
+                        Match::Interior => full.contains(part),
                     }
                 });
             }
@@ -755,7 +796,7 @@ impl Transcript {
                 // A card or prompt must never jump ahead of an earlier
                 // live-only row belonging to the same turn.
                 let last = last_position.entry(turn.clone()).or_insert(0);
-                before = before.max(*last);
+                before = before.max(*last).max(links.earliest[position]);
                 *last = before;
             }
             insertions.entry(before).or_default().push((owner, item));
@@ -853,8 +894,9 @@ impl Transcript {
             }
             Some("reasoning_delta") => {
                 let part = text("text").unwrap_or_default();
+                let split = matches!(&self.hydration, Hydration::Failed(r) if r.last_boundary == Some(start));
                 match self.items.last_mut() {
-                    Some(Item::Thinking { turn_id: t, text }) if t == turn_id => {
+                    Some(Item::Thinking { turn_id: t, text }) if t == turn_id && !split => {
                         text.push_str(&part);
                     }
                     _ => self.items.push(Item::Thinking {
@@ -894,9 +936,15 @@ impl Transcript {
                     *ended = Some(status);
                     *duration_ms = duration;
                 } else if let Hydration::Failed(recovery) = &mut self.hydration {
+                    recovery.last_boundary = Some(start);
                     recovery
                         .tool_ends
-                        .insert((turn_id.to_owned(), id), (status, duration));
+                        .entry((turn_id.to_owned(), id))
+                        .or_insert(ReplayedEnd {
+                            status,
+                            duration,
+                            next: start,
+                        });
                 }
                 true
             }
@@ -3025,6 +3073,68 @@ mod tests {
             Item::Thinking {text:b,..}, Item::Tool {tool_call_id:second,..},
             Item::Thinking {text:c,..}, Item::Reply {..}
         ] if a == "Checking" && b == "Checking logs" && c == "Inspecting usage" && first == "c1" && second == "c2" && status == RESTORED));
+    }
+
+    #[test]
+    fn a_reasoning_prefix_precedes_an_ambiguous_interior_match() {
+        let mut live = Transcript {
+            hydration: Hydration::Failed(Box::default()),
+            ..Transcript::default()
+        };
+        for event in [
+            envelope("S", "T", 1, "reasoning_delta", json!({"text":"logs"})),
+            envelope(
+                "S",
+                "T",
+                2,
+                "tool_start",
+                json!({"tool_call_id":"c1","name":"first"}),
+            ),
+            envelope("S", "T", 3, "reasoning_delta", json!({"text":"Checking"})),
+        ] {
+            live.apply(&event);
+        }
+        let saved = json!({"messages":[
+            {"__octos_preview_omitted__":{"count":2,"head_kept":0,"tail_kept":1}},
+            {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs now",
+                "tool_calls":[{"tool_call_id":"c2","tool_name":"second"}]}
+        ]});
+        let restored = live.recover(&saved, None).unwrap();
+        assert!(matches!(restored.items(),[
+            Item::Notice(_), Item::Thinking {text:a,..}, Item::Tool {tool_call_id:first,..},
+            Item::Thinking {text:b,..}, Item::Tool {tool_call_id:second,..}
+        ] if a == "logs" && b == "Checking logs now" && first == "c1" && second == "c2"));
+    }
+
+    #[test]
+    fn a_replayed_end_separates_identical_text_before_and_after_the_call() {
+        let mut live = Transcript {
+            hydration: Hydration::Failed(Box::default()),
+            ..Transcript::default()
+        };
+        live.apply(&envelope(
+            "S",
+            "T",
+            3,
+            "tool_end",
+            json!({"tool_call_id":"c1","status":"error"}),
+        ));
+        live.apply(&envelope(
+            "S",
+            "T",
+            4,
+            "assistant_delta",
+            json!({"assistant_segment_id":"s2","text":"nginx is running"}),
+        ));
+        let saved = json!({"messages":[
+            {"role":"assistant","thread_id":"T","message_id":"m1","content":"I think nginx is running normally",
+                "tool_calls":[{"tool_call_id":"c1","tool_name":"first"}]}
+        ]});
+        let restored = live.recover(&saved, None).unwrap();
+        assert!(matches!(restored.items(), [
+            Item::Reply {segment:earlier,..}, Item::Tool {ended:Some(status),..},
+            Item::Reply {segment:later,text,..}
+        ] if earlier == "m1" && status == "error" && later == "s2" && text == "nginx is running"));
     }
 
     #[test]
