@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Context, Result, ensure};
@@ -71,11 +72,11 @@ impl Seen {
     }
 }
 
-/// What this process last put at each path with [`replace_document`], and how often it did. Held
+/// What this process last put at each path with [`commit_document`], and how often it did. Held
 /// while a document is put in its place, so whoever holds it sees each write whole or not at all.
 static WRITTEN: Mutex<BTreeMap<PathBuf, (u64, Seen)>> = Mutex::new(BTreeMap::new());
 
-/// A document only [`replace_document`] writes, as it was at one moment, to tell later whether
+/// A document only [`commit_document`] writes, as it was at one moment, to tell later whether
 /// anything but this process changed it since.
 #[derive(Debug)]
 pub(crate) struct Own {
@@ -281,7 +282,13 @@ impl ConfigStore {
 
     /// Writes a unique file beside the destination, flushes it, then renames it
     /// over the destination. A failed write never truncates the old config.
+    /// Once the rename succeeds the caller must adopt the new configuration, even if
+    /// the directory flush emits a separate durability warning.
     pub fn save(&self, config: &AppConfig) -> Result<()> {
+        self.save_with_status(config).map(drop)
+    }
+
+    pub(crate) fn save_with_status(&self, config: &AppConfig) -> Result<Publication> {
         let bytes = encoded(config)?;
         let mut revision = self.revision.lock().unwrap();
         let _lock = self.write_lock()?;
@@ -342,8 +349,8 @@ impl ConfigStore {
         Ok(previous)
     }
 
-    fn replace(&self, bytes: &[u8], revision: &mut Revision) -> Result<()> {
-        replace_document(&self.path, bytes)?;
+    fn replace(&self, bytes: &[u8], revision: &mut Revision) -> Result<Publication> {
+        let publication = commit_document(&self.path, bytes)?;
         *revision = Revision::Loaded(
             Sha256::new()
                 .chain_update(bytes)
@@ -351,7 +358,7 @@ impl ConfigStore {
                 .finalize()
                 .into(),
         );
-        Ok(())
+        Ok(publication)
     }
 
     /// Check the same schema and serialized limit used by save, without I/O.
@@ -383,22 +390,67 @@ fn repair_file_preferences(bytes: &[u8], debug_mode: &mut bool) -> Option<(Vec<u
     Some((fixed, removed))
 }
 
+// Workers and the UI share one notification. Never include paths or document contents.
+static DURABILITY_WARNING: AtomicBool = AtomicBool::new(false);
+
+/// Whether a local document changed but its parent directory could not be flushed since
+/// the desktop last checked.
+pub fn take_durability_warning() -> bool {
+    DURABILITY_WARNING.swap(false, Ordering::Relaxed)
+}
+
+/// The new document is visible. A caller about to perform a dependent operation (such
+/// as writing the keychain) may also need confirmation that the rename was flushed.
+pub(crate) struct Publication(std::io::Result<()>);
+
+impl Publication {
+    pub(crate) fn require_sync(self) -> Result<()> {
+        self.0
+            .context("The document was replaced but its folder could not be synced")
+    }
+}
+
+#[cfg(all(unix, test))]
+thread_local! {
+    pub(crate) static FAIL_NEXT_DIRECTORY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(unix)]
+fn sync_directory(directory: &fs::File) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_NEXT_DIRECTORY_SYNC.replace(false) {
+        return Err(std::io::Error::other("simulated directory sync failure"));
+    }
+    directory.sync_all()
+}
+
+/// For callers requiring a durable write before they may proceed. A sync error
+/// here can mean the new file is already visible.
 pub(crate) fn replace_document(path: &Path, bytes: &[u8]) -> Result<()> {
+    commit_document(path, bytes)?.require_sync()
+}
+
+/// Only return an error while the caller can still discard its candidate.
+pub(crate) fn commit_document(path: &Path, bytes: &[u8]) -> Result<Publication> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).context("创建配置目录失败")?;
+    #[cfg(unix)]
+    let directory =
+        fs::File::open(parent).context("Cannot open the document folder for syncing")?;
     let temporary = parent.join(format!(".arcnix-config-{}.tmp", new_id()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    // Only clean up a temporary file that this call actually created.
+    let mut file = options.open(&temporary).context("创建临时配置文件失败")?;
     let result = (|| -> Result<()> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary).context("创建临时配置文件失败")?;
         file.write_all(bytes).context("写入配置失败")?;
         file.write_all(b"\n")?;
         file.sync_all().context("刷新配置文件失败")?;
@@ -411,15 +463,18 @@ pub(crate) fn replace_document(path: &Path, bytes: &[u8]) -> Result<()> {
             let writes = written.get(path).map_or(0, |(writes, _)| *writes);
             written.insert(path.to_owned(), (writes + 1, seen));
         }
-        drop(written);
-        #[cfg(unix)]
-        fs::File::open(parent)?.sync_all()?;
         Ok(())
     })();
-    if result.is_err() {
+    if let Err(error) = result {
         let _ = fs::remove_file(&temporary);
+        return Err(error);
     }
-    result
+    #[cfg(unix)]
+    if let Err(error) = sync_directory(&directory) {
+        DURABILITY_WARNING.store(true, Ordering::Relaxed);
+        return Ok(Publication(Err(error)));
+    }
+    Ok(Publication(Ok(())))
 }
 
 pub(crate) fn decoded(bytes: &[u8]) -> Result<AppConfig> {
@@ -927,6 +982,50 @@ mod tests {
             ..Default::default()
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_directory_stops_the_write_before_replacement() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new();
+        let store = dir.store();
+        let mut config = AppConfig::default();
+        store.save(&config)?;
+        let before = fs::read(store.path())?;
+        config.settings.debug_mode = true;
+        let parent = store.path().parent().unwrap();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o300))?;
+        let readable = fs::File::open(parent).is_ok();
+        let saved = store.save(&config);
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        // A privileged test process may still be able to open the directory.
+        if !readable {
+            assert!(saved.is_err());
+            assert_eq!(fs::read(store.path())?, before);
+        }
+        store.save(&config)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_sync_warning_keeps_the_published_revision() -> Result<()> {
+        let dir = TestDir::new();
+        let store = dir.store();
+        let stale = dir.store();
+        let mut config = stale.load()?;
+        config.settings.debug_mode = true;
+        FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        store.save(&config)?;
+        assert!(take_durability_warning());
+        assert_eq!(dir.store().load()?, config);
+        assert!(stale.save(&config).is_err());
+        config.settings.debug_mode = false;
+        store.save(&config)?;
+        assert_eq!(dir.store().load()?, config);
+        Ok(())
+    }
+
     #[test]
     fn independent_writers_reject_stale_replacements_and_deletions() {
         let dir = TestDir::new();

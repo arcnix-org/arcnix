@@ -2826,6 +2826,11 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
             polling.transfer_tick();
             preferences_ui::tick(&polling);
             updates_ui::tick(&polling);
+            if arcnix_core::config::store::take_durability_warning() {
+                polling.error(i18n::translate(
+                    "A local file was updated, but its folder could not be synced. The change may be lost if the system crashes.",
+                ));
+            }
         }
     })?;
     // Locale bindings patch the existing document. Remounting it would retire

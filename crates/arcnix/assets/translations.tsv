@@ -2,6 +2,9 @@
 后台任务已停止	The background worker has stopped.
 请先连接原服务器再重试传输	Reconnect to the original server before retrying.
 配置读取失败，已禁止覆盖。请修复配置文件后重新启动。	The configuration could not be read. Repair it and restart before saving changes.
+无法打开文件所在的文件夹进行同步	Cannot open the document folder for syncing
+文件已替换，但无法同步所在文件夹	The document was replaced but its folder could not be synced
+本地文件已更新，但无法同步所在文件夹。如果系统崩溃，此次更改可能会丢失。	A local file was updated, but its folder could not be synced. The change may be lost if the system crashes.
 保存失败: {e:#}	Could not save: {e:#}
 系统软件任务正在执行，请等待完成后切换服务器	Wait for the software operation to finish before switching servers.
 请先新建并选择服务器	Add and select a server first.

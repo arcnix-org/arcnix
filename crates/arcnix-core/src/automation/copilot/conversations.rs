@@ -20,7 +20,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::servers::Identity;
-use crate::config::store::replace_document;
+use crate::config::store::commit_document;
 
 pub const FILE: &str = "conversations.json";
 const VERSION: u32 = 1;
@@ -217,7 +217,7 @@ impl Index {
         Ok(())
     }
 
-    /// The file's bytes without the newline `replace_document` adds.
+    /// The file's bytes without the newline `commit_document` adds.
     fn encoded(&self) -> Result<Vec<u8>> {
         #[derive(Serialize)]
         struct Saved<'a> {
@@ -236,13 +236,16 @@ impl Index {
     /// must load again (slice 5 review 2, finding 3).
     fn save(&self) -> Result<()> {
         let bytes = self.encoded()?;
-        // `replace_document` ends the file with a newline.
+        // `commit_document` ends the file with a newline.
         let file_size = bytes.len() as u64 + 1;
         ensure!(
             file_size <= MAX_BYTES,
             "The conversation index is full. Delete all copilot data to start again."
         );
-        replace_document(&self.path, &bytes).context("Cannot save the conversation index")
+        // Once published, retain this index in memory even if the folder flush warned.
+        commit_document(&self.path, &bytes)
+            .map(drop)
+            .context("Cannot save the conversation index")
     }
 
     /// Records a new conversation and returns it.
@@ -805,6 +808,21 @@ mod tests {
         assert_eq!(fs::read(&file).unwrap(), bytes);
         let reloaded = Index::load(folder.path()).unwrap();
         assert_eq!(reloaded.conversations, conversations);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_sync_warning_does_not_undo_a_published_title() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut index = Index::load(folder.path()).unwrap();
+        let conversation = index
+            .start("server", &identity("web"), "r1", "OpenAI", 1)
+            .unwrap();
+        crate::config::store::FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        index.set_title(&conversation.session_id, "new").unwrap();
+        assert_eq!(index.conversations[0].title, "new");
+        let reloaded = Index::load(folder.path()).unwrap();
+        assert_eq!(index.conversations, reloaded.conversations);
     }
 
     #[cfg(unix)]

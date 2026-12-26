@@ -195,8 +195,15 @@ fn update(store: &ConfigStore, change: impl Fn(&mut AppConfig) -> Result<()>) ->
     loop {
         let mut config = store.load()?;
         change(&mut config)?;
-        match store.save(&config) {
-            Ok(()) => return Ok(config),
+        match store.save_with_status(&config) {
+            Ok(publication) => {
+                // Do not write the keychain unless its pending marker survived the flush.
+                // A published change must never be retried as a competing edit.
+                if config.settings.ai.key_update_pending {
+                    publication.require_sync()?;
+                }
+                return Ok(config);
+            }
             Err(_) if attempts < 3 => attempts += 1,
             Err(error) => return Err(error),
         }
@@ -889,6 +896,23 @@ pub(crate) mod tests {
         assert_ne!(recipient_of(&ai, true).unwrap(), committed());
         ai.model.clear();
         assert_eq!(recipient_of(&ai, true), None, "no route, no recipient");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pending_marker_must_be_synced_before_changing_the_keychain() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = config_with(folder.path(), "custom", "m1", "https://llm.example.net/v1");
+        let keys = FakeKeys::default();
+        crate::config::store::FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        let error = save_key_now(&path, &keys, "fake-key", Account::Same).unwrap_err();
+        assert!(error.to_string().contains("could not be synced"));
+        assert!(keys.changes.borrow().is_empty());
+        assert!(freshness(&path).unwrap().key_update_pending);
+        assert!(read_committed(&path, &keys).is_err());
+        save_key_now(&path, &keys, "fake-key", Account::Same).unwrap();
+        assert!(!freshness(&path).unwrap().key_update_pending);
+        assert_eq!(keys.changes.borrow().len(), 1);
     }
 
     #[test]
