@@ -428,10 +428,36 @@ impl std::error::Error for PublicationLost {}
 pub(crate) struct Publication(std::io::Result<()>);
 
 impl Publication {
+    pub(crate) fn confirmed() -> Self {
+        Self(Ok(()))
+    }
+
     pub(crate) fn require_sync(self) -> Result<()> {
         self.0
             .context("The document was replaced but its folder could not be synced")
     }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteStep {
+    CreateTemp,
+    SyncFile,
+    Rename,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_WRITE_AT: std::cell::Cell<Option<WriteStep>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn inject_failure(step: WriteStep) -> Result<()> {
+    if FAIL_WRITE_AT.get() == Some(step) {
+        FAIL_WRITE_AT.set(None);
+        anyhow::bail!("simulated failure at {step:?}");
+    }
+    Ok(())
 }
 
 #[cfg(all(unix, test))]
@@ -464,20 +490,51 @@ fn sync_directory(directory: &fs::File, parent: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Verify the exact bytes published, including any trailing newline. Recovery snapshots
+/// can contain malformed or unterminated files and must be preserved byte for byte.
 #[cfg(unix)]
-fn matches_document(file: &fs::File, expected: &[u8]) -> std::io::Result<bool> {
+fn matches_document(file: &fs::File, parts: &[&[u8]]) -> std::io::Result<bool> {
     use std::os::unix::fs::FileExt;
     let mut buffer = [0_u8; 8192];
     let mut offset = 0;
-    for chunk in expected.chunks(buffer.len()) {
-        file.read_exact_at(&mut buffer[..chunk.len()], offset)?;
-        if &buffer[..chunk.len()] != chunk {
-            return Ok(false);
+    for part in parts {
+        for chunk in part.chunks(buffer.len()) {
+            file.read_exact_at(&mut buffer[..chunk.len()], offset)?;
+            if &buffer[..chunk.len()] != chunk {
+                return Ok(false);
+            }
+            offset += chunk.len() as u64;
         }
-        offset += chunk.len() as u64;
     }
-    file.read_exact_at(&mut buffer[..1], offset)?;
-    Ok(buffer[0] == b'\n')
+    Ok(true)
+}
+
+/// Keep the file open across the rename so a concurrent replacement cannot reuse its
+/// inode. A successful directory flush alone can also persist another writer's change.
+#[cfg(unix)]
+pub(crate) fn confirm_publication(
+    directory: &fs::File,
+    path: &Path,
+    file: &fs::File,
+    parts: &[&[u8]],
+) -> Result<Publication> {
+    use std::os::unix::fs::MetadataExt;
+    let flushed = sync_directory(directory, document_parent(path));
+    let published = file.metadata().map_err(|_| PublicationLost)?;
+    let length: u64 = parts.iter().map(|part| part.len() as u64).sum();
+    if !matches_document(file, parts).unwrap_or(false)
+        || !fs::symlink_metadata(path).is_ok_and(|active| {
+            (active.dev(), active.ino()) == (published.dev(), published.ino())
+                && active.len() == length
+        })
+    {
+        return Err(PublicationLost.into());
+    }
+    if let Err(error) = flushed {
+        DURABILITY_WARNING.store(true, Ordering::Relaxed);
+        return Ok(Publication(Err(error)));
+    }
+    Ok(Publication::confirmed())
 }
 
 /// A process may have exited after publishing the index but before flushing its
@@ -522,14 +579,14 @@ pub(crate) fn commit_document(path: &Path, bytes: &[u8]) -> Result<Publication> 
         options.read(true).mode(0o600);
     }
     // Only clean up a temporary file that this call actually created.
+    #[cfg(test)]
+    inject_failure(WriteStep::CreateTemp)?;
     let mut file = options.open(&temporary).context("创建临时配置文件失败")?;
-    #[cfg(unix)]
-    let published = file.metadata().inspect_err(|_| {
-        let _ = fs::remove_file(&temporary);
-    })?;
     let result = (|| -> Result<()> {
         file.write_all(bytes).context("写入配置失败")?;
         file.write_all(b"\n")?;
+        #[cfg(test)]
+        inject_failure(WriteStep::SyncFile)?;
         file.sync_all().context("刷新配置文件失败")?;
         // On Unix keep this inode pinned through the post-rename identity check.
         #[cfg(not(unix))]
@@ -537,6 +594,8 @@ pub(crate) fn commit_document(path: &Path, bytes: &[u8]) -> Result<Publication> 
         let mut written = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
         // Read before it takes the document's place: from then on, others may write it.
         let seen = Seen::of(&temporary);
+        #[cfg(test)]
+        inject_failure(WriteStep::Rename)?;
         fs::rename(&temporary, path).context("替换配置文件失败，原配置已保留")?;
         if let Some(seen) = seen {
             let writes = written.get(path).map_or(0, |(writes, _)| *writes);
@@ -550,24 +609,12 @@ pub(crate) fn commit_document(path: &Path, bytes: &[u8]) -> Result<Publication> 
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        let flushed = sync_directory(&directory, parent);
-        // Even a successful directory flush can persist a deletion or a different
-        // writer's replacement. Confirm the destination before adopting the save.
-        if !matches_document(&file, bytes).unwrap_or(false)
-            || !fs::symlink_metadata(path).is_ok_and(|active| {
-                (active.dev(), active.ino()) == (published.dev(), published.ino())
-                    && active.len() == bytes.len() as u64 + 1
-            })
-        {
-            return Err(PublicationLost.into());
-        }
-        if let Err(error) = flushed {
-            DURABILITY_WARNING.store(true, Ordering::Relaxed);
-            return Ok(Publication(Err(error)));
-        }
+        confirm_publication(&directory, path, &file, &[bytes, b"\n"])
     }
-    Ok(Publication(Ok(())))
+    #[cfg(not(unix))]
+    {
+        Ok(Publication::confirmed())
+    }
 }
 
 pub(crate) fn decoded(bytes: &[u8]) -> Result<AppConfig> {
@@ -1140,6 +1187,33 @@ mod tests {
             assert_eq!(fs::read(store.path())?, before);
         }
         store.save(&config)?;
+        Ok(())
+    }
+
+    #[test]
+    fn prepublication_failures_preserve_the_document_and_leave_the_handle_retryable() -> Result<()>
+    {
+        let dir = TestDir::new();
+        let store = dir.store();
+        let mut config = AppConfig::default();
+        store.save(&config)?;
+        for step in [
+            WriteStep::CreateTemp,
+            WriteStep::SyncFile,
+            WriteStep::Rename,
+        ] {
+            let original = fs::read(store.path())?;
+            config.settings.debug_mode = !config.settings.debug_mode;
+            FAIL_WRITE_AT.set(Some(step));
+            assert!(store.save(&config).is_err(), "{step:?}");
+            assert!(FAIL_WRITE_AT.get().is_none(), "{step:?} was not reached");
+            assert_eq!(fs::read(store.path())?, original);
+            for entry in fs::read_dir(store.path().parent().unwrap())? {
+                assert!(!entry?.file_name().to_string_lossy().ends_with(".tmp"));
+            }
+            store.save(&config)?;
+            assert_eq!(dir.store().load()?, config);
+        }
         Ok(())
     }
 

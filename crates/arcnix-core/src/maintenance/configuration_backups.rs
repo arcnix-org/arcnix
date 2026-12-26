@@ -102,19 +102,27 @@ fn ensure_missing(path: &Path) -> Result<()> {
         Err(e) => Err(e).context("Cannot inspect backup destination"),
     }
 }
+/// Startup repair and restore can only proceed once the recovery copy is durable.
 pub(crate) fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+    publish_snapshot(path, bytes)?.require_sync()
+}
+
+fn publish_snapshot(path: &Path, bytes: &[u8]) -> Result<store::Publication> {
     let parent = path.parent().context("Backup folder is missing")?;
     ensure!(
         fs::canonicalize(parent)? == parent,
         "Backup folder changed; review again"
     );
+    #[cfg(unix)]
+    let directory =
+        fs::File::open(parent).context("Cannot open the document folder for syncing")?;
     let temporary = parent.join(format!(".arcnix-config-snapshot-{}.tmp", new_id()));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.read(true).mode(0o600);
     }
     // Cleanup only starts after this process actually created the temporary file.
     let mut file = options
@@ -123,16 +131,22 @@ pub(crate) fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
     let result = (|| -> Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
+        #[cfg(not(unix))]
         drop(file);
-        crate::files::local::rename(&temporary, path)?;
-        #[cfg(unix)]
-        fs::File::open(parent)?.sync_all()?;
-        Ok(())
+        crate::files::local::rename(&temporary, path)
     })();
-    if result.is_err() {
+    if let Err(error) = result {
         let _ = fs::remove_file(&temporary);
+        return Err(error);
     }
-    result
+    #[cfg(unix)]
+    {
+        store::confirm_publication(&directory, path, &file, &[bytes])
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(store::Publication::confirmed())
+    }
 }
 #[derive(Clone)]
 pub struct ExportPlan {
@@ -158,7 +172,9 @@ impl ExportPlan {
             "Backup preview changed; review again"
         );
         store::decoded(&self.bytes)?;
-        publish(&self.destination, &self.bytes)
+        // A visible export consumes its destination. Report a flush warning through
+        // the desktop instead of inviting a retry that must fail the no-overwrite check.
+        publish_snapshot(&self.destination, &self.bytes).map(drop)
     }
 }
 #[derive(Clone)]
@@ -403,6 +419,61 @@ mod tests {
                 .starts_with(".arcnix-config-snapshot-")
         }));
     }
+    #[cfg(unix)]
+    #[test]
+    fn export_keeps_a_visible_snapshot_on_a_flush_warning_but_rejects_lost_contents() {
+        let root = Root::new();
+        let config = sample(&root);
+        let export = prepare_export(&config, &root.0, "export.json").unwrap();
+        store::FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        export.write().unwrap();
+        assert!(!store::FAIL_NEXT_DIRECTORY_SYNC.get());
+        assert_eq!(*read(&export.destination).unwrap().config, config);
+        assert!(export.write().is_err(), "an export cannot overwrite itself");
+        let changed = prepare_export(&config, &root.0, "other.json").unwrap();
+        store::BEFORE_DIRECTORY_SYNC.set(Some(|parent| {
+            let path = parent.join("other.json");
+            let mut bytes = fs::read(&path).unwrap();
+            bytes[0] = b'!';
+            fs::write(path, bytes).unwrap();
+        }));
+        assert!(changed.write().unwrap_err().is::<store::PublicationLost>());
+        assert_eq!(fs::read(&changed.destination).unwrap()[0], b'!');
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_requires_a_synced_recovery_copy_but_adopts_a_visible_restored_config() {
+        let root = Root::new();
+        let export = prepare_export(&sample(&root), &root.0, "export.json").unwrap();
+        export.write().unwrap();
+        let source = read(&export.destination).unwrap();
+        let store = ConfigStore::at(root.path("config.json"));
+        let current = AppConfig::default();
+        store.save(&current).unwrap();
+        let original = fs::read(store.path()).unwrap();
+        let plan = prepare_restore(&source, &current, store.path()).unwrap();
+
+        // The first directory flush is for the recovery copy. The active file
+        // must not be replaced until a durable copy is available.
+        store::FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        assert!(plan.apply(&current, &store).is_err());
+        assert_eq!(fs::read(store.path()).unwrap(), original);
+
+        // Fail only the second flush, after the restored file is already visible.
+        store::BEFORE_DIRECTORY_SYNC.set(Some(|_| {
+            store::BEFORE_DIRECTORY_SYNC.set(Some(|_| store::FAIL_NEXT_DIRECTORY_SYNC.set(true)));
+        }));
+        let restored = plan.apply(&current, &store).unwrap();
+        assert!(store::BEFORE_DIRECTORY_SYNC.take().is_none());
+        assert_eq!(fs::read(restored.previous.unwrap()).unwrap(), original);
+        assert_eq!(
+            ConfigStore::at(store.path().to_owned()).load().unwrap(),
+            restored.config
+        );
+        store.save(&restored.config).unwrap();
+    }
+
     #[test]
     fn restore_preserves_local_trust_and_original_bytes_and_refuses_stale_inputs() {
         let root = Root::new();
