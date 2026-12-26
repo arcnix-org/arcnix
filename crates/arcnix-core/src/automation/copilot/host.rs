@@ -777,6 +777,11 @@ impl<H: ToolHost> Host<H> {
         self.index
             .check(session, &target.identity, self.snapshot.recipient())
             .map_err(|refused| Refusal::Send(SendError::Blocked(Blocked::Conversation(refused))))?;
+        self.register(session, target)
+    }
+
+    /// The caller checked the binding or has explicit consent to change its recipient.
+    fn register(&mut self, session: &str, target: &Target) -> Result<(), Refusal> {
         let binding = Binding {
             identity: target.identity.clone(),
             account: target.account.clone(),
@@ -1020,10 +1025,21 @@ impl<H: ToolHost> Host<H> {
                     return Err(Refusal::Moved);
                 }
                 let recipient = self.snapshot.recipient().to_owned();
-                self.index
-                    .rebind(&session, &target.identity, &recipient, &self.provider)
-                    .map_err(|error| Refusal::Index(format!("{error:#}")))?;
-                self.ensure_open(&session, &target)?;
+                match self.index.check(&session, &target.identity, &recipient) {
+                    Ok(_) | Err(Refused::OtherRecipient) => {}
+                    Err(refused) => return Err(Refusal::Index(refused.message().into())),
+                }
+                // Keep the original read-only binding until the checked reopen succeeds.
+                // The host handles no sends or tool calls between registration and rebind.
+                self.register(&session, &target)?;
+                if let Err(error) =
+                    self.index
+                        .rebind(&session, &target.identity, &recipient, &self.provider)
+                {
+                    self.worker.revoke(&session);
+                    self.bindings.remove(&session);
+                    return Err(Refusal::Index(format!("{error:#}")));
+                }
                 Ok(Done::Shown(session))
             }
             Command::Rename {
@@ -1547,6 +1563,22 @@ pub(crate) mod tests {
     /// Arcnix started again over the same copilot folder and settings: a new runtime, whose
     /// `session/hydrate` answers `transcript`, and a host that has shown nothing yet.
     fn restarted<H: ToolHost>(host: Host<H>, transcript: Value) -> (Host<NoTools>, Asked) {
+        restarted_with(
+            host,
+            Box::new(move |method, params| {
+                if method == "session/hydrate" {
+                    transcript.clone()
+                } else {
+                    faithful(method, params)
+                }
+            }),
+        )
+    }
+
+    fn restarted_with<H: ToolHost>(
+        host: Host<H>,
+        answer: super::super::testing::Answer,
+    ) -> (Host<NoTools>, Asked) {
         let Host {
             snapshot,
             layout,
@@ -1554,13 +1586,7 @@ pub(crate) mod tests {
             provider,
             ..
         } = host;
-        let (connection, asked) = runtime(Box::new(move |method, params| {
-            if method == "session/hydrate" {
-                transcript.clone()
-            } else {
-                faithful(method, params)
-            }
-        }));
+        let (connection, asked) = runtime(answer);
         let worker = Worker::new(Arc::new(connection), &snapshot, Arc::new(NoTools));
         let index = Index::load(layout.base()).unwrap();
         let host = Host::new(worker, index, snapshot, layout, settings, provider);
@@ -1662,6 +1688,112 @@ pub(crate) mod tests {
             }),
             Err(Refusal::Open(_))
         ));
+    }
+
+    #[test]
+    fn reopening_retries_failed_history_and_keeps_live_turns_once() {
+        use serde_json::json;
+
+        let (mut host, _, _root) = host();
+        let Ok(Done::Shown(session)) = host.handle(send_text(&host, None, "Earlier")) else {
+            panic!("a conversation")
+        };
+        let sent = std::cell::Cell::new(None);
+        let (mut host, asked) = restarted_with(
+            host,
+            Box::new(move |method, params| {
+                match method {
+                    "turn/start" => sent.set(Some(params["turn_id"].clone())),
+                    "session/hydrate" => {
+                        let Some(turn) = sent.take() else {
+                            return json!({});
+                        };
+                        let mut history = kept("Earlier");
+                        history["messages"].as_array_mut().unwrap().push(json!({
+                            "role": "user", "turn_id": turn, "thread_id": "T2", "content": "Later"
+                        }));
+                        history["messages"].as_array_mut().unwrap().push(json!({
+                            "role": "assistant", "thread_id": "T2", "content": "Already streaming"
+                        }));
+                        return history;
+                    }
+                    _ => {}
+                }
+                faithful(method, params)
+            }),
+        );
+        let open = Command::Open {
+            server: "server-1".into(),
+            session: Some(session.clone()),
+        };
+        host.handle(open.clone()).unwrap();
+        let view = host.view("server-1", &session);
+        assert!(view.registered && matches!(&view.items[..], [Item::Notice(_)]));
+        host.handle(send_text(&host, Some(&session), "Later"))
+            .unwrap();
+        host.handle(open.clone()).unwrap();
+        host.handle(open).unwrap();
+        assert_eq!(count(&asked, "session/hydrate"), 2);
+        assert_eq!(count(&asked, "peer/tools/register"), 1);
+        assert_eq!(count(&asked, "turn/start"), 1);
+        assert!(matches!(&host.view("server-1", &session).items[..],
+            [Item::User { text: first, .. }, Item::Reply { .. }, Item::User { text: second, confirmed: false, .. }]
+            if first == "Earlier" && second == "Later"
+        ));
+    }
+
+    #[test]
+    fn an_empty_history_is_cached_even_when_registration_needs_renewal() {
+        let (mut host, _, _root) = host();
+        let Ok(Done::Shown(session)) = host.handle(send_text(&host, None, "Earlier")) else {
+            panic!("a conversation")
+        };
+        let (mut host, asked) = restarted(host, serde_json::json!({"messages": []}));
+        let open = Command::Open {
+            server: "server-1".into(),
+            session: Some(session.clone()),
+        };
+        host.handle(open.clone()).unwrap();
+        host.worker.revoke(&session);
+        host.handle(open).unwrap();
+        let view = host.view("server-1", &session);
+        assert!(view.registered && view.items.is_empty());
+        assert_eq!(count(&asked, "session/hydrate"), 1);
+        assert_eq!(count(&asked, "peer/tools/register"), 2);
+    }
+
+    #[test]
+    fn same_second_resume_uses_the_last_usable_insertion_after_restart() {
+        let (mut host, _, _root) = host();
+        let identity = host.target("server-1").unwrap().identity;
+        let recipient = host.snapshot.recipient().to_owned();
+        let [first, second, interrupted] = std::array::from_fn(|_| {
+            host.index
+                .start("server-1", &identity, &recipient, "Custom", 1_000)
+                .unwrap()
+                .session_id
+        });
+        host.index.opened(&first, 3, None).unwrap();
+        host.index.opened(&second, 3, None).unwrap();
+        host.index.touch(&second, 999).unwrap();
+        assert_eq!(
+            host.index.resume(&identity, &recipient).unwrap().session_id,
+            interrupted
+        );
+
+        let (mut host, _) = restarted(host, kept("Second"));
+        let listed = host.listed("server-1");
+        assert_eq!(listed[0].session, interrupted);
+        assert!(listed[0].read_only.is_some());
+        assert_eq!(listed[1].session, second);
+        assert_eq!(listed[2].session, first);
+        assert_eq!(
+            host.handle(Command::Open {
+                server: "server-1".into(),
+                session: None
+            }),
+            Ok(Done::Shown(second))
+        );
     }
 
     /// History lists the server's conversations, most recent first, with those of another
@@ -1978,6 +2110,71 @@ pub(crate) mod tests {
             }),
             Err(Refusal::Index(_))
         ));
+    }
+
+    #[test]
+    fn a_failed_continue_preserves_the_provider_and_can_be_retried() {
+        let (mut host, _, _root) = host();
+        let identity = host.target("server-1").unwrap().identity;
+        let session = host
+            .index
+            .start("server-1", &identity, "recipient-b", "Other AI", now())
+            .unwrap()
+            .session_id;
+        host.index.opened(&session, 3, None).unwrap();
+        let first = std::cell::Cell::new(true);
+        let (mut host, asked) = restarted_with(
+            host,
+            Box::new(move |method, params| {
+                if method == "session/hydrate" {
+                    return kept("Earlier");
+                }
+                let mut response = faithful(method, params);
+                if method == "session/tool_list/get" && first.replace(false) {
+                    response["version"] = serde_json::json!(55);
+                }
+                response
+            }),
+        );
+        let open = Command::Open {
+            server: "server-1".into(),
+            session: Some(session.clone()),
+        };
+        let change = Command::Continue {
+            server: "server-1".into(),
+            session: session.clone(),
+            expected: host.destination("").expected("server-1"),
+        };
+        host.handle(open.clone()).unwrap();
+        assert!(matches!(host.handle(change.clone()), Err(Refusal::Open(_))));
+        let saved = Index::load(host.layout.base()).unwrap();
+        let original = saved.check(&session, &identity, "recipient-b").unwrap();
+        assert_eq!(original.provider, "Other AI");
+        assert_eq!(original.tool_list_version, Some(3));
+        host.handle(open.clone()).unwrap();
+        let view = host.view("server-1", &session);
+        assert_eq!(view.other_provider.as_deref(), Some("Other AI"));
+        assert!(view.read_only.is_some() && !view.registered);
+        assert_eq!(count(&asked, "peer/tools/register"), 0);
+
+        host.handle(change).unwrap();
+        let saved = Index::load(host.layout.base()).unwrap();
+        assert_eq!(
+            saved
+                .check(&session, &identity, host.snapshot.recipient())
+                .unwrap()
+                .provider,
+            "Custom"
+        );
+        host.worker.revoke(&session);
+        host.handle(open).unwrap();
+        let view = host.view("server-1", &session);
+        assert!(view.read_only.is_none() && view.registered);
+        assert_eq!(view.items.len(), 2);
+        assert_eq!(count(&asked, "session/hydrate"), 1);
+        assert_eq!(count(&asked, "session/tool_list/get"), 3);
+        assert_eq!(count(&asked, "peer/tools/register"), 2);
+        assert_eq!(count(&asked, "turn/start"), 0);
     }
 
     /// A host whose server connection holds the login `hunter2`.
