@@ -901,6 +901,128 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Input::Event(_))));
     }
 
+    /// Queue both sides of Stop before the worker can consume any deltas.
+    /// Check progress by protocol order, independent of the machine's frame rate.
+    #[test]
+    fn stop_interrupts_between_two_stream_bursts_without_losing_text() {
+        use std::cell::Cell;
+
+        use arcnix_core::automation::copilot::connection::Inbound;
+        use arcnix_core::automation::copilot::testing::Scripted;
+        use arcnix_core::automation::copilot::worker::Item;
+        use serde_json::json;
+
+        const BURST: usize = 4096;
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("apps").join("octos");
+        let path = settings_at(root.path(), "http://127.0.0.1:9/v1");
+        save_server_as(&path, "deploy");
+        let layout = Layout::open(&base).unwrap();
+        let owner = Owner::acquire(&layout).unwrap().unwrap();
+        let scripted = Scripted::default();
+        let supervisor =
+            Supervisor::new(owner, path, Keys, scripted.clone(), Arc::new(NoServerReads))
+                .with_any_provider();
+        let (sender, inputs) = mpsc::channel();
+        let stop_queued = Cell::new(None::<Instant>);
+        let frames = Cell::new(0usize);
+        let last = Cell::new(0usize);
+        let report = |report| match report {
+            Report::Phase(Phase::Failed(reason)) => panic!("{reason}"),
+            Report::Refused { message, .. } => panic!("{message}"),
+            Report::Destination(Some(shown)) => {
+                sender
+                    .send(Input::Command(
+                        Command::Send {
+                            server: "server-1".into(),
+                            session: None,
+                            text: "Inspect".into(),
+                            expected: shown.expected("server-1"),
+                            context: None,
+                            attachments: Vec::new(),
+                        },
+                        0,
+                    ))
+                    .unwrap();
+            }
+            Report::Shown { session, .. } => {
+                let generation = scripted.runtime(0).0.generation();
+                let turn = scripted.writes(0, "turn/start")[0]["turn_id"].clone();
+                for seq in 1..=2 * BURST {
+                    if seq == BURST + 1 {
+                        stop_queued.set(Some(Instant::now()));
+                        sender
+                            .send(Input::Command(
+                                Command::Stop {
+                                    session: session.clone(),
+                                },
+                                0,
+                            ))
+                            .unwrap();
+                    }
+                    let text = if seq <= BURST { "a" } else { "b" };
+                    let params = json!({
+                        "session_id": session, "turn_id": turn, "thread_id": turn, "seq": seq,
+                        "payload": {
+                            "type": "assistant_delta",
+                            "data": {"assistant_segment_id":"s", "text":text}
+                        }
+                    });
+                    let frame = Inbound {
+                        generation,
+                        seq: seq as u64,
+                        method: "projection/envelope".into(),
+                        params,
+                        id: None,
+                        received: Instant::now(),
+                    };
+                    sender.send(Input::Event(Event::Inbound(frame))).unwrap();
+                }
+                sender.send(Input::Quit).unwrap();
+            }
+            Report::Views(views) => {
+                let Some(Item::Reply { text, .. }) =
+                    views.values().next().and_then(|view| view.items.last())
+                else {
+                    return;
+                };
+                let interrupts = scripted.writes(0, "turn/interrupt");
+                let length = text.len();
+                assert!(length > last.get());
+                if length <= BURST {
+                    assert!(interrupts.is_empty());
+                } else {
+                    assert_eq!(interrupts.len(), 1);
+                    assert_eq!(
+                        interrupts[0]["turn_id"],
+                        scripted.writes(0, "turn/start")[0]["turn_id"]
+                    );
+                    if last.get() <= BURST {
+                        assert_eq!(
+                            last.get(),
+                            BURST,
+                            "the complete pre-stop frame was delivered"
+                        );
+                        eprintln!(
+                            "Stop queued to first post-interrupt frame in {:?}",
+                            stop_queued.get().unwrap().elapsed()
+                        );
+                    }
+                }
+                assert_eq!(
+                    *text,
+                    "a".repeat(length.min(BURST)) + &"b".repeat(length.saturating_sub(BURST))
+                );
+                frames.set(frames.get() + 1);
+                last.set(length);
+            }
+            _ => {}
+        };
+        serve(&base, supervisor, &sender, &inputs, &report);
+        assert_eq!(last.get(), 2 * BURST);
+        assert!(frames.get() < 2 * BURST, "text updates shared frames");
+    }
+
     /// A host that reads nothing, for tests: every read fails.
     struct NoServerReads;
     impl ToolHost for NoServerReads {

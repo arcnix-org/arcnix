@@ -602,6 +602,8 @@ impl<H: ToolHost> Host<H> {
     /// and a local place by what its workspace found only: neither ever stands in for the other. A
     /// WSL profile is one or the other by how it is saved to connect now.
     fn find(&self, config: &AppConfig, server: &str) -> Result<Target, Refusal> {
+        #[cfg(test)]
+        tests::TARGET_LOOKUPS.set(tests::TARGET_LOOKUPS.get() + 1);
         let profile = config.servers.iter().find(|profile| profile.id == server);
         if let Some(opened) = &self.locals {
             let distribution = profile.and_then(|profile| profile.direct_wsl());
@@ -1244,13 +1246,18 @@ impl<H: ToolHost> Host<H> {
         let config = (!sessions.is_empty())
             .then(|| ConfigStore::at(self.settings.clone()).load().ok())
             .flatten();
+        // Resolve each server only once, even when many conversations share
+        // it. Neither a successful lookup nor a refusal outlives this snapshot.
+        let mut targets = HashMap::new();
         let mut views: Vec<_> = sessions
             .into_iter()
             .map(|(session, server)| {
-                let target = config
-                    .as_ref()
-                    .and_then(|config| self.find(config, &server).ok());
-                let view = self.view_details(&session, target);
+                let target = targets.entry(server).or_insert_with_key(|server| {
+                    config
+                        .as_ref()
+                        .and_then(|config| self.find(config, server).ok())
+                });
+                let view = self.view_details(&session, target.as_ref());
                 (session, view)
             })
             .collect();
@@ -1322,7 +1329,7 @@ impl<H: ToolHost> Host<H> {
     /// A conversation as the panel shows it, read-only when it is not the server's current
     /// identity's or not bound to the runtime's recipient.
     pub fn view(&self, server: &str, session: &str) -> ConversationView {
-        let mut view = self.view_details(session, self.target(server).ok());
+        let mut view = self.view_details(session, self.target(server).ok().as_ref());
         view.items = self.items(session).to_vec();
         view
     }
@@ -1334,7 +1341,7 @@ impl<H: ToolHost> Host<H> {
             .unwrap_or_default()
     }
 
-    fn view_details(&self, session: &str, target: Option<Target>) -> ConversationView {
+    fn view_details(&self, session: &str, target: Option<&Target>) -> ConversationView {
         let registered = self.worker.ticket(session).is_some();
         let read_only = match target {
             Some(target) => self
@@ -1595,6 +1602,76 @@ pub(crate) mod tests {
 
     fn count(asked: &Asked, method: &str) -> usize {
         methods(asked).iter().filter(|m| *m == method).count()
+    }
+
+    thread_local! {
+        pub(super) static TARGET_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn idle_snapshots_read_once_and_resolve_each_distinct_server_once() {
+        use crate::config::store::DOCUMENT_READS;
+
+        let (mut host, _, _root) = host();
+        let target = host.target("server-1").unwrap();
+        let mut opened = 0;
+        for size in [0, 1, 20, 100] {
+            while opened < size {
+                let session = host
+                    .index
+                    .start("server-1", &target.identity, "other", "Other", opened)
+                    .unwrap()
+                    .session_id;
+                host.worker
+                    .show_to_read(
+                        &session,
+                        Bound {
+                            conversation: session.clone(),
+                            server: target.server.clone(),
+                            account: target.account.clone(),
+                            place: target.place,
+                        },
+                    )
+                    .unwrap();
+                opened += 1;
+            }
+            let mut views = host.views();
+            assert_eq!(views.len(), size as usize);
+            let reads = DOCUMENT_READS.get();
+            let lookups = TARGET_LOOKUPS.get();
+            for _ in 0..3 {
+                assert!(host.snapshot_views(Some(&mut views)).is_none());
+            }
+            let expected = if size == 0 { 0 } else { 3 };
+            assert_eq!(DOCUMENT_READS.get() - reads, expected, "{size} sessions");
+            assert_eq!(TARGET_LOOKUPS.get() - lookups, expected, "{size} sessions");
+        }
+
+        // A missing server is a separate lookup, shared only by its own sessions.
+        for session in ["missing-a", "missing-b"] {
+            host.worker
+                .show_to_read(
+                    session,
+                    Bound {
+                        conversation: session.into(),
+                        server: "missing".into(),
+                        account: target.account.clone(),
+                        place: target.place,
+                    },
+                )
+                .unwrap();
+        }
+        let lookups = TARGET_LOOKUPS.get();
+        let views = host.views();
+        assert_eq!(TARGET_LOOKUPS.get() - lookups, 2);
+        for (id, view) in views {
+            let expected = if id.starts_with("missing-") {
+                "Read-only"
+            } else {
+                Refused::OtherRecipient.message()
+            };
+            assert_eq!(view.read_only, Some(expected));
+        }
     }
 
     #[test]

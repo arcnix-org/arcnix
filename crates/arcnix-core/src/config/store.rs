@@ -17,6 +17,12 @@ use crate::config::model::{
     AppConfig, AuthMethod, ServerGroup, ServerProfile, TrustedHost, new_id,
 };
 
+#[cfg(test)]
+thread_local! {
+    // Count actual document reads on this test's thread, including reads from fresh handles.
+    pub(crate) static DOCUMENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 const SCHEMA_VERSION: u32 = 1;
 const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -198,6 +204,8 @@ impl ConfigStore {
     }
 
     fn read_document(&self) -> Result<Option<Vec<u8>>> {
+        #[cfg(test)]
+        DOCUMENT_READS.set(DOCUMENT_READS.get() + 1);
         let file = match fs::File::open(&self.path) {
             Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
