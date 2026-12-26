@@ -175,9 +175,15 @@ formatting settings. Compilation, Clippy and tests use **Rust 1.100.0**.
 Arcnix distributes new versions through GitHub Releases. All workspace crates
 set `publish = false` in their Cargo manifests.
 
-## Copilot 候选版本
+## 正式版本验收记录
 
-候选版本为 `0.8.0-rc.1`。下方的手动验收仍需使用打包后的应用完成。
+每个标签在发布 PR 中单独保留验收记录。复制下方适用的检查项，逐项记录标签、源提交、平台、安装包校验值、测试人、日期及结果依据。注明未执行或无法执行的项目。正式安装包需要单独验收。
+
+新发布的 `release-manifest.json` 为每个包提供 `features` 数组，列出打包矩阵中启用的 Arcnix 特性名称。空数组表示未选择可选特性。旧清单缺少该字段时，可查阅对应标签下的 `tools/release_targets.py`（如有）。合并官网同步 PR 前，对照实际构建核对中英文说明中的平台和操作范围。已合并的 PR 标题可能包含正式包未启用的实验功能。
+
+## Copilot 0.8.0 验收清单
+
+当时的候选版本为 `0.8.0-rc.1`。下方列出升级和安装包的验收方法，未勾选的条目表示本文档没有记录结果。
 
 ### 打 tag 之前
 
