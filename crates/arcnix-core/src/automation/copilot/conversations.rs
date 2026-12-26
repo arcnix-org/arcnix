@@ -15,12 +15,13 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::servers::Identity;
-use crate::config::store::commit_document;
+use crate::config::store::{Publication, commit_document, sync_document_parent};
 
 pub const FILE: &str = "conversations.json";
 const VERSION: u32 = 1;
@@ -110,6 +111,7 @@ impl OpenRefused {
 pub enum Refused {
     Unknown,
     Probe,
+    UnconfirmedBinding,
     PreviousIdentity,
     OtherRecipient,
 }
@@ -119,6 +121,9 @@ impl Refused {
         match self {
             Self::Unknown => "This conversation is not in the copilot's index.",
             Self::Probe => "A connection test is not a conversation.",
+            Self::UnconfirmedBinding => {
+                "The conversation provider could not be saved reliably. Try again before sending."
+            }
             Self::PreviousIdentity => {
                 "This conversation belongs to the server's previous identity. It is kept as read-only history."
             }
@@ -156,6 +161,8 @@ pub struct Index {
     /// new: a saved conversation without a version had an interrupted first open, and setting its
     /// kernel list again could overwrite a list the runtime already holds.
     fresh: HashSet<String>,
+    // One writer owns the entire index. A directory flush covers all published bindings.
+    binding_sync_pending: AtomicBool,
 }
 
 impl Index {
@@ -163,7 +170,23 @@ impl Index {
     /// an error and is left as it is.
     pub fn load(folder: &Path) -> Result<Self> {
         let path = folder.join(FILE);
-        let document = match fs::metadata(&path) {
+        let document = Self::read_document(&path)?;
+        let index = Self {
+            // A previous process could have exited after a rename but before the flush.
+            binding_sync_pending: AtomicBool::new(
+                !document.conversations.is_empty() && sync_document_parent(&path).is_err(),
+            ),
+            path,
+            conversations: document.conversations,
+            probes: document.probes,
+            fresh: HashSet::new(),
+        };
+        index.validate()?;
+        Ok(index)
+    }
+
+    fn read_document(path: &Path) -> Result<Document> {
+        Ok(match fs::metadata(path) {
             Err(error) if error.kind() == ErrorKind::NotFound => Document {
                 version: VERSION,
                 conversations: Vec::new(),
@@ -175,7 +198,7 @@ impl Index {
                     meta.len() <= MAX_BYTES,
                     "The conversation index is too large"
                 );
-                let bytes = fs::read(&path).context("Cannot read the conversation index")?;
+                let bytes = fs::read(path).context("Cannot read the conversation index")?;
                 let document: Document = serde_json::from_slice(&bytes)
                     .context("The conversation index is damaged; it was left unchanged")?;
                 ensure!(
@@ -185,15 +208,7 @@ impl Index {
                 );
                 document
             }
-        };
-        let index = Self {
-            path,
-            conversations: document.conversations,
-            probes: document.probes,
-            fresh: HashSet::new(),
-        };
-        index.validate()?;
-        Ok(index)
+        })
     }
 
     fn validate(&self) -> Result<()> {
@@ -234,7 +249,7 @@ impl Index {
 
     /// Writes the index, unless the file would be larger than `load` accepts: an index that saves
     /// must load again (slice 5 review 2, finding 3).
-    fn save(&self) -> Result<()> {
+    fn save(&self) -> Result<Publication> {
         let bytes = self.encoded()?;
         // `commit_document` ends the file with a newline.
         let file_size = bytes.len() as u64 + 1;
@@ -242,10 +257,7 @@ impl Index {
             file_size <= MAX_BYTES,
             "The conversation index is full. Delete all copilot data to start again."
         );
-        // Once published, retain this index in memory even if the folder flush warned.
-        commit_document(&self.path, &bytes)
-            .map(drop)
-            .context("Cannot save the conversation index")
+        commit_document(&self.path, &bytes).context("Cannot save the conversation index")
     }
 
     /// Records a new conversation and returns it.
@@ -292,7 +304,7 @@ impl Index {
 
     /// Saves, or puts the change back with `undo` when the file cannot be written, so memory never
     /// holds what the disk does not.
-    fn save_or_undo(&mut self, undo: impl FnOnce(&mut Self)) -> Result<()> {
+    fn save_or_undo(&mut self, undo: impl FnOnce(&mut Self)) -> Result<Publication> {
         let result = self.save();
         if result.is_err() {
             undo(self);
@@ -301,6 +313,14 @@ impl Index {
     }
 
     fn update(&mut self, session_id: &str, change: impl FnOnce(&mut Conversation)) -> Result<()> {
+        self.publish_update(session_id, change).map(drop)
+    }
+
+    fn publish_update(
+        &mut self,
+        session_id: &str,
+        change: impl FnOnce(&mut Conversation),
+    ) -> Result<Publication> {
         let Some(position) = self
             .conversations
             .iter()
@@ -403,10 +423,16 @@ impl Index {
             Ok(_) => return Ok(()),
             Err(refused) => bail!(refused.message()),
         }
-        self.update(session_id, |c| {
+        let publication = self.publish_update(session_id, |c| {
             c.recipient = recipient.to_owned();
             c.provider = provider.to_owned();
-        })
+        })?;
+        // Never undo a visible rename. The send gate must confirm persistence first,
+        // or a crash could expose the next provider's messages to the previous one.
+        let synced = publication.require_sync();
+        self.binding_sync_pending
+            .store(synced.is_err(), Ordering::Relaxed);
+        synced
     }
 
     /// The binding check for every send and tool call: the session is a conversation of this
@@ -429,7 +455,20 @@ impl Index {
             });
         };
         match standing(conversation, Some(identity), recipient) {
-            Standing::Current => Ok(conversation),
+            Standing::Current => {
+                if self.binding_sync_pending.load(Ordering::Relaxed) {
+                    // Retry the flush before reading the index again. A folder replacement
+                    // or a missing index must not confirm an in-memory binding.
+                    let published = sync_document_parent(&self.path)
+                        .and_then(|()| Self::read_document(&self.path))
+                        .map_err(|_| Refused::UnconfirmedBinding)?;
+                    if published.conversations != self.conversations {
+                        return Err(Refused::UnconfirmedBinding);
+                    }
+                    self.binding_sync_pending.store(false, Ordering::Relaxed);
+                }
+                Ok(conversation)
+            }
             Standing::PreviousIdentity => Err(Refused::PreviousIdentity),
             Standing::OtherRecipient => Err(Refused::OtherRecipient),
         }
@@ -808,6 +847,38 @@ mod tests {
         assert_eq!(fs::read(&file).unwrap(), bytes);
         let reloaded = Index::load(folder.path()).unwrap();
         assert_eq!(reloaded.conversations, conversations);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_published_rebind_blocks_sends_until_the_index_is_synced_even_after_reload() {
+        use crate::config::store::FAIL_NEXT_DIRECTORY_SYNC;
+        let folder = tempfile::tempdir().unwrap();
+        let mut index = Index::load(folder.path()).unwrap();
+        let web = identity("web");
+        let session = index
+            .start("server", &web, "a", "First", 1)
+            .unwrap()
+            .session_id;
+        index.opened(&session, 1, None).unwrap();
+        FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        assert!(index.rebind(&session, &web, "b", "Second").is_err());
+        assert_eq!(index.conversation(&session).unwrap().recipient, "b");
+        assert_eq!(
+            index.check(&session, &web, "a"),
+            Err(Refused::OtherRecipient)
+        );
+        FAIL_NEXT_DIRECTORY_SYNC.set(true);
+        let reloaded = Index::load(folder.path()).unwrap();
+        assert_eq!(index.conversations, reloaded.conversations);
+        for current in [&index, &reloaded] {
+            FAIL_NEXT_DIRECTORY_SYNC.set(true);
+            assert_eq!(
+                current.check(&session, &web, "b"),
+                Err(Refused::UnconfirmedBinding)
+            );
+            assert!(current.check(&session, &web, "b").is_ok());
+        }
     }
 
     #[cfg(unix)]

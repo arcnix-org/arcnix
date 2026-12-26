@@ -416,12 +416,42 @@ thread_local! {
 }
 
 #[cfg(unix)]
-fn sync_directory(directory: &fs::File) -> std::io::Result<()> {
+fn sync_directory(directory: &fs::File, parent: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
     #[cfg(test)]
     if FAIL_NEXT_DIRECTORY_SYNC.replace(false) {
         return Err(std::io::Error::other("simulated directory sync failure"));
     }
-    directory.sync_all()
+    directory.sync_all()?;
+    // The temporary file and rename resolve the path again. A replacement folder
+    // (or a retargeted symlink) would leave the actual rename unconfirmed.
+    let opened = directory.metadata()?;
+    let current = fs::metadata(parent)?;
+    if (opened.dev(), opened.ino()) != (current.dev(), current.ino()) {
+        return Err(std::io::Error::other(
+            "The document folder changed during the write",
+        ));
+    }
+    Ok(())
+}
+
+/// A process may have exited after publishing the index but before flushing its
+/// directory. Check it again before relying on a saved recipient binding.
+pub(crate) fn sync_document_parent(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = document_parent(path);
+        sync_directory(&fs::File::open(parent)?, parent)?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn document_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 /// For callers requiring a durable write before they may proceed. A sync error
@@ -432,10 +462,7 @@ pub(crate) fn replace_document(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Only return an error while the caller can still discard its candidate.
 pub(crate) fn commit_document(path: &Path, bytes: &[u8]) -> Result<Publication> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = document_parent(path);
     fs::create_dir_all(parent).context("创建配置目录失败")?;
     #[cfg(unix)]
     let directory =
@@ -470,7 +497,7 @@ pub(crate) fn commit_document(path: &Path, bytes: &[u8]) -> Result<Publication> 
         return Err(error);
     }
     #[cfg(unix)]
-    if let Err(error) = sync_directory(&directory) {
+    if let Err(error) = sync_directory(&directory, parent) {
         DURABILITY_WARNING.store(true, Ordering::Relaxed);
         return Ok(Publication(Err(error)));
     }
@@ -981,6 +1008,26 @@ mod tests {
             username: "chris".into(),
             ..Default::default()
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn syncing_the_original_folder_does_not_confirm_a_retargeted_write() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir()?;
+        let parent = root.path().join("active");
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        fs::create_dir(&first)?;
+        fs::create_dir(&second)?;
+        symlink(&first, &parent)?;
+        let directory = fs::File::open(&parent)?;
+        fs::remove_file(&parent)?;
+        symlink(&second, &parent)?;
+        fs::write(parent.join("config.json"), "published")?;
+        assert!(sync_directory(&directory, &parent).is_err());
+        sync_directory(&fs::File::open(&parent)?, &parent)?;
+        Ok(())
     }
 
     #[cfg(unix)]
