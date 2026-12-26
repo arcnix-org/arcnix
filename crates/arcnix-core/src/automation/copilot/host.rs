@@ -1560,6 +1560,9 @@ pub(crate) mod tests {
                         history["messages"].as_array_mut().unwrap().push(json!({
                             "role": "user", "turn_id": turn, "thread_id": "T2", "content": "Later"
                         }));
+                        history["messages"].as_array_mut().unwrap().push(json!({
+                            "role": "assistant", "thread_id": "T2", "content": "Already streaming"
+                        }));
                         return history;
                     }
                     _ => {}

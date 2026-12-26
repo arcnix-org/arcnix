@@ -359,7 +359,6 @@ impl Transcript {
     }
 
     fn history_before_live_turns(answer: &Value, live: &HashSet<&str>) -> Result<Self, String> {
-        let mut live_threads = HashSet::new();
         let messages = match answer.get("messages") {
             Some(Value::Array(messages)) => messages,
             Some(_) => return Err("its messages are not a list".into()),
@@ -368,6 +367,19 @@ impl Transcript {
         let mut transcript = Self::default();
         let field =
             |row: &Value, key: &str| row.get(key).and_then(Value::as_str).map(str::to_owned);
+        // Some rows carry only the thread id, even when their user row also
+        // names a different turn id. Resolve the mapping before filtering.
+        let mut live_threads = HashSet::new();
+        if !live.is_empty() {
+            for row in messages {
+                if let Some(turn) = row.get("turn_id").and_then(Value::as_str)
+                    && live.contains(turn)
+                    && let Some(thread) = row.get("thread_id").and_then(Value::as_str)
+                {
+                    live_threads.insert(thread);
+                }
+            }
+        }
         for row in messages {
             if row.get(OMITTED).is_some() {
                 transcript.notice(HYDRATE_OMITTED);
@@ -378,10 +390,12 @@ impl Transcript {
                 .unwrap_or_default();
             // On retry the runtime may already include turns started since the failure.
             // Keep those turns live, including pending cards and in-flight replies.
-            if live.contains(turn_id.as_str()) {
-                if let Some(thread) = field(row, "thread_id") {
-                    live_threads.insert(thread);
-                }
+            if live.contains(turn_id.as_str())
+                || row
+                    .get("thread_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| live_threads.contains(id))
+            {
                 continue;
             }
             let content = field(row, "content").unwrap_or_default();
@@ -445,7 +459,7 @@ impl Transcript {
         }
         if let Some(Value::Object(threads)) = answer.get("projection_thread_sequences") {
             for (thread, seq) in threads {
-                if !live_threads.contains(thread)
+                if !live_threads.contains(thread.as_str())
                     && !live.contains(thread.as_str())
                     && let Some(seq) = seq.as_u64()
                 {
@@ -454,6 +468,59 @@ impl Transcript {
             }
         }
         Ok(transcript)
+    }
+
+    /// A reopen can replay only the tail of a saved turn, without its user row.
+    /// Keep the hydrated order and complete reply, and retain live tool outcomes.
+    fn merge_replay(&mut self, current: &mut Self) {
+        let mut replies = HashSet::new();
+        let mut thoughts = HashSet::new();
+        let mut tools = HashMap::new();
+        for item in &mut self.items {
+            match item {
+                Item::Reply { segment, .. } => {
+                    replies.insert(segment.as_str());
+                }
+                Item::Thinking { turn_id, .. } => {
+                    thoughts.insert(turn_id.as_str());
+                }
+                Item::Tool {
+                    tool_call_id,
+                    ended,
+                    duration_ms,
+                    ..
+                } => {
+                    tools.insert(tool_call_id.as_str(), (ended, duration_ms));
+                }
+                _ => {}
+            }
+        }
+        current.items.retain_mut(|item| match item {
+            Item::Notice(text) => text != HYDRATE_FAILED,
+            Item::Reply { segment, .. } => !replies.contains(segment.as_str()),
+            Item::Thinking { turn_id, .. } => !thoughts.contains(turn_id.as_str()),
+            Item::Tool {
+                tool_call_id,
+                ended,
+                duration_ms,
+                ..
+            } => {
+                let Some((saved, duration)) = tools.remove(tool_call_id.as_str()) else {
+                    return true;
+                };
+                if ended.is_some() || saved.as_deref() == Some(RESTORED) {
+                    *saved = ended.take();
+                    *duration = *duration_ms;
+                }
+                false
+            }
+            _ => true,
+        });
+        self.items.append(&mut current.items);
+        for (thread, seq) in current.applied.drain() {
+            let last = self.applied.entry(thread).or_default();
+            *last = (*last).max(seq);
+        }
     }
 
     /// Applies one `projection/envelope` notification.
@@ -942,11 +1009,9 @@ impl<H: ToolHost> Worker<H> {
             });
         match rebuilt {
             Ok(mut history) => {
-                current
-                    .items
-                    .retain(|item| !matches!(item, Item::Notice(text) if text == HYDRATE_FAILED));
-                history.items.append(&mut current.items);
-                history.applied.extend(current.applied.drain());
+                if current.hydration == Hydration::Failed {
+                    history.merge_replay(current);
+                }
                 history.hydration = Hydration::Loaded;
                 *current = history;
             }
@@ -2503,6 +2568,83 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         written(asked, method)
+    }
+
+    #[test]
+    fn retrying_after_a_partial_replay_merges_rows_and_keeps_the_highest_sequences() {
+        let mut world = World::new();
+        let first = std::cell::Cell::new(true);
+        let (mut worker, _) = opened(
+            &mut world,
+            Box::new(move |method, params| {
+                if method != "session/hydrate" {
+                    return faithful(method, params);
+                }
+                if first.replace(false) {
+                    return json!({});
+                }
+                json!({
+                    "messages": [
+                        {"role":"user", "thread_id":"T", "content":"Earlier"},
+                        {"role":"assistant", "thread_id":"T", "message_id":"m", "content":"Full reply",
+                         "reasoning_content":"Full reasoning", "tool_calls":[{"tool_call_id":"call", "tool_name":"inspect"}]},
+                        {"role":"tool", "thread_id":"T", "tool_call_id":"call", "is_error":false}
+                    ],
+                    "projection_thread_sequences":{"T":9, "U":1}
+                })
+            }),
+        );
+        let session = &world.a;
+        worker.restore(session);
+        let g = worker.generation();
+        let replay = [
+            envelope(
+                session,
+                "T",
+                3,
+                "reasoning_delta",
+                json!({"text":"reasoning"}),
+            ),
+            envelope(
+                session,
+                "T",
+                4,
+                "assistant_delta",
+                json!({"text":"reply", "assistant_segment_id":"m"}),
+            ),
+            envelope(
+                session,
+                "T",
+                5,
+                "tool_start",
+                json!({"tool_call_id":"call", "name":"inspect"}),
+            ),
+            envelope(
+                session,
+                "T",
+                6,
+                "tool_end",
+                json!({"tool_call_id":"call", "status":"complete", "duration_ms":25}),
+            ),
+            envelope(
+                session,
+                "U",
+                2,
+                "assistant_delta",
+                json!({"text":"Unpersisted", "assistant_segment_id":"u"}),
+            ),
+        ];
+        for event in replay {
+            worker.on_event(&mut world.index, inbound(g, "projection/envelope", event));
+        }
+        worker.restore(session);
+        let transcript = worker.transcript(session).unwrap();
+        assert!(matches!(transcript.items(), [
+            Item::User {..}, Item::Thinking {text: thought, ..}, Item::Reply {text, done:true, ..},
+            Item::Tool {duration_ms:Some(25), ..}, Item::Reply {text: latest, done:false, ..}
+        ] if thought == "Full reasoning" && text == "Full reply" && latest == "Unpersisted"));
+        assert_eq!(transcript.applied["T"], 9);
+        assert_eq!(transcript.applied["U"], 2);
     }
 
     /// A turn: the optimistic message, the streamed reply replaced by its persisted text, a tool
