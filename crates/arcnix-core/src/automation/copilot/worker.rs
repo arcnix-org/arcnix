@@ -252,6 +252,7 @@ struct Alignment {
     exact: usize,
     position: std::cmp::Reverse<u128>,
     edges: usize,
+    after_tool: usize,
 }
 
 impl Alignment {
@@ -262,6 +263,7 @@ impl Alignment {
             exact: self.exact + other.exact,
             position: std::cmp::Reverse(self.position.0 + other.position.0),
             edges: self.edges + other.edges,
+            after_tool: self.after_tool + other.after_tool,
         }
     }
 
@@ -773,49 +775,18 @@ impl Transcript {
                     _ => None,
                 }
             };
-            // When a turn is truncated, text immediately after a missing
-            // call can establish that the call preceded the first retained
-            // tool. An exact match *after* that retained tool proves no such
-            // thing. Do not let it displace a longer ordered alignment.
-            let first_call = calls.values().copied().min();
-            let mut tool_anchors = HashSet::new();
-            if let Some(limit) = first_call {
-                let mut missing = false;
-                for &i in &live {
-                    if links.anchors[i].is_some() || links.durable.contains_key(&i) {
-                        missing = false;
-                    } else if matches!(current.items[i], Item::Tool { .. }) {
-                        missing = true;
-                    } else if missing
-                        && matches!(current.items[i], Item::Thinking { .. } | Item::Reply { .. })
-                    {
-                        // An omitted persisted id or other unmatchable row
-                        // provides no ordering information.
-                        for &j in saved.iter().take_while(|&&j| j < limit) {
-                            if let Some((part, full, done)) = text(i, j) {
-                                if part == full {
-                                    tool_anchors.insert((i, j));
-                                    missing = false;
-                                } else if !done && !part.trim().is_empty() && full.contains(part) {
-                                    missing = false;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let score = |i, j| {
+            let quality = |i, j| {
                 let (part, full, complete) = text(i, j)?;
                 let exact = part == full;
                 if !exact && (complete || part.trim().is_empty() || !full.contains(part)) {
                     return None;
                 }
                 Some(Alignment {
-                    tool_anchors: usize::from(tool_anchors.contains(&(i, j))),
                     count: 1,
                     exact: usize::from(exact),
                     position: std::cmp::Reverse(j as u128),
                     edges: usize::from(full.starts_with(part) || full.ends_with(part)),
+                    ..Alignment::default()
                 })
             };
             let (mut start, mut cursor) = (0, 0);
@@ -842,6 +813,38 @@ impl Transcript {
                         .copied()
                         .filter(|j| is_text(&self.items[*j]) && !reserved.contains(j))
                         .collect();
+                    // A known row ends the previous gap. Only calls inside
+                    // this gap constrain the placement of its missing calls.
+                    let first_call = saved[cursor..end]
+                        .iter()
+                        .copied()
+                        .find(|&j| matches!(self.items[j], Item::Tool { .. }));
+                    let mut after_tool = HashSet::new();
+                    let mut missing = false;
+                    for &i in &live[start..boundary] {
+                        if links.durable.contains_key(&i) {
+                            missing = false;
+                        } else if matches!(current.items[i], Item::Tool { .. }) {
+                            missing = true;
+                        } else if missing && answers.iter().any(|&j| quality(i, j).is_some()) {
+                            // Any eligible text consumes the association, even
+                            // if its match falls after the first retained call.
+                            after_tool.insert(i);
+                            missing = false;
+                        }
+                    }
+                    let score = |i, j| {
+                        let mut value = quality(i, j)?;
+                        if value.exact == 1 && after_tool.contains(&i) {
+                            // Without a later call to protect, prefer this
+                            // occurrence only when the two alignments tie.
+                            value.after_tool = 1;
+                            if first_call.is_some_and(|call| j < call) {
+                                value.tool_anchors = 1;
+                            }
+                        }
+                        Some(value)
+                    };
                     Alignment::link(&fragments, &answers, &score, &mut links.anchors);
                 }
                 start = boundary + 1;
@@ -3187,6 +3190,93 @@ mod tests {
             Item::Notice(_), Item::User {text:prompt,..}, Item::Context {..},
             Item::User {text:first,..}, Item::User {text:second,..}, Item::Reply {..}
         ] if prompt == "Prompt" && first == "Steer" && second == "Steer"));
+    }
+
+    #[test]
+    fn a_matched_call_before_an_omission_does_not_bound_the_next_gap() {
+        let mut live = Transcript {
+            hydration: Hydration::Failed(Box::default()),
+            ..Transcript::default()
+        };
+        for (seq, (kind, data)) in [
+            ("tool_start", json!({"tool_call_id":"c0","name":"known"})),
+            ("reasoning_delta", json!({"text":"Checking"})),
+            ("tool_start", json!({"tool_call_id":"c1","name":"first"})),
+            ("reasoning_delta", json!({"text":"Checking logs"})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            live.apply(&envelope("S", "T", seq as u64 + 1, kind, data));
+        }
+        let history = json!({"messages":[
+            {"role":"assistant","thread_id":"T","tool_calls":[{"tool_call_id":"c0","tool_name":"known"}]},
+            {"__octos_preview_omitted__":{"count":2,"head_kept":1,"tail_kept":2}},
+            {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs","tool_calls":[{"tool_call_id":"c2","tool_name":"second"}]},
+            {"role":"assistant","thread_id":"T","reasoning_content":"Checking logs again"}
+        ]});
+        let restored = live.recover(&history, None).unwrap();
+        assert!(matches!(restored.items(),[
+            Item::Tool {..},Item::Notice(_), Item::Thinking {text:a,..}, Item::Tool {tool_call_id:first,..},
+            Item::Thinking {text:b,..}, Item::Tool {tool_call_id:second,..}, Item::Thinking {..}
+        ] if a == "Checking" && b == "Checking logs" && first == "c1" && second == "c2"));
+    }
+
+    #[test]
+    fn the_first_eligible_text_consumes_the_missing_call_even_after_a_retained_tool() {
+        let mut live = Transcript {
+            hydration: Hydration::Failed(Box::default()),
+            ..Transcript::default()
+        };
+        for (seq, (kind, data)) in [
+            ("tool_start", json!({"tool_call_id":"c1","name":"first"})),
+            ("reasoning_delta", json!({"text":"Checking logs"})),
+            (
+                "assistant_delta",
+                json!({"text":"nginx","assistant_segment_id":"s"}),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            live.apply(&envelope("S", "T", seq as u64 + 1, kind, data));
+        }
+        let history = json!({"messages":[
+            {"role":"assistant","thread_id":"T","message_id":"a","content":"nginx","tool_calls":[{"tool_call_id":"c0","tool_name":"known"}]},
+            {"__octos_preview_omitted__":{"count":2,"head_kept":1,"tail_kept":1}},
+            {"role":"assistant","thread_id":"T","message_id":"b","reasoning_content":"Checking logs","content":"nginx"}
+        ]});
+        let restored = live.recover(&history, None).unwrap();
+        assert!(matches!(restored.items(),[
+            Item::Reply {..}, Item::Tool {tool_call_id:first,..}, Item::Notice(_),
+            Item::Tool {tool_call_id:second,..}, Item::Thinking {..}, Item::Reply {..}
+        ] if first == "c0" && second == "c1"));
+    }
+
+    #[test]
+    fn the_final_answer_stays_last_when_identical_reasoning_surrounds_an_omitted_call() {
+        let mut live = Transcript {
+            hydration: Hydration::Failed(Box::default()),
+            ..Transcript::default()
+        };
+        for (seq, (kind, data)) in [
+            ("reasoning_delta", json!({"text":"Checking logs"})),
+            ("tool_start", json!({"tool_call_id":"c1","name":"first"})),
+            ("reasoning_delta", json!({"text":"Checking logs"})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            live.apply(&envelope("S", "T", seq as u64 + 1, kind, data));
+        }
+        let history = json!({"messages":[
+            {"__octos_preview_omitted__":{"count":2,"head_kept":0,"tail_kept":1}},
+            {"role":"assistant","thread_id":"T","message_id":"a","reasoning_content":"Checking logs","content":"Done"}
+        ]});
+        let restored = live.recover(&history, None).unwrap();
+        assert!(matches!(restored.items(),[
+            Item::Notice(_), Item::Thinking {..}, Item::Tool {..}, Item::Thinking {..}, Item::Reply {text,..}
+        ] if text == "Done"));
     }
 
     #[test]
