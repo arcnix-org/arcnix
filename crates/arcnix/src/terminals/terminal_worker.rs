@@ -42,6 +42,7 @@ pub enum Action {
         directory: String,
         shell: Option<String>,
     },
+    #[cfg(test)]
     Input {
         id: u64,
         bytes: Vec<u8>,
@@ -670,8 +671,9 @@ pub fn start(
                                 session.input.consumed(bytes);
                             }
                         }
+                        #[cfg(test)]
                         Action::Input { id, bytes } => {
-                            // The Code terminal has no retransmission token. If it exceeds
+                            // The raw test transport has no retransmission token. If it exceeds
                             // the hard byte budget, never run a truncated input stream.
                             if let Some(session) = sessions.get(&id)
                                 && !session.input.stop.load(Ordering::Acquire)
@@ -736,25 +738,25 @@ mod tests {
     }
 
     #[test]
-    fn burst_wakes_both_engines_and_obeys_raw_output_credits() -> anyhow::Result<()> {
-        for experimental in [false, true] {
+    fn burst_wakes_glitty_and_obeys_raw_transport_credits() -> anyhow::Result<()> {
+        for use_grid in [false, true] {
             let (port, wake) = InputPort::new(Arc::default());
             let mut pty = FakePty {
                 output: VecDeque::from(vec![b'x'; OUTPUT_WINDOW + PACKET]),
                 ..Default::default()
             };
             let mut turns = Turns {
-                grid: experimental.then(|| Grid::new(80, 24)),
+                grid: use_grid.then(|| Grid::new(80, 24)),
                 ..Default::default()
             };
             for i in 0..OUTPUT_WINDOW / PACKET {
                 let out = turns.take(&port, &mut pty, Instant::now())?;
-                assert_eq!(out.bytes.is_empty(), experimental);
-                assert_eq!(turns.notify_grid, experimental && i == 0);
+                assert_eq!(out.bytes.is_empty(), use_grid);
+                assert_eq!(turns.notify_grid, use_grid && i == 0);
                 assert!(wake.try_recv().is_ok());
             }
             turns.take(&port, &mut pty, Instant::now())?;
-            if experimental {
+            if use_grid {
                 assert!(pty.output.is_empty());
                 assert_eq!(turns.unconsumed, 0);
             } else {

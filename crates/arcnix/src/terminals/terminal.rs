@@ -118,7 +118,7 @@ impl TerminalState {
             self.background.iter_mut().find(|session| session.id == id)
         }
     }
-    /// Lets the running sessions answer programs that ask for the colours their xterm shows.
+    /// Lets the running sessions answer programs that ask for the colours their viewport shows.
     fn show_in(&self, colors: terminal_colors::Colors) {
         let sessions = self.background.iter().chain([&self.active]);
         for port in sessions.filter_map(|session| session.input_port.as_ref()) {

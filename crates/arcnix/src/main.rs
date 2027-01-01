@@ -2432,12 +2432,9 @@ fn app(ui: Ui) -> impl Widget {
             }
         })
         .fill((
-            // What terminal.js reads and answers outside the terminal windows.
-            col().class("terminal-bridges").fill((
-                text().class("terminal-workspace-epochs hidden").content(
-                    state.map(|s| serde_json::to_string(&s.connected_epochs()).unwrap_or_default()),
-                ),
-            )),
+            text().class("terminal-workspace-epochs hidden").content(
+                state.map(|s| serde_json::to_string(&s.connected_epochs()).unwrap_or_default()),
+            ),
             #[cfg(not(windows))]
             input()
                 .class("system-theme-input hidden")

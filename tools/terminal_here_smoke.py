@@ -187,7 +187,7 @@ def main():
             checks.append('A folder shortcut on the desktop opens its own remote directory in Terminal')
 
             # Leave a partial line in the first window, then drop onto it while
-            # a different window owns the live xterm surface.
+            # a different window owns the live Glitty surface.
             keyboard.focus()
             page.keyboard.type('echo ')
             app.application('Files')

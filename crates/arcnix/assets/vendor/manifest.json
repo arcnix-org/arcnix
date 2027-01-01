@@ -1,33 +1,5 @@
 [
   {
-    "name": "@xterm/xterm",
-    "version": "6.0.0",
-    "integrity": "sha512-TQwDdQGtwwDt+2cgKDLn0IRaSxYu1tSUjgKarSDkUM0ZNiSRXFpjxEsvc/Zgc5kq5omJ+V0a8/kIM2WD3sMOYg==",
-    "source": "https://registry.npmjs.org/@xterm/xterm/-/xterm-6.0.0.tgz",
-    "license": "MIT"
-  },
-  {
-    "name": "@xterm/addon-fit",
-    "version": "0.11.0",
-    "integrity": "sha512-jYcgT6xtVYhnhgxh3QgYDnnNMYTcf8ElbxxFzX0IZo+vabQqSPAjC3c1wJrKB5E19VwQei89QCiZZP86DCPF7g==",
-    "source": "https://registry.npmjs.org/@xterm/addon-fit/-/addon-fit-0.11.0.tgz",
-    "license": "MIT"
-  },
-  {
-    "name": "@codingame/monaco-vscode-api",
-    "version": "39.0.5",
-    "integrity": "sha512-r6sEHd1DJ19YdtDfhLIkEGLoFFUNuVLwyj4UV6IDMnRi7Q1YpcfE0oqM3kGLju2a90N7pNBiSYjl3eHEmGk1Bw==",
-    "source": "https://registry.npmjs.org/@codingame/monaco-vscode-api/-/monaco-vscode-api-39.0.5.tgz",
-    "license": "MIT"
-  },
-  {
-    "name": "markdown-it",
-    "version": "15.0.3",
-    "integrity": "sha512-+Az7Ojz3iRGu8KYMvJ6xVhvrxP3eE+vEtJX75Ow88XBpcQNV/0lGX5ZynIIBftREo4DC2jsveAMDaeltmm8QvQ==",
-    "source": "https://registry.npmjs.org/markdown-it/-/markdown-it-15.0.3.tgz",
-    "license": "MIT"
-  },
-  {
     "name": "@phosphor-icons/core",
     "version": "2.1.1",
     "integrity": "sha512-v4ARvrip4qBCImOE5rmPUylOEK4iiED9ZyKjcvzuezqMaiRASCHKcRIuvvxL/twvLpkfnEODCOJp5dM4eZilxQ==",
@@ -35,17 +7,9 @@
     "license": "MIT"
   },
   {
-    "name": "prettier",
-    "version": "3.10.1",
-    "integrity": "sha512-70vp3ZUYoPlFbF9uiTdXHUUCGEIp7d4+6p+8DYbkm2jP7x/3i/paXVF6dopSI3zd/CEitrZN1rc4i85xWmmXlg==",
-    "source": "https://registry.npmjs.org/prettier/-/prettier-3.10.1.tgz",
-    "license": "MIT"
-  },
-  {
-    "name": "codemirror",
-    "version": "5.65.20",
-    "integrity": "sha512-i5dLDDxwkFCbhjvL2pNjShsojoL3XHyDwsGv1jqETUoW+lzpBKKqNTUWgQwVAOa0tUm4BwekT455ujafi8payA==",
-    "source": "https://registry.npmjs.org/codemirror/-/codemirror-5.65.20.tgz",
+    "name": "syntra-office-ui",
+    "version": "84ac415640cf8bc336dec07f8103e46ec1e5d3e6",
+    "source": "https://github.com/taidge/syntra/tree/84ac415640cf8bc336dec07f8103e46ec1e5d3e6/crates/office-ui",
     "license": "MIT"
   }
 ]

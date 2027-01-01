@@ -110,8 +110,7 @@ def main():
                 expect(menu).not_to_be_visible()
 
             running()
-            expect(surface.locator('.scrollbar.vertical')).to_have_css('visibility', 'hidden')
-            expect(surface.locator('.xterm-decoration-overview-ruler')).to_have_count(0)
+            expect(surface.locator('.glitty-track')).to_be_hidden()
             # The renderer mounts the menu before the next animation frame can place it.
             page.evaluate('''() => {
                 const observer = new MutationObserver(() => {
@@ -172,34 +171,12 @@ def main():
             expect(page.locator('.terminal-controls .help-trigger')).to_have_count(0)
             command('burst')
             expect(reader).to_contain_text('BURST COMPLETE', timeout=30000)
-            scrollbar = surface.locator('.scrollbar.vertical')
-            expect(scrollbar).to_have_css('background-color', 'rgba(0, 0, 0, 0)')
-            page.mouse.move(1, 1)
-            expect(scrollbar).to_have_class(re.compile(r'\binvisible\b'))
-            expect(scrollbar).to_have_css('opacity', '0.55')
-            slider = scrollbar.locator('.slider')
-            expect(slider).to_have_css('background-color', 'rgba(0, 0, 0, 0)')
-            expect(slider).to_have_css('border-radius', '999px', pseudo='after')
-            def painted_width():
-                return slider.evaluate("el => parseFloat(getComputedStyle(el, '::after').width)")
-            assert abs(painted_width() - 4) < 0.5
-            thumb = slider.bounding_box()
-            track = scrollbar.bounding_box()
-            assert track['width'] >= 13, track
-            window = page.locator('.desktop-window.app-terminal.active').bounding_box()
-            inset = window['x'] + window['width'] - track['x'] - track['width']
-            assert 4 <= inset <= 7, inset
-            x = thumb['x'] + thumb['width'] / 2
-            page.mouse.move(x, thumb['y'] + thumb['height'] / 2)
-            expect(scrollbar).to_have_css('opacity', '1')
-            assert abs(painted_width() - 8) < 0.5
-            expect(slider).to_have_css('background-color', 'rgba(0, 0, 0, 0)')
-            page.mouse.down()
-            expect(slider).to_have_css('background-color', 'rgba(0, 0, 0, 0)')
-            page.mouse.move(x, track['y'] + thumb['height'] / 2, steps=8)
-            page.mouse.up()
+            scrollbar = surface.locator('.glitty-track')
+            expect(scrollbar).to_be_visible()
+            assert scrollbar.evaluate("e => e.scrollHeight > e.clientHeight && e.scrollTop > 0")
+            scrollbar.evaluate("e => e.scrollTop = 0")
             expect(reader).not_to_contain_text('BURST COMPLETE')
-            checks.append('The terminal title bar has no help button and the idle scrollbar can be dragged to earlier output')
+            checks.append('The terminal title bar has no help button and Glitty scrollback displays earlier output')
             expect(tabs).to_have_count(1)
             expect(new_tab).to_be_visible()
             expect(new_tab).to_be_enabled()

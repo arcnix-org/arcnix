@@ -26,7 +26,7 @@ def check_read_only_terminal_preview(app):
     window = app.page.locator('.desktop-window.app-terminal.active')
     preview = window.locator('.terminal-preview')
     expect(preview).to_contain_text('Read-only terminal preview')
-    expect(window.locator('.terminal-input-bridge, .xterm, .terminal-new-tab')).to_have_count(0)
+    expect(window.locator('.terminal-input-bridge, .glitty, .terminal-new-tab')).to_have_count(0)
     window.get_by_role('button', name='Settings', exact=True).click()
     size = window.get_by_role('combobox', name='Font size', exact=True)
     size.click()
@@ -86,7 +86,7 @@ def main():
         expect(page.locator('.desktop-dock')).to_be_visible()
         expect(page.locator('.desktop-wallpaper-copy')).to_contain_text('Connect to a server for more.')
         expect(entry).to_be_visible()
-        for app_class in ('app-code', 'app-player'):
+        for app_class in ('app-editor', 'app-player'):
             expect(page.locator(f'.desktop-shortcuts .{app_class}')).to_be_visible()
             expect(page.locator(f'.desktop-dock .{app_class}')).to_be_visible()
         catalog = app.apps()
@@ -130,7 +130,7 @@ def main():
             expect(lines).to_contain_text(source)
             expect(code.get_by_role('menubar').get_by_role('menuitem', name='Terminal', exact=True)).to_have_count(0)
             code.keyboard.press('Control+Backquote')
-            expect(code.locator('.xterm:visible')).to_have_count(0)
+            expect(code.locator('.glitty:visible')).to_have_count(0)
             expect(lines).to_be_visible()
             document = code.evaluate_handle('document')
             app.page.locator('.app-editor.active .window-minimize').click()

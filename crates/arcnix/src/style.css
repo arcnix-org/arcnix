@@ -4019,7 +4019,6 @@ button,
 .copilot-compose textarea.copilot-input::placeholder { color: var(--faint); }
 .copilot-compose textarea.copilot-input[readonly] { cursor: default; }
 .copilot-compose-actions { display: flex; justify-content: flex-end; align-items: center; gap: 6px; }
-.terminal-bridges{display:none!important}
 
 .remote-editor-modal .editor-sheet {height:48vh;min-height:180px;flex:none}
 

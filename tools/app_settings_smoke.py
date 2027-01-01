@@ -215,17 +215,15 @@ def main():
                 dialog.get_by_role('radio', name=palette, exact=True).check()
                 for scheme, color in zip(('Light', 'Dark'), colors):
                     dialog.get_by_role('radio', name=scheme, exact=True).check()
-                    expect(surface.locator('.xterm-viewport')).to_have_css('background-color', color)
+                    expect(surface).to_have_css('background-color', color)
                     for token in (red, parameter):
                         eventually(lambda: contrast(token.evaluate("e => getComputedStyle(e).color"), color) >= 4.5)
                     surface.locator('.glitty textarea').press('Control+Shift+a')
-                    # Selected glyphs themselves carry the DOM renderer's selection colors.
-                    selected = rows.locator('.xterm-decoration-top').filter(has_text='--version')
-                    expect(selected).to_be_visible()
-                    fg, bg = selected.evaluate("e => [getComputedStyle(e).color, getComputedStyle(e).backgroundColor]")
+                    eventually(lambda: parameter.evaluate("e => getSelection().containsNode(e,true)"))
+                    fg, bg = parameter.evaluate("e => {const s=getComputedStyle(e,'::selection');return [s.color,s.backgroundColor]}")
                     assert contrast(fg, bg) >= 4.5 and contrast(bg, color) >= 3, (palette, scheme, fg, bg)
                     surface.locator('.glitty-lines').click(position={'x': 12, 'y': 10})
-                    expect(selected).to_have_count(0)
+                    eventually(lambda: parameter.evaluate("e => getSelection().isCollapsed"))
             choose('Font size', '18 px')
             expect(dialog.get_by_role('combobox', name='Font family', exact=True)).to_have_text('Default')
             choose('Font family', 'Consolas')
