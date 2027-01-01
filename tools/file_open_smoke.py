@@ -72,6 +72,10 @@ def main():
                 expect(apps).to_be_hidden()
                 expect(associated_app(association, app_name)).to_contain_text('Added manually')
 
+            def close_editor():
+                page.get_by_role('dialog', name='Code Editor', exact=True).get_by_role(
+                    'button', name='Close dialog', exact=True).click()
+
             def right_click(name):
                 app.workspace('Transfer files')
                 app.file(name).click(button='right')
@@ -106,6 +110,7 @@ def main():
             select_app('Code Editor')
             expect(app.code().locator('.editor-code-lines')).to_contain_text('Unrecognized extension')
             eventually(lambda: associations().get('customnote', {}).get('opened_with') == ['code'])
+            close_editor()
             right_click('notes.customnote')
             show_submenu()
             expect(submenu.get_by_role('button', name='Code Editor', exact=True)).to_be_visible()
@@ -116,6 +121,7 @@ def main():
             expect(chooser.get_by_role('button', name='Set as default and open', exact=True)).to_have_count(0)
             select_app('Code Editor')
             expect(app.code().locator('.editor-code-lines')).to_contain_text('No extension')
+            close_editor()
             right_click('unknown-name')
             show_submenu()
             expect(submenu.get_by_role('button', name='Code Editor', exact=True)).to_have_count(0)
@@ -127,7 +133,6 @@ def main():
 
             right_click('source.ts')
             show_submenu()
-            expect(submenu.get_by_role('button', name='Code Editor', exact=True)).to_be_visible()
             expect(submenu.get_by_role('button', name='Code Editor', exact=True)).to_be_visible()
             expect(submenu.get_by_role('button', name='Player', exact=True)).to_be_visible()
             app.action('Code Editor')
@@ -193,11 +198,10 @@ def main():
             eventually(lambda: associations().get('m2ts') == {'added_apps': ['code']})
             expect(associated_app(association, 'Player')).to_contain_text('Default app')
             association.get_by_role('button', name='Add another app', exact=True).click()
-            expect(apps.get_by_role('button')).to_have_text(['Code Editor', 'Image Viewer', 'PDF Reader', 'Office', 'Browser'])
+            expect(apps.get_by_role('button')).to_have_text(['Image Viewer', 'PDF Reader', 'Office', 'Browser'])
             association.get_by_role('button', name='Close dialog', exact=True).click()
             search_extensions('.HTML')
             expect(extension_row('html').locator('.file-association-current')).to_have_text('Browser')
-            expect(extension_row('html').locator('.file-association-other-apps')).to_contain_text('Code Editor')
             expect(extension_row('html').locator('.file-association-other-apps')).to_contain_text('Code Editor')
             extension_row('html').click()
             associated_app(association, 'Code Editor').get_by_role('button', name='Use as default', exact=True).click()
@@ -231,8 +235,9 @@ def main():
             page.keyboard.press('Escape')
             app.workspace('Transfer files')
             app.file('page.html').dblclick()
-            expect(page.locator('.desktop-window.app-editor.active')).to_be_visible()
+            expect(page.locator('.remote-editor-modal')).to_be_visible()
             expect(app.code().locator('.editor-code-lines')).to_contain_text('Rendered HTML')
+            close_editor()
             right_click('page.html')
             show_submenu().get_by_role('button', name='Choose another app', exact=True).click()
             select_app('Browser')
@@ -316,7 +321,8 @@ def main():
             association = page.get_by_role('dialog', name='File association', exact=True)
             app.connect()
             app.file('page.html').dblclick()
-            expect(page.locator('.desktop-window.app-editor.active')).to_be_visible()
+            expect(page.locator('.remote-editor-modal')).to_be_visible()
+            close_editor()
             app.application('Settings')
             page.locator('.desktop-settings-page').get_by_role('button', name='Default apps', exact=True).click()
             search_extensions('reportdoc')

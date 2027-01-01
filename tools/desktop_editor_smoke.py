@@ -74,16 +74,16 @@ def main():
             apps = app.apps()
             search_apps = apps.get_by_role('textbox', name='Search apps', exact=True)
             search_apps.focus()
-            page_last_app = apps.locator('.desktop-app-catalog-item').last
+            page_last_app = apps.locator('button:enabled:visible').last
             search_apps.press('Shift+Tab')
             expect(page_last_app).to_be_focused()
             page_last_app.press('Tab')
             expect(search_apps).to_be_focused()
-            expect(apps.locator('.modal-footer')).to_be_hidden()
-            assert apps.evaluate('''dialog => dialog.getBoundingClientRect().bottom
-                - dialog.querySelector('.desktop-app-catalog').getBoundingClientRect().bottom < 2''')
+            expect(apps.locator('.modal-footer').get_by_role('button',name='Power options')).to_be_visible()
+            assert apps.evaluate('''dialog => dialog.querySelector('.modal-footer').getBoundingClientRect().top
+                >= dialog.querySelector('.desktop-app-catalog').getBoundingClientRect().bottom - 1''')
             check_modal_resize(p, apps)
-            expect(apps.locator('.modal-footer')).to_be_hidden()
+            expect(apps.locator('.modal-footer').get_by_role('button',name='Power options')).to_be_visible()
             launcher = apps.get_by_role('button', name='Code Editor', exact=True)
             editor_icon = launcher.locator('.desktop-app-icon')
             assert editor_icon.evaluate("icon => getComputedStyle(icon, '::before').maskImage") != 'none'
@@ -252,8 +252,8 @@ def main():
             strip.get_by_role('button', name='Close file tab example.py', exact=True).click()
             choose_file('plain.txt')
             expect(contents).to_have_value('plain text from SSH')
-            expect(editor.locator('.editor-plain-label')).to_be_visible()
-            expect(paint).not_to_be_visible()
+            expect(editor.locator('.editor-mode-name')).to_have_text('Plain Text')
+            expect(paint).to_contain_text('plain text from SSH')
             p.locator('.desktop-window.active .window-minimize').click()
             app.show_desktop()
             p.locator('.desktop-shortcuts').get_by_role('button', name='Notes.md', exact=True).dblclick()

@@ -91,19 +91,13 @@ def main():
                     index: [...element.children].findIndex(row => row.textContent.trim() === value)
                 })''', value)
                 assert info['index'] >= 0, 'Expected fixture output row is absent'
-                box = surface.locator('.glitty-lines').bounding_box()
-                cell = surface.locator('.glitty').evaluate('''element => {
-                    const canvas = document.createElement('canvas');
-                    const context = canvas.getContext('2d');
-                    const style = getComputedStyle(element);
-                    context.font = style.fontSize + ' ' + style.fontFamily;
-                    return context.measureText('W').width;
-                }''')
-                y = box['y'] + (info['index'] + .5) * box['height'] / info['count']
+                box = reader.locator(':scope > div').nth(info['index']).locator('span').first.bounding_box()
+                y = box['y'] + box['height'] / 2
                 page.mouse.move(box['x'] + 1, y)
                 page.mouse.down()
-                page.mouse.move(box['x'] + cell * len(value) + 1, y, steps=10)
+                page.mouse.move(box['x'] + box['width'] - 1, y, steps=10)
                 page.mouse.up()
+                assert reader.evaluate("el => getSelection().toString()") == value, reader.evaluate("el => getSelection().toString()")
                 open_menu()
                 expect(menu.get_by_role('button', name='Copy', exact=True)).to_be_enabled()
                 page.keyboard.press('Escape')

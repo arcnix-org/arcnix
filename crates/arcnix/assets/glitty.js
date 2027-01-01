@@ -60,6 +60,7 @@ function glittyView(wrapper, options, scroll) {
         placeCursor();
     }
     function draw(next) {
+        if (selection && next.lines.length) clearSelection();
         frame = next;
         while (rows.childElementCount < frame.rows) rows.appendChild(document.createElement('div'));
         while (rows.childElementCount > frame.rows) rows.lastChild.remove();
@@ -98,14 +99,26 @@ function glittyView(wrapper, options, scroll) {
             scroll(delta);
         }
     });
+    // Focusing the menu or the IME textarea collapses Chromium's DOM selection.
+    // Retain the selected text until a new gesture, input or frame replaces it.
+    let selection = '';
     function selected() {
         const sel = getSelection();
-        return sel && rows.contains(sel.anchorNode) && rows.contains(sel.focusNode) ? sel.toString() : '';
+        if (sel && rows.contains(sel.anchorNode) && rows.contains(sel.focusNode)) {
+            selection = sel.toString();
+        }
+        return selection;
+    }
+    function clearSelection() {
+        selection = '';
+        const sel = getSelection();
+        if (rows.contains(sel?.anchorNode)) sel.removeAllRanges();
+        selectionChanged?.();
     }
     document.addEventListener('selectionchange', () => selectionChanged?.(), {signal});
     function input(value) {
         if (!options.disableStdin && value) {
-            if (selected() && !value.startsWith('\x1b[')) getSelection().removeAllRanges();
+            if (selected() && !value.startsWith('\x1b[')) clearSelection();
             if (frame.offset) scroll(0);
             send(value);
         }
@@ -175,7 +188,7 @@ function glittyView(wrapper, options, scroll) {
         event.preventDefault();
         return true;
     }
-    rows.addEventListener('mousedown', e => { focus(); mouse(e,e.button); });
+    rows.addEventListener('mousedown', e => { if (e.button===0) clearSelection(); focus(); mouse(e,e.button); });
     rows.addEventListener('mouseup', e => mouse(e,e.button,true));
     rows.addEventListener('mousemove', e => {
         if (frame.motion || (frame.drag && e.buttons)) {
@@ -208,7 +221,11 @@ function glittyView(wrapper, options, scroll) {
         onSelectionChange(fn) { selectionChanged = fn; },
         attachCustomKeyEventHandler(fn) { customKey = fn; },
         hasSelection: () => !!selected(), getSelection: selected,
-        selectAll() { getSelection().selectAllChildren(rows); },
+        selectAll() {
+            getSelection().selectAllChildren(rows);
+            selected();
+            selectionChanged?.();
+        },
         dispose() { controller.abort(); }
     };
     return {term,fit:{fit}};
