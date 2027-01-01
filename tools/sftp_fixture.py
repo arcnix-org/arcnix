@@ -619,6 +619,15 @@ class Authentication(paramiko.ServerInterface):
                                 encoded = "中文终端\r\n".encode()
                                 channel.sendall(encoded[:2])
                                 channel.sendall(encoded[2:])
+                            elif command == "screen-on":
+                                channel.sendall(b"\x1b[?1049h\x1b[2J\x1b[HScreen-Alternate")
+                            elif command == "screen-off":
+                                channel.sendall(b"\x1b[?1049lScreen-Restored\r\n")
+                            elif command.startswith("redraw ") and command[7:].isdigit():
+                                # Same 1,000 overwrites of 15 rows. Only the final frame matters.
+                                block = b"\x1b[H" + (b"\x1b[32m" + b"output " * 10 + b"\x1b[0m\r\n") * 15
+                                channel.sendall(block * 1000)
+                                channel.sendall(b"REDRAW-" + command[7:].encode() + b"\r\n")
                             elif command == "burst":
                                 for index in range(5000):
                                     channel.sendall((str(index) + " " + "terminal-output " * 8 + "\r\n").encode())

@@ -525,6 +525,10 @@ Ctrl+C 在有选中文字时复制，否则向远程程序发送中断；Ctrl+Sh
 
 每个 SSH 或本地 PTY 会话使用独立的 glitty-core TerminalModel。WebView 转发键鼠和尺寸变化事件，绘制有变化的行。每个终端使用独立传输连接，新标签连接时保持其他会话响应；断开服务器清理全部标签。`python tools/terminal_here_smoke.py` 使用隔离桌面及回环 SSH 验证菜单、目录、路径字面值、会话保留及断开清理。全屏程序在真实 Linux 主机上的兼容性仍需实际环境验证。
 
+在 Windows 上安装桌面冒烟测试依赖后，先用 `cargo build --locked -p arcnix --bin arcnix` 构建调试版，再运行 `python tools/terminal_performance_smoke.py`。测试期间保持 WebView2 窗口可见，避免同时运行高负载任务。脚本通过本机回环 SSH 验证 UTF-8、ANSI 颜色、备用屏幕、PTY 尺寸变化和历史滚动，将 `results.json` 和截图保存到 `artifacts/terminal-performance/<run>/`。
+
+每轮测量 26 次按键回显、5,000 行输出（`burst`）和 1,000 次连续覆盖 15 行彩色文本（`redraw`），共四轮。从按键按下开始计时，到动画帧回调首次在 DOM 中读到目标文本为止，包含 SSH 往返和界面处理。汇总报告给出全部 104 次按键的 P50 和 P95。两种负载的结果数组依次记录总耗时中位数和每轮最长帧间隔的中位数，单位为毫秒。请在相同的 PTY 尺寸和构建模式下比较数据。脚本不设依赖特定机器的性能阈值。
+
 ### AI 助手
 
 助手（`arcnix-core::ai`、`assistant_ui.rs`、`terminal_assistant.rs`）通过三种协议与服务商通信：Anthropic Messages API（`anthropic-version: 2026-10-21`）、OpenAI 兼容的 Chat Completions，以及 Google Gemini 的 `generateContent`。预设涵盖 Anthropic、OpenAI、Gemini、DeepSeek、通义千问（DashScope）、月之暗面、智谱、Mistral、xAI、Groq、OpenRouter、Azure OpenAI、Ollama 以及任意 OpenAI 兼容接口。设置中只保存服务商、模型和接口地址（`settings.ai`，关闭时不写入文件）。API 密钥保存在系统钥匙串中（`org.arcnix.ai`，每个服务商一项），只在请求所在的线程中读取。除本机回环地址外，密钥不会通过明文 HTTP 发送；也不跟随重定向，因此密钥请求头不会被带到其他地址。本版本不认识的服务商（来自更新的版本）会被视为不可用，而不会导致整个配置无法加载。请求在后台线程中使用阻塞式 `reqwest`，超时 120 秒，回复上限 4 MiB；助手栏关闭或发出新请求后才到达的回复按序号丢弃。回复最多可使用 8192 个输出 token，因为会思考的模型在回答前会先消耗一部分额度；名称为 `…-8k` 的模型使用 2048，智谱较早的 GLM-4 与 GLM-3 模型使用 4095，因为它们不接受更大的值；服务商因输出 token 数或上下文长度拒绝的请求会以 4095 再发送一次；若每分钟限额或 OpenRouter 的额度检查指出了可容纳的数量，则使用更少的 token。部分本地模型的回复以 `<think>` 标签中的思考开头，显示时会去掉这部分。测试连接只请求 512 个 token，回复因达到该上限而截断（例如模型把额度用于思考）也算成功。
