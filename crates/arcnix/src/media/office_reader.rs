@@ -445,26 +445,115 @@ fn closing_office_tab_cancels_only_its_queued_read() {
     assert!(!open.active());
 }
 
-pub(crate) fn can_close_tab(ui: &Ui, id: u64) -> bool {
-    let blocked = ui.state.with(|s| {
-        s.office
-            .files
-            .get(&id)
-            .is_some_and(|doc| doc.dirty || doc.is_saving())
-    });
-    if blocked && let Some(window) = ui.state.with(|s| s.office.groups.owner(id)) {
-        document_tabs::select(
-            ui,
-            arcnix_core::desktop::server_apps::DesktopApp::Office,
-            window,
-            id,
-        );
-        ui.state.revise(|s| {
-            s.office.current_mut().error =
-                "Finish editing or return to reading before leaving this document.".into()
-        });
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum CloseTarget {
+    Tab(u64),
+    Window(u32),
+}
+
+impl CloseTarget {
+    fn tabs<'a>(&'a self, s: &'a State) -> &'a [u64] {
+        match self {
+            Self::Tab(id) => std::slice::from_ref(id),
+            Self::Window(window) => s.office.groups.tabs(*window),
+        }
     }
-    !blocked
+
+    fn dirty(self, s: &State) -> Vec<u64> {
+        self.tabs(s)
+            .iter()
+            .copied()
+            .filter(|id| s.office.files.get(id).is_some_and(|doc| doc.dirty))
+            .collect()
+    }
+}
+
+pub(crate) fn request_close(ui: &Ui, target: CloseTarget) {
+    close_unless_blocked(ui, target, &[]);
+}
+
+fn close_unless_blocked(ui: &Ui, target: CloseTarget, approved: &[u64]) {
+    use arcnix_core::desktop::server_apps::DesktopApp;
+    let saving = ui.state.with(|s| {
+        target.tabs(s).iter().find_map(|&id| {
+            let doc = s.office.files.get(&id)?;
+            if !doc.is_saving() {
+                return None;
+            }
+            Some((s.office.groups.owner(id)?, id))
+        })
+    });
+    if let Some((window, id)) = saving {
+        document_tabs::select(ui, DesktopApp::Office, window, id);
+        return;
+    }
+    // Recheck at confirmation so a late edit in another tab cannot be discarded silently.
+    if ui
+        .state
+        .with(|s| target.dirty(s).iter().any(|id| !approved.contains(id)))
+    {
+        ui.open_dialog(Dialog::ConfirmOfficeClose(target));
+        return;
+    }
+    match target {
+        CloseTarget::Tab(id) => ui.state.revise(|s| s.office.remove(id)),
+        CloseTarget::Window(window) => {
+            ui.finish_desktop_close(window_tabs::page(DesktopApp::Office, window))
+        }
+    }
+}
+
+pub(crate) fn confirm_close_dialog(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    each(state.map(|s| match s.dialog {
+        Some(Dialog::ConfirmOfficeClose(target)) => vec![target],
+        _ => Vec::new(),
+    }))
+    .key(|target| *target)
+    .children(move |item| {
+        let target = item.value.get();
+        let ui = ui.clone();
+        widget(move |scope| {
+            let (dirty, paths) = state.with(|s| {
+                let dirty = target.dirty(s);
+                let paths = dirty
+                    .iter()
+                    .map(|id| s.office.files[id].path.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (dirty, paths)
+            });
+            let title = if dirty.len() > 1 {
+                "Discard unsaved changes in these files?"
+            } else {
+                "Discard unsaved changes?"
+            };
+            let keep = ui.clone();
+            let discard = ui.clone();
+            let focus = scope.cage(None);
+            modal(
+                ui.clone(),
+                title,
+                text()
+                    .class("office-save-path settings-copyable")
+                    .selectable(true)
+                    .content(paths),
+                (
+                    i18n::btn("Keep editing", move || keep.close_dialog()).node_ref(focus),
+                    i18n::btn("Discard changes", move || {
+                        discard.close_dialog();
+                        close_unless_blocked(&discard, target, &dirty);
+                    })
+                    .class("button danger"),
+                ),
+            )
+            .show_in(scope)?;
+            if let Some(button) = focus.get() {
+                scope.action(glory::render::Action::Focus(button))?;
+            }
+            Ok(())
+        })
+    })
 }
 
 fn sync_selected(ui: &Ui, window: u32, retry: bool) {

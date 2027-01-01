@@ -125,7 +125,7 @@ def check_print_preview(app, editor, mode):
 def run():
     out = ROOT / 'artifacts' / 'office-reader' / str(time.time_ns())
     config = dict(version=1, config=dict(servers=[], groups=[], trusted_hosts=[],
-                                        settings=dict(language='English')))
+                                        settings=dict(language='English', default_ssh_import_prompt_seen=True)))
     with tempfile.TemporaryDirectory(dir=Path.home()) as tmp:
         folder = Path(tmp)
         fixtures(folder)
@@ -349,7 +349,16 @@ def run():
             expect(host.locator('.office-tabs .window-tab-select')).to_have_count(2)
             expect(host.locator('.office-tabs .window-tab-item:not(.active) .editor-tab-label')).to_have_text('*报告.DOCX')
             expect(active_label).to_have_text('预算.xlsx')
+            # Closing a window must include edits in background tabs without losing selection.
             host.locator('.window-close').click()
+            confirm = p.get_by_role('dialog', name='Discard unsaved changes?', exact=True)
+            expect(confirm).to_contain_text('报告.DOCX')
+            expect(confirm).not_to_contain_text('预算.xlsx')
+            keep = confirm.get_by_role('button', name='Keep editing')
+            expect(keep).to_be_focused()
+            keep.click()
+            expect(active_label).to_have_text('预算.xlsx')
+            host.locator('.office-tabs .window-tab-item:not(.active) .window-tab-select').click()
             expect(active_label).to_have_text('*报告.DOCX')
             expect(editor.locator('#message')).to_be_empty()
             expect(editor.locator('#body h2')).to_contain_text('已修改')
@@ -387,7 +396,9 @@ def run():
                 if mode == 'Dark':
                     panel.get_by_role('button', name='#249688', exact=True).click()
                     expect(panel.get_by_role('textbox', name='Accent color', exact=True)).to_have_value('#249688')
-                accent = panel.get_by_role('textbox', name='Accent color', exact=True).input_value()
+                # The accent textbox may still contain the previous mode's draft.
+                expect(p.locator(f'.server-desktop.desktop-{mode.lower()}')).to_be_visible()
+                accent = panel.evaluate("el => getComputedStyle(el).getPropertyValue('--accent-fill').trim()")
                 app.application('Office')
                 editor = office_page(app, '/edit', '#body[contenteditable="true"]')
                 bar = editor.locator('.syntra-command-bar')
@@ -443,6 +454,17 @@ def run():
             assert copy_path.read_bytes() == external
             editor.keyboard.press('Control+Shift+s')
             expect(picker).to_be_visible()
+            picker.get_by_role('button', name='Cancel', exact=True).click()
+            close_tab = host.locator('.office-tabs .window-tab-item.active .editor-tab-close')
+            close_tab.click()
+            expect(confirm).to_contain_text(copy_path.name)
+            p.keyboard.press('Escape')
+            expect(confirm).to_have_count(0)
+            expect(editor.locator('#body')).to_contain_text('conflict')
+            close_tab.click()
+            confirm.get_by_role('button', name='Discard changes').click()
+            expect(active_label).to_have_text('预算.xlsx')
+            assert copy_path.read_bytes() == external
 
         assert all(sha256(p.read_bytes()).digest() == digest for p, digest in originals.items())
     print(out)
