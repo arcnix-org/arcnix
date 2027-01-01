@@ -350,16 +350,25 @@ jobs:
           components: clippy
       - uses: ./.github/actions/cargo-cache
       - uses: ./.github/actions/windows-build-tools
+        if: runner.environment == 'github-hosted'
+      - name: Locate native Perl and NASM
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          $perl = (Get-Command perl.exe -ErrorAction Stop).Source
+          Get-Command nasm.exe -ErrorAction Stop
+          "OPENSSL_SRC_PERL=$perl" >> $env:GITHUB_ENV
       - run: python -m pip install --only-binary=psutil,pillow,reportlab psutil==7.2.2 reportlab==4.4.10 pillow==12.1.1
       - run: python -m unittest discover -s tools -p test_editor_metrics.py
       - run: python -m unittest discover -s tools -p test_pdf_reader_metrics.py
       - run: python -m unittest discover -s tools -p test_copilot_wsl_acceptance.py
       - run: cargo xtask clippy
       - run: cargo xtask test
-      - name: Start the GUI from a read-only Program Files directory
+      - name: Start the GUI from a read-only installation directory
         shell: pwsh
         run: |
           cargo xtask build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $targetDir = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).target_directory
-          python tools/windows_webview_startup.py (Join-Path $targetDir 'debug/arcnix.exe') --stage-under $env:ProgramFiles
+          $stage = if ('${{ runner.environment }}' -eq 'self-hosted') { $env:RUNNER_TEMP } else { $env:ProgramFiles }
+          python tools/windows_webview_startup.py (Join-Path $targetDir 'debug/arcnix.exe') --stage-under "$stage"
