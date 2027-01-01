@@ -197,7 +197,7 @@ def main():
             actions.click()
             menu = active.locator('.file-actions-menu')
             expect(menu.get_by_role('button')).to_have_text([
-                'Detailed list', 'Icon grid', '24 px', '48 px', '64 px', '96 px',
+                '24 px', '48 px', '64 px', '96 px',
                 'Name', 'Size', 'Modified', 'Descending', 'Visible columns', 'Use default view',
             ])
             search = active.get_by_role('button', name='Search files', exact=True)

@@ -552,6 +552,10 @@
             }
             return;
         }
+        if (menu.querySelector('.file-layout-fallback')) {
+            const layout = menu.closest('.app-files')?.querySelector('.files-path-actions .view-switch');
+            menu.toggleAttribute('data-compact-layout', !layout?.getClientRects().length);
+        }
         if (menu.matches('.file-context-menu')) {
             if (!fileMenu.opened) {
                 menu.removeAttribute('data-compact');
@@ -572,7 +576,7 @@
         }
         const submenu = menu.querySelector('.file-open-branch[data-submenu-open]');
         if (submenu) placeFileSubmenu(submenu);
-        if(fileMenu.focus){const first=menu.querySelector('button:not(:disabled)');if(first)first.focus();else menu.focus();fileMenu.focus=false;}
+        if(fileMenu.focus){const first=[...menu.querySelectorAll('button:not(:disabled),input[type=range]:not(:disabled)')].find(el=>el.getClientRects().length);if(first)first.focus();else menu.focus();fileMenu.focus=false;}
     }
     function scheduleMenu(){if(!menuScheduled){menuScheduled=true;requestAnimationFrame(placeFileMenu);}}
     new MutationObserver(scheduleMenu).observe(document,{subtree:true,childList:true,attributes:true,attributeFilter:['class']});
