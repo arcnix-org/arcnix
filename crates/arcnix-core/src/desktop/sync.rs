@@ -920,6 +920,32 @@ mod tests {
     }
 
     #[test]
+    fn local_desktop_keeps_newer_settings_when_changing_theme() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("desktop.json");
+        std::fs::write(
+            &path,
+            r#"{"app_settings":{"editor":{"future":true}},"shortcuts":{"windows":{"later":1}}}"#,
+        )?;
+        let base = read_local_desktop(&path)?;
+        let mut desired = base.clone();
+        desired.theme = Theme::Light;
+        save_local_desktop(
+            &path,
+            &Pending {
+                base,
+                desired,
+                attempted: None,
+            },
+        )?;
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        assert_eq!(saved["theme"], "Light");
+        assert_eq!(saved["app_settings"]["editor"]["future"], true);
+        assert_eq!(saved["shortcuts"]["windows"]["later"], 1);
+        Ok(())
+    }
+
+    #[test]
     fn local_desktop_save_auto_resolves_same_field_conflict_with_local_wins() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("desktop.json");

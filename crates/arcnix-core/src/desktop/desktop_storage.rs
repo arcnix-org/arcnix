@@ -52,7 +52,7 @@ const DOMAINS: &[Domain] = &[
 ];
 
 #[derive(Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct System {
     version: u8,
     theme: Theme,
@@ -63,6 +63,8 @@ struct System {
     #[serde(skip_serializing_if = "DesktopClock::is_default")]
     clock: DesktopClock,
     shortcuts: Shortcuts,
+    #[serde(flatten)]
+    extensions: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for System {
@@ -74,6 +76,7 @@ impl Default for System {
             time_zone: None,
             clock: DesktopClock::default(),
             shortcuts: Shortcuts::default(),
+            extensions: Default::default(),
         }
     }
 }
@@ -130,7 +133,7 @@ impl Default for Shell {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct Application<T: Default> {
     #[serde(skip_serializing_if = "Option::is_none")]
     window: Option<DesktopWindow>,
@@ -139,7 +142,7 @@ struct Application<T: Default> {
 
 // Keep the existing terminal layout under "settings" when reading older snapshots.
 #[derive(Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct TerminalFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     window: Option<DesktopWindow>,
@@ -148,19 +151,19 @@ struct TerminalFile {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct Monitor {
     resource_interval_seconds: Option<u64>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct Browser {
     bookmarks: Vec<Bookmark>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct WindowOnly {
     #[serde(skip_serializing_if = "Option::is_none")]
     window: Option<DesktopWindow>,
@@ -216,6 +219,7 @@ impl Domain {
                 time_zone: prefs.time_zone.clone(),
                 clock: prefs.clock,
                 shortcuts: prefs.shortcuts.clone(),
+                extensions: prefs.extensions.clone(),
             })?,
             Self::Shell => serde_json::to_vec_pretty(&Shell::from(&prefs.appearance))?,
             Self::Dock => serde_json::to_vec_pretty(&prefs.appearance.dock)?,
@@ -232,17 +236,17 @@ impl Domain {
             Self::Terminal => serde_json::to_vec_pretty(&TerminalFile {
                 window: prefs.windows.get(&App::Terminal).copied(),
                 settings: prefs.terminal.clone(),
-                appearance: prefs.app_settings.terminal,
+                appearance: prefs.app_settings.terminal.clone(),
             })?,
             Self::Editor => serde_json::to_vec_pretty(&application(
                 prefs,
                 App::Editor,
-                prefs.app_settings.editor,
+                prefs.app_settings.editor.clone(),
             ))?,
             Self::Player => serde_json::to_vec_pretty(&application(
                 prefs,
                 App::Player,
-                prefs.app_settings.player,
+                prefs.app_settings.player.clone(),
             ))?,
             Self::Monitor => serde_json::to_vec_pretty(&application(
                 prefs,
@@ -267,6 +271,7 @@ impl Domain {
                     time_zone,
                     clock,
                     shortcuts,
+                    extensions,
                 } = read_json(bytes)?;
                 prefs.version = version;
                 prefs.theme = theme;
@@ -274,6 +279,7 @@ impl Domain {
                 prefs.time_zone = time_zone;
                 prefs.clock = clock;
                 prefs.shortcuts = shortcuts;
+                prefs.extensions = extensions;
             }
             Self::Shell => {
                 let Shell {

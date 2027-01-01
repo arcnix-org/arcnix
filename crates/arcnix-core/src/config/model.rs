@@ -218,6 +218,7 @@ impl Theme {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct AppSettings {
     /// None follows the local operating system, independently of any server.
     pub language: Option<Language>,
@@ -408,6 +409,18 @@ pub struct CommandOutput {
     pub stdout: String,
     pub stderr: String,
     pub exit_code: i32,
+}
+
+#[test]
+fn partial_app_settings_use_defaults_without_overwriting_explicit_values() {
+    let settings: AppSettings = serde_json::from_str(r#"{"debug_mode":true,"future":42}"#).unwrap();
+    assert_eq!(
+        settings,
+        AppSettings {
+            debug_mode: true,
+            ..Default::default()
+        }
+    );
 }
 
 #[cfg(test)]
