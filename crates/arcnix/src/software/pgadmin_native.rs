@@ -7,7 +7,10 @@ use std::sync::mpsc;
 use std::task::Waker;
 
 use anyhow::{Context, Result};
-use glory::wry::shell::NativeWindow;
+#[cfg(not(all(windows, feature = "native-desktop")))]
+type Parent<'a> = &'a glory::wry::shell::NativeWindow;
+#[cfg(all(windows, feature = "native-desktop"))]
+type Parent<'a> = &'a dyn wingy::raw_window_handle::HasWindowHandle;
 use wry::{WebView, WebViewBuilder};
 
 use crate::*;
@@ -195,25 +198,37 @@ fn completed_index(pending: &[(String, Staged)], url: &str, path: Option<&Path>)
 /// Ask where to save `name`. Windows runs its dialog to completion here.
 #[cfg(windows)]
 fn ask(
-    window: &NativeWindow,
+    window: Parent<'_>,
     name: &str,
     folder: Option<&Path>,
     reply: impl FnOnce(Choice) + 'static,
 ) {
-    use glory::wry::shell::NativeWindowExtWindows;
+    #[cfg(not(feature = "native-desktop"))]
+    let owner = {
+        use glory::wry::shell::NativeWindowExtWindows;
+        Some(window.hwnd())
+    };
+    #[cfg(feature = "native-desktop")]
+    let owner = window
+        .window_handle()
+        .ok()
+        .and_then(|handle| match handle.as_raw() {
+            wingy::raw_window_handle::RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+            _ => None,
+        });
     // Owned by Arcnix's window even when another app is in front.
     reply(file_picker::save_in(
         &i18n::desktop::translate("Save file"),
         name,
         folder,
-        Some(window.hwnd()),
+        owner,
     ));
 }
 
 /// A sheet on the Arcnix window; AppKit answers later on the main thread.
 #[cfg(target_os = "macos")]
 fn ask(
-    window: &NativeWindow,
+    window: Parent<'_>,
     name: &str,
     folder: Option<&Path>,
     reply: impl FnOnce(Choice) + 'static,
@@ -252,7 +267,7 @@ fn ask(
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-fn ask(_: &NativeWindow, _: &str, _: Option<&Path>, reply: impl FnOnce(Choice) + 'static) {
+fn ask(_: Parent<'_>, _: &str, _: Option<&Path>, reply: impl FnOnce(Choice) + 'static) {
     reply(Err(anyhow::anyhow!("No save dialog on this platform")));
 }
 
@@ -342,7 +357,7 @@ impl Host {
         }
     }
 
-    fn create(&mut self, window: &NativeWindow, url: &str) -> Result<View> {
+    fn create(&mut self, window: Parent<'_>, url: &str) -> Result<View> {
         let origin = origin(url).context("Invalid pgAdmin address")?.to_owned();
         let wake = self.wake.clone().context("Desktop not ready")?;
         let (send, receive) = mpsc::channel();
@@ -367,6 +382,10 @@ impl Host {
         let mut context = self.ui.webview_context("pgadmin");
         #[cfg(windows)]
         let builder = WebViewBuilder::new_with_web_context(&mut context);
+        // Wry needs a sized handle provider. In the dual-host build the
+        // provider is itself a reference to a Tao or Wingy trait object.
+        #[cfg(all(windows, feature = "native-desktop"))]
+        let window = &window;
         let web = builder
             .with_visible(false)
             .with_focused(false)
@@ -425,7 +444,7 @@ impl Host {
     }
 
     /// Ask where each finished download goes, one dialog at a time.
-    fn save_downloads(&mut self, window: &NativeWindow) {
+    fn save_downloads(&mut self, window: Parent<'_>) {
         for (staged, success) in self.downloads.try_iter() {
             if success {
                 self.waiting.push_back(staged);
@@ -491,6 +510,13 @@ impl Host {
             .revise(|s| s.pgadmin.download = Some(download));
     }
 
+    #[cfg(all(windows, feature = "native-desktop"))]
+    pub(crate) fn focus_parent(&self) {
+        if let Some(view) = &self.view {
+            let _ = view.web.focus_parent();
+        }
+    }
+
     pub fn hide(&mut self) {
         if let Some(view) = &self.view {
             let _ = view.web.set_visible(false);
@@ -498,7 +524,7 @@ impl Host {
         self.bounds = None;
     }
 
-    pub fn poll(&mut self, window: &NativeWindow) {
+    pub fn poll(&mut self, window: Parent<'_>) {
         let url = self
             .ui
             .state
@@ -680,4 +706,108 @@ mod tests {
         assert_eq!(file_name(&chosen), "march.csv");
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[cfg(all(test, windows, feature = "native-desktop"))]
+#[test]
+#[ignore = "Requires an interactive Windows desktop, GPU and WebView2"]
+fn apace_child_clips_and_returns_focus() -> Result<()> {
+    use glory::apace::shell::{Shell, WindowApp, WindowAttributes};
+    use native_viewport::{BoxPx, Viewport};
+    use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GetWindowRgn, PtInRegion};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetParent, IsWindowVisible, PostMessageW, WM_CLOSE,
+    };
+    use wingy::event::WindowEvent;
+    use wingy::event_loop::EventLoop;
+    use wingy::platform::windows::EventLoopBuilderExtWindows;
+    use wry::WebViewExtWindows;
+
+    let root = tempfile::tempdir()?;
+    let store = Rc::new(ConfigStore::at(root.path().join("config.json")));
+    let mut app = WindowApp::new();
+    let scope = app.app().scope();
+    let config = AppConfig::default();
+    i18n::init(scope, config.settings.resolved_language());
+    let state = scope.cage(State::new(config, String::new(), String::new()));
+    i18n::desktop::init(scope, state);
+    let ui = Ui {
+        webview_data_root: Rc::new(store.webview_data_root()?),
+        player: video_player::Player::new(None, scope),
+        update_controller: updates_ui::start()?.0,
+        transfer_limiter: Default::default(),
+        batch_controller: Default::default(),
+        batch_events: async_channel::bounded(1).0,
+        logger: Rc::new(client_logs::Logger::new(store.path())),
+        state,
+        store,
+        writable: scope.cage(false),
+        scope: scope.clone(),
+        shell_focus: scope.cage(None),
+    };
+    let mut host = Host::new(ui, Some(Waker::noop().clone()));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/", listener.local_addr()?);
+    let result = Rc::new(RefCell::new(None));
+    let done = result.clone();
+    app.mount(text().content("Native parent"))?;
+    app.on_window_event(move |window, event| {
+        if !matches!(event, WindowEvent::RedrawRequested) || done.borrow().is_some() {
+            return;
+        }
+        let _keep_port = &listener;
+        let view = host.create(&window, &url).unwrap();
+        let area = BoxPx {
+            left: 20,
+            top: 20,
+            right: 420,
+            bottom: 320,
+        };
+        let mut port = Viewport {
+            epoch: 1,
+            area: Some(area),
+            frame: Some(area),
+            clip: vec![BoxPx { right: 160, ..area }],
+            command_center: None,
+            menu_slot: None,
+            title_colors: None,
+        };
+        position(&view, &port).unwrap();
+        let hwnd = view.web.hwnd();
+        // SAFETY: The view and its parent are live on this thread. The copy
+        // of the window region belongs to this test, not to the system.
+        unsafe {
+            let parent = GetParent(hwnd).unwrap();
+            let region = CreateRectRgn(0, 0, 0, 0);
+            let ok = GetWindowRgn(hwnd, region).0 != 0
+                && !PtInRegion(region, 30, 30).as_bool()
+                && PtInRegion(region, 200, 30).as_bool();
+            let _ = DeleteObject(region.into());
+            view.web.focus().unwrap();
+            view.web.focus_parent().unwrap();
+            port.clip = vec![area];
+            position(&view, &port).unwrap();
+            let hidden = !IsWindowVisible(hwnd).as_bool();
+            port.clip.clear();
+            position(&view, &port).unwrap();
+            *done.borrow_mut() = Some(ok && hidden && IsWindowVisible(hwnd).as_bool());
+            PostMessageW(
+                Some(parent),
+                WM_CLOSE,
+                Default::default(),
+                Default::default(),
+            )
+            .unwrap();
+        }
+    });
+    let mut builder = EventLoop::builder();
+    builder.with_any_thread(true);
+    let mut shell = Shell::from_event_loop(builder.build()?);
+    shell.add_window(
+        app,
+        WindowAttributes::default().with_title("Arcnix child surface test"),
+    );
+    shell.run()?;
+    assert_eq!(*result.borrow(), Some(true));
+    Ok(())
 }

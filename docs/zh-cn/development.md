@@ -10,6 +10,22 @@ Rust + Glory + Sapid 桌面服务器管理工作台。通过 SSH 管理多台服
 
 `crates/arcnix-core/src/` 按连接、配置、桌面、文件、可观测性、自动化、维护和软件分组。客户端和 core 都用 `software/` 组织软件管理。客户端负责 App Center、Docker 和安装界面，core 负责软件源、包管理器、安装计划和远程操作。嵌入的 Shell 和 Python 程序与调用它们的功能在一起。公开模块通过 `lib.rs` 导出，客户端和集成测试继续使用原有模块路径。
 
+## Windows 原生桌面预览
+
+启用构建特性并传入启动参数即可使用 Glory 的 Apace 宿主。省略启动参数会进入常规 Wry 桌面。可在启动参数后追加 `--config <路径>` 使用独立配置。
+
+```powershell
+cargo run --locked -p arcnix --features native-desktop -- --native-desktop
+cargo test --locked -p arcnix --features native-desktop --bin arcnix native_desktop
+cargo test --locked -p arcnix --features native-desktop --bin arcnix apace_child_clips_and_returns_focus -- --ignored --test-threads=1
+```
+
+打开本机或已保存的 SSH 服务器。从 Dock 启动文件管理和资源监控，拖动标题栏、从右下角调整大小，检查重叠窗口能否点击置顶。文件管理支持只读浏览，每页 100 项。资源监控在活动时显示 CPU 和内存采样。确认 Arcnix 进程树中没有 WebView2 子进程。
+
+在 SSH 会话里打开 pgAdmin 并启动 PostgreSQL 隧道。后端就绪后才创建 WebView2 子窗口。用文件管理和应用菜单遮挡它，切换会话，最小化再恢复，在不同 DPI 的显示器间重复验证。忽略测试需要带 GPU 和 WebView2 的交互式 Windows 桌面，使用预留的回环端口检查子窗口宿主和裁剪。数据库登录需另接真实服务器。
+
+预览版使用内置 Tide 壁纸，窗口位置仅保存在内存中。编辑服务器、文件传输、终端、Code 等功能请使用常规桌面。
+
 ## Cargo 依赖与许可证
 
 Rust 依赖的版本和 Git 来源统一在根 `Cargo.toml` 中声明。直接依赖使用 `[workspace.dependencies]`，需要统一来源的间接依赖使用 `[patch.crates-io]`。子 crate 通过 `workspace = true` 继承依赖，并按需启用特性和平台条件。
