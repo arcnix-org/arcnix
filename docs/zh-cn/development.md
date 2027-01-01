@@ -525,7 +525,7 @@ Ctrl+C 在有选中文字时复制，否则向远程程序发送中断；Ctrl+Sh
 
 每个 SSH 或本地 PTY 会话使用独立的 glitty-core TerminalModel。WebView 转发键鼠和尺寸变化事件，绘制有变化的行。每个终端使用独立传输连接，新标签连接时保持其他会话响应；断开服务器清理全部标签。`python tools/terminal_here_smoke.py` 使用隔离桌面及回环 SSH 验证菜单、目录、路径字面值、会话保留及断开清理。全屏程序在真实 Linux 主机上的兼容性仍需实际环境验证。
 
-在 Windows 上安装桌面冒烟测试依赖后，先用 `cargo build --locked -p arcnix --bin arcnix` 构建调试版，再运行 `python tools/terminal_performance_smoke.py`。测试期间保持 WebView2 窗口可见，避免同时运行高负载任务。脚本通过本机回环 SSH 验证 UTF-8、ANSI 颜色、备用屏幕、PTY 尺寸变化和历史滚动，将 `results.json` 和截图保存到 `artifacts/terminal-performance/<run>/`。
+在 Windows 上安装桌面冒烟测试依赖后，先用 `cargo build --locked -p arcnix --bin arcnix` 构建调试版，再运行 `python tools/terminal_performance_smoke.py`。测试期间保持 WebView2 窗口可见，避免同时运行高负载任务。脚本通过本机回环 SSH 验证 UTF-8、ANSI 颜色、备用屏幕、PTY 尺寸变化和历史滚动，将 `results.json` 和截图保存到 `artifacts/terminal-performance/<run>/`。调试构建为 Glitty 核心依赖单独启用了二级编译优化。与旧版本对比时请记录这项差异，调试版耗时不能直接代表发布版延迟。
 
 每轮测量 26 次按键回显、5,000 行输出（`burst`）和 1,000 次连续覆盖 15 行彩色文本（`redraw`），共四轮。从按键按下开始计时，到动画帧回调首次在 DOM 中读到目标文本为止，包含 SSH 往返和界面处理。汇总报告给出全部 104 次按键的 P50 和 P95。两种负载的结果数组依次记录总耗时中位数和每轮最长帧间隔的中位数，单位为毫秒。请在相同的 PTY 尺寸和构建模式下比较数据。脚本不设依赖特定机器的性能阈值。
 

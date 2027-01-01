@@ -1776,7 +1776,7 @@ dependencies = [
 [[package]]
 name = "glitty-core"
 version = "0.1.0"
-source = "git+https://github.com/taidge/glitty?branch=main#071361771e964684c3af2150ab22043c081ddb08"
+source = "git+https://github.com/taidge/glitty?branch=main#b9d84da06e5c1a6fcc2314fca03f49c837adb306"
 dependencies = [
  "alacritty_terminal",
  "base64 0.23.1",
