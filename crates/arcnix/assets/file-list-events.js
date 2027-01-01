@@ -476,6 +476,14 @@
     ];
     document.addEventListener('keydown',event=>{
         if(!(event.target instanceof Element)||event.isComposing)return;
+        if (event.key === 'Enter' && event.target.matches('.file-picker-row .file-name')) {
+            const enter = event.target.closest('.file-picker-row').querySelector('.file-picker-enter-dir');
+            if (enter && !enter.closest('[inert]')) {
+                event.preventDefault(); event.stopImmediatePropagation();
+                if (!event.repeat) enter.click();
+                return;
+            }
+        }
         const menu=event.target.closest('.file-context-menu,.file-actions-menu,.desktop-context-menu');
         if(menu){
             if (event.target.matches('input[type=range]') && !['Escape','Tab'].includes(event.key)) return;
@@ -642,6 +650,10 @@
         lastPane = pathPane(event.target) || lastPane;
         const row = event.target.closest(".file-list .file-row");
         const pane = validPane(row);
+        if (row?.matches('.file-picker-row') && !row.closest('[inert]')) {
+            if (!event.target.closest('button')) row.querySelector('.file-name:not(:disabled)')?.click();
+            return;
+        }
         if (!pane || event.target.closest(".file-expander,.file-inline-name")) return;
         const name = row.querySelector(".file-name");
         if (!name || name.disabled) return;

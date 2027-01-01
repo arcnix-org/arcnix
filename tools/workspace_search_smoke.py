@@ -48,7 +48,7 @@ def main():
             editor.locator('.editor-open-folder').click()
             picker = page.get_by_role('dialog', name='Open Folder…', exact=True)
             picker.get_by_role('button', name=project.name, exact=True).click()
-            expect(picker.locator('.breadcrumbs')).to_contain_text(project.name)
+            expect(picker.get_by_role('button', name=project.name, exact=True)).to_have_attribute('aria-pressed', 'true')
             picker.get_by_role('button', name='Open', exact=True).click()
             expect(editor.locator('.explorer-root')).to_contain_text(project.name)
 

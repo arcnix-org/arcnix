@@ -62,11 +62,11 @@ def main():
             player.get_by_role('button', name='Browse files…').click()
             picker = first.page.get_by_role('dialog', name='Open video', exact=True)
             expect(picker).to_be_visible()
-            picker.get_by_role('button', name='folder', exact=True).click()
+            picker.get_by_role('button', name='folder', exact=True).dblclick()
             for name in ('clip.MP4', 'clip.mKv'):
                 expect(picker.get_by_role('button', name=name, exact=True)).to_be_visible()
             expect(picker.get_by_role('button', name='clip.mp4.txt', exact=True)).to_have_count(0)
-            picker.get_by_role('button', name='empty.dir', exact=True).click()
+            picker.get_by_role('button', name='empty.dir', exact=True).dblclick()
             expect(picker.get_by_text('No playable videos in this folder.', exact=True)).to_be_visible()
             picker.get_by_role('button', name='Parent folder').click()
             expect(picker.get_by_role('button', name='clip.MP4', exact=True)).to_be_visible()
