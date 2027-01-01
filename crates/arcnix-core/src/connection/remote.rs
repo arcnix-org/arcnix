@@ -1021,6 +1021,24 @@ impl RemoteSession {
         Ok((bytes, version))
     }
 
+    pub fn create_versioned_file(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        limit: usize,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<crate::files::text_files::Version> {
+        ensure!(bytes.len() <= limit, "Document exceeds the upload limit.");
+        check()?;
+        self.text_path(path)?;
+        // None selects the no-replace rename path, even if a destination appears during upload.
+        self.publish_bytes(path, bytes, None, &check, |_| {}, || Ok(()))?;
+        check()?;
+        let (actual, version) = self.read_versioned_file(path, limit, &|| true)?;
+        ensure!(actual == bytes, "The server copy changed. Reopen it.");
+        Ok(version)
+    }
+
     pub fn sync_versioned_file(
         &self,
         path: &str,

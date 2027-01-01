@@ -112,7 +112,7 @@ def main():
             search = catalog.get_by_role('textbox', name='Search apps', exact=True)
             expect(search).to_be_focused()
             app_tiles = catalog.locator('.desktop-app-catalog-grid').get_by_role('button')
-            expected_apps = ['Files', 'Terminal', 'Code Editor', 'Browser', 'Player', 'Image Viewer', 'PDF Reader',
+            expected_apps = ['Files', 'Terminal', 'Code Editor', 'Browser', 'Player', 'Image Viewer',
                              'Office', 'App Center', 'Monitor', 'Settings', 'pgAdmin']
             expect(app_tiles).to_have_text(expected_apps)
             pgadmin = catalog.get_by_role('button', name='pgAdmin', exact=True)
@@ -126,6 +126,8 @@ def main():
                     eventually(lambda: ('pg_admin' in read_desktop_settings(prefs).get('appearance', {})
                                         .get('extra_shortcuts', [])) == (action == 'Show on desktop'))
             expect(page.locator('.desktop-window.app-pgadmin')).to_have_count(0)
+            search.fill('PDF')
+            expect(app_tiles).to_have_text(['Office'])
             search.fill('not an app')
             expect(catalog.get_by_text('No matching apps')).to_be_visible()
             search.fill('player')
@@ -157,7 +159,7 @@ def main():
             expect(files_catalog).to_be_visible()
             expect(files_catalog.locator('.desktop-app-catalog-grid').get_by_role('button')).to_have_text(expected_apps)
             expect(active.locator('.files-tab-select')).to_have_text('Apps')
-            files_catalog.get_by_role('textbox', name='Search apps', exact=True).fill('text editor')
+            files_catalog.get_by_role('textbox', name='Search apps', exact=True).fill('code editor')
             files_catalog.get_by_role('button', name='Code Editor', exact=True).click()
             expect(page.locator('.desktop-window.app-editor.active')).to_be_visible()
             expect(icon('.desktop-dock', 'Code Editor')).to_be_visible()

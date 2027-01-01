@@ -76,6 +76,7 @@ kartis.workspace = true
 sapid.workspace = true
 async-channel.workspace = true
 sha2.workspace = true
+memchr.workspace = true
 ssh2 = { workspace = true, features = ["openssl-on-win32", "vendored-openssl"] }
 
 wry.workspace = true

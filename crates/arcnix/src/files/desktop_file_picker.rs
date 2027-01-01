@@ -10,7 +10,6 @@ pub(crate) enum Purpose {
     Video,
     Image,
     Wallpaper,
-    Pdf,
     Office,
     TextEditor,
     EditorFolder,
@@ -33,7 +32,6 @@ impl Purpose {
             Self::Video => "Open video",
             Self::Image => "Open image",
             Self::Wallpaper => "Add Wallpaper",
-            Self::Pdf => "Open PDF",
             Self::Office => "Open Office document",
             Self::SaveText(_) | Self::SaveOffice(_) => "Save as…",
             _ => "Open file",
@@ -53,14 +51,6 @@ impl Purpose {
                 empty: "No Office documents in this folder.",
                 includes: office_reader::supports,
                 extensions: || office_reader::EXTENSIONS.to_vec(),
-            },
-            Self::Pdf => Formats {
-                label: "PDF documents",
-                empty: "No PDFs in this folder.",
-                includes: |path| {
-                    arcnix_core::files::file_associations::extension(path).as_deref() == Some("pdf")
-                },
-                extensions: || vec!["pdf"],
             },
             Self::Wallpaper => Formats {
                 label: "All supported images",
@@ -148,7 +138,6 @@ fn confirm(ui: &Ui, path: &str) {
         Purpose::Video => |ui, path| ui.player.open_from_picker(ui, path),
         Purpose::Image => image_viewer::open,
         Purpose::Wallpaper => wallpaper_ui::select,
-        Purpose::Pdf => pdf_reader::open,
         Purpose::Office => office_reader::open,
         Purpose::TextEditor => code_editor::open,
         Purpose::EditorFolder => code_editor::explorer::open_folder,

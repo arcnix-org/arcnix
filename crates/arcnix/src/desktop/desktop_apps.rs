@@ -12,9 +12,12 @@ fn matching_apps(s: &State, query: &str) -> Vec<WorkspacePage> {
             let label = server_desktop::app_label(page);
             let english = crate::i18n::translate_for(label, Language::English).to_lowercase();
             let localized = crate::i18n::translate_for(label, language).to_lowercase();
-            query
-                .split_whitespace()
-                .all(|word| english.contains(word) || localized.contains(word))
+            query.split_whitespace().all(|word| {
+                english.contains(word)
+                    || localized.contains(word)
+                    || (page == WorkspacePage::Office
+                        && office_reader::EXTENSIONS.contains(&word.trim_start_matches('.')))
+            })
         })
         .collect()
 }

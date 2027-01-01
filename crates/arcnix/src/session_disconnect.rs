@@ -85,7 +85,6 @@ impl SessionMut<'_> {
 
     fn clear_documents(&mut self) {
         *self.images = Default::default();
-        *self.pdf = Default::default();
         *self.office = Default::default();
         self.office_viewports.clear();
         if matches!(self.dialog, Some(Dialog::OpenDesktopFile(_))) {

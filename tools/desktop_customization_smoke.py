@@ -380,7 +380,7 @@ def main():
             expect(settings().locator('.dock-icons-settings').get_by_role('slider', name='Dock icon size', exact=True)).to_be_visible()
             pinned = shortcut_options('System app icons')
             pinned_order = ['Home', 'Files', 'Terminal', 'Code Editor', 'Browser', 'Player',
-                            'Image Viewer', 'PDF Reader', 'Office', 'App Center', 'Monitor', 'Settings', 'Trash']
+                            'Image Viewer', 'Office', 'App Center', 'Monitor', 'Settings', 'Trash']
             expect(pinned.locator('.preference-check')).to_have_text(pinned_order)
             for label in ('Player', 'Code Editor'):
                 expect(pinned.get_by_role('checkbox', name=label, exact=True)).not_to_be_checked()

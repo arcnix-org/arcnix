@@ -61,7 +61,7 @@ def rendered(app, filename):
     from desktop_fixture import expect
 
     app.file(filename).dblclick()
-    image = app.page.locator(".desktop-window.app-document.active .pdf-reader .pdf-sheet .pdf-strips img").first
+    image = app.page.locator(".desktop-window.app-office.active .pdf-reader .pdf-sheet .pdf-strips img").first
     try:
         expect(image).to_have_attribute("alt", f"{filename} · 1", timeout=60000)
     except AssertionError:
@@ -119,7 +119,7 @@ def set_zoom(app, win, percent):
     zoom.fill(str(percent))
     zoom.press("Enter")
     app.page.wait_for_function("""scale => {
-        const sheet = document.querySelector('.app-document.active .pdf-sheet');
+        const sheet = document.querySelector('.app-office.active .pdf-sheet');
         return sheet && Math.abs(sheet.getBoundingClientRect().width -
             Number(sheet.querySelector('.pdf-page-width').textContent) * scale) < 2;
     }""", arg=percent / 100, timeout=10000)
@@ -311,7 +311,7 @@ def other_document_probe(app, win, other_name):
     started = time.perf_counter()
     app.workspace("Transfer files")
     app.file(other_name).dblclick()
-    img = app.page.locator(".desktop-window.app-document.active .pdf-reader .pdf-sheet .pdf-strips img").first
+    img = app.page.locator(".desktop-window.app-office.active .pdf-reader .pdf-sheet .pdf-strips img").first
     expect(img).to_have_attribute("alt", f"{other_name} · 1", timeout=30000)
     img.evaluate("img => img.decode()")
     open_ms = (time.perf_counter() - started) * 1000
@@ -370,7 +370,7 @@ def cycle(app, name, read, observe_ms, probe_zoom=False, interrupt=None, probe_s
     if opening["inaccessible_samples"] or not opening["webview_count"]:
         raise RuntimeError("Incomplete PDF reader opening measurement")
     after = snapshot(read)
-    win = app.page.locator(".desktop-window.app-document.active")
+    win = app.page.locator(".desktop-window.app-office.active")
     extra = {}
     if probe_scroll:
         extra["scroll_probe"] = scroll_debounce_probe(app, win, pause_ms=pause_ms)
@@ -399,7 +399,7 @@ def cycle(app, name, read, observe_ms, probe_zoom=False, interrupt=None, probe_s
     else:
         started = time.perf_counter_ns()
         win.locator(".window-close").click()
-        app.page.locator(".desktop-window.app-document").wait_for(state="detached")
+        app.page.locator(".desktop-window.app-office").wait_for(state="detached")
         close_ms = (time.perf_counter_ns() - started) / 1_000_000
     closed = time.perf_counter_ns()
     immediate = snapshot(read)

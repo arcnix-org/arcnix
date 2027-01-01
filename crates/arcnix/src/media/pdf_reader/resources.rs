@@ -56,6 +56,9 @@ impl Budget {
         Some((reader, source))
     }
 
+    pub(super) fn revision(&self, bytes: usize) -> Option<Lease> {
+        Lease::take(&self.sources, SOURCES, bytes)
+    }
     pub(super) fn page(&self, bytes: usize) -> Option<Lease> {
         Lease::take(&self.pages, PAGES, bytes)
     }

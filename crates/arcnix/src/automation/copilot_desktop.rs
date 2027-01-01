@@ -332,7 +332,7 @@ fn window(page: WorkspacePage) -> &'static str {
         WorkspacePage::Detached(..) => "app",
         WorkspacePage::Docker => "docker",
         WorkspacePage::Editor => "editor",
-        WorkspacePage::Player | WorkspacePage::ImageViewer | WorkspacePage::PdfReader => "viewer",
+        WorkspacePage::Player | WorkspacePage::ImageViewer => "viewer",
         WorkspacePage::Office => "office",
         WorkspacePage::Browser => "browser",
         WorkspacePage::Settings => "settings",

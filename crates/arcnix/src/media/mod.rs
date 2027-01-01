@@ -94,8 +94,11 @@ pub(crate) fn viewer_fullscreen_button(state: Cage<State>, page: WorkspacePage) 
         .on_press(move || {
             state.revise(|s| match page.base() {
                 WorkspacePage::ImageViewer => s.images.fullscreen = !s.images.fullscreen,
-                WorkspacePage::PdfReader => {
-                    let doc = s.pdf.selected_mut(page.tab_window().unwrap_or_default());
+                WorkspacePage::Office => {
+                    let doc = &mut s
+                        .office
+                        .selected_mut(page.tab_window().unwrap_or_default())
+                        .pdf;
                     doc.fullscreen = !doc.fullscreen;
                 }
                 _ => {}
