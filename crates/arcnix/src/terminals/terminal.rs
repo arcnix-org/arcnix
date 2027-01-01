@@ -590,14 +590,14 @@ impl Ui {
         });
         self.terminal_open(columns, rows, directory, shell, false);
     }
-    pub(crate) fn terminal_here_in(&self, directory: String, new_window: bool) {
+    pub(crate) fn terminal_here(&self, directory: String) {
         if !directory_supported(&directory) {
             return;
         }
         let shell = self
             .state
             .with(|s| new_tab_shell(s, Some(&s.terminal.active)));
-        self.terminal_open_in(Some(directory), new_window, shell);
+        self.terminal_open_in(Some(directory), false, shell);
     }
     pub(crate) fn terminal_new_window(&self) {
         let (directory, shell) = self.state.with(|s| {

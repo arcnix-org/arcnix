@@ -154,16 +154,6 @@ pub(crate) fn app_actions(
     let resolve = target.clone();
     let terminal_enabled = state
         .map(move |s| s.terminal_available() && resolve(s).and_then(|t| t.directory()).is_some());
-    let launch = |new_window| {
-        let terminal = ui.clone();
-        let resolve = target.clone();
-        move || {
-            if let Some(directory) = state.with(|s| resolve(s)?.directory()) {
-                dismiss(&terminal);
-                terminal.terminal_here_in(directory, new_window);
-            }
-        }
-    };
     let label = target.clone();
     let check = target.clone();
     let editor_label = state.map(move |s| {
@@ -202,30 +192,17 @@ pub(crate) fn app_actions(
                     OpenTarget::Alias(_) => {}
                 }
             }),
-        row().class("file-open-branch file-terminal-split").fill((
-            sapid::button()
-                .class("menu-item file-tool file-terminal-primary")
-                .name(terminal_label.clone())
-                .enabled(terminal_enabled)
-                .fill((icons::glyph(Icon::Terminal), text().content(terminal_label)))
-                .on_press(launch(false)),
-            sapid::button()
-                .class("menu-item file-open-trigger file-terminal-options")
-                .name(i18n::workspace_label(state, "Terminal options"))
-                .enabled(terminal_enabled)
-                .fill(icons::glyph(Icon::ChevronRight)),
-            col()
-                .class("pane-menu file-open-submenu")
-                .name(i18n::workspace_label(state, "Terminal options"))
-                .fill((
-                    menu_button(state, "New Terminal tab", None)
-                        .enabled(terminal_enabled)
-                        .on_press(launch(false)),
-                    menu_button(state, "New Terminal window", None)
-                        .enabled(terminal_enabled)
-                        .on_press(launch(true)),
-                )),
-        )),
+        sapid::button()
+            .class("menu-item file-tool")
+            .name(terminal_label.clone())
+            .enabled(terminal_enabled)
+            .fill((icons::glyph(Icon::Terminal), text().content(terminal_label)))
+            .on_press(move || {
+                if let Some(directory) = state.with(|s| target(s)?.directory()) {
+                    dismiss(&ui);
+                    ui.terminal_here(directory);
+                }
+            }),
     ))
 }
 fn has_item(s: &State, remote: bool) -> bool {

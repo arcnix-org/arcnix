@@ -597,16 +597,6 @@ input.sapid-text-field:disabled { color: var(--muted); cursor: default; }
 .file-open-branch { min-width: 0; }
 .pane-menu .file-tool { display:flex; align-items:center; justify-content:flex-start; gap:8px; }
 .file-tool > .action-glyph { width:16px; height:16px; flex:none; }
-.file-terminal-split { display:flex; align-items:stretch; flex:none; gap:0; }
-.file-terminal-split > .file-terminal-primary { flex:1; min-width:0; border-radius:4px 0 0 4px !important; }
-.pane-menu .file-terminal-split > .file-terminal-options {
-  flex:0 0 32px; min-width:32px !important; width:32px !important; justify-content:center;
-  padding-inline:0 !important; border-radius:0 4px 4px 0 !important;
-}
-.file-terminal-split > .file-terminal-options .action-glyph { margin:0; }
-.file-terminal-split:is(:hover,:focus-within,[data-submenu-open]) > .file-terminal-options {
-  box-shadow:inset 1px 0 var(--line-hover);
-}
 :is(.files-pane, .files-inactive-preview) { --file-icon-size: var(--files-icon-preview, var(--saved-file-size, 48px)); }
 .files-pane.icons-view .file-list, .files-inactive-preview.icons-view {
   grid-template-columns: repeat(auto-fill, minmax(min(100%, calc(var(--file-icon-size) + 56px)), 1fr));

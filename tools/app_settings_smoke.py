@@ -155,7 +155,7 @@ def main():
                 dialog.get_by_role('combobox', name=label, exact=True).click()
                 page.get_by_role('option', name=value, exact=True).click()
 
-            def terminal(destination, folder='Projects'):
+            def terminal(folder='Projects'):
                 app.application('Files')
                 app.file(folder).click(button='right')
                 menu = page.locator('.file-context-menu:visible')
@@ -163,10 +163,10 @@ def main():
                 menu.get_by_role('button', name='Open in', exact=True).hover()
                 expect(menu.locator('.file-open-submenu:visible button')).to_have_text(
                     ['New tab', 'New window'])
-                menu.locator('.file-terminal-options').hover()
-                expect(menu.locator('.file-open-submenu:visible button')).to_have_text(
-                    ['New Terminal tab', 'New Terminal window'])
-                app.action(destination)
+                app.action('Terminal here')
+                check_directory(folder)
+
+            def check_directory(folder):
                 active = page.locator('.desktop-window.app-terminal.active')
                 expect(active.locator('.terminal-status')).to_have_text('Interactive SSH')
                 active.locator('.glitty textarea').focus()
@@ -174,7 +174,7 @@ def main():
                 page.keyboard.press('Enter')
                 expect(active.locator('.glitty-lines')).to_contain_text('/' + folder)
 
-            terminal('New Terminal tab')
+            terminal()
             first = page.locator('.tab-window-app-terminal-0')
             surface = first.locator('.terminal-surface')
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
@@ -234,8 +234,11 @@ def main():
             dialog.get_by_role('radiogroup', name='Blink cursor', exact=True).get_by_role('radio', name='Off', exact=True).check()
             close_settings()
             expect(first.locator('.glitty-lines')).to_have_css('font-size', '18px')
-            terminal('New Terminal window')
+            page.locator('.desktop-dock').get_by_role('button', name='Terminal', exact=True).click(button='right')
+            page.locator('.desktop-context-menu').get_by_role('button', name='New window', exact=True).click()
             second = page.locator('.tab-window-app-terminal-1')
+            expect(page.locator('.tab-window-app-terminal-1.active')).to_be_visible()
+            check_directory('Projects')
             expect(second.locator('.terminal-tab')).to_have_count(1)
             settings('terminal')
             expect(first.locator('.app-settings-drawer')).to_be_hidden()
@@ -244,7 +247,7 @@ def main():
             expect(second.locator('.glitty textarea')).to_be_focused()
             expect(second.locator('.glitty-lines')).to_contain_text('/Projects')
             settings('terminal')
-            terminal('New Terminal tab')
+            terminal()
             expect(second.locator('.terminal-tab')).to_have_count(2)
             expect(dialog).to_be_visible()
             second.locator('.terminal-tab').first.click()
@@ -258,18 +261,18 @@ def main():
             second.locator('.window-minimize').click()
             page.locator('.desktop-window.app-files.active .window-minimize').click()
             first.locator('.terminal-tab').first.click()
-            terminal('New Terminal tab')
+            terminal()
             expect(first.locator('.terminal-tab')).to_have_count(2)
             expect(second.locator('.terminal-tab')).to_have_count(2)
             tabs = first.locator('.terminal-tab')
             tabs.first.click()
-            terminal('New Terminal tab', 'Notes')
+            terminal('Notes')
             expect(tabs).to_have_text(['/Projects', '/Projects', '/Notes'])
             tabs.first.click()
             settings('terminal')
             dialog.get_by_role('radio', name='After current tab').check()
             close_settings()
-            terminal('New Terminal tab', 'Notes')
+            terminal('Notes')
             expect(tabs).to_have_text(['/Projects', '/Notes', '/Projects', '/Notes'])
             expect(second.locator('.terminal-tab')).to_have_count(2)
 
