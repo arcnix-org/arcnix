@@ -8,6 +8,7 @@ use anyhow::{Result, bail, ensure};
 use arcnix_core::automation::remote_tasks::quote;
 use arcnix_core::connection::local_desktop::Target;
 use arcnix_core::connection::remote::{CommandStream, RemoteSession};
+use devet_git::history::{Commit, Query, parse_log};
 use devet_git::{Change, Group, Job, Outcome, Patch, Status};
 use i18n::desktop::{bind, icon_action};
 
@@ -20,6 +21,8 @@ const MAX_LINES: usize = 1500;
 
 enum Task {
     Refresh,
+    History(usize),
+    Show(Arc<Commit>),
     Compare(Change),
     Toggle(Change),
     Commit(String),
@@ -34,11 +37,12 @@ pub(crate) struct Request {
 pub(crate) enum Report {
     Status(Arc<Status>, bool),
     Diff(Arc<Preview>),
+    History(usize, Vec<Arc<Commit>>, bool),
 }
 
 pub(crate) struct Preview {
     path: String,
-    group: Group,
+    group: Option<Group>,
     lines: Vec<devet_git::Line>,
     additions: usize,
     removals: usize,
@@ -52,7 +56,11 @@ fn snapshot(status: Status, committed: bool) -> Result<Report> {
     Ok(Report::Status(Arc::new(status), committed))
 }
 
-fn preview(change: &Change, mut patch: Patch) -> Report {
+fn preview(change: &Change, patch: Patch) -> Report {
+    render(change.path.display().to_string(), Some(change.group), patch)
+}
+
+fn render(path: String, group: Option<Group>, mut patch: Patch) -> Report {
     if patch.lines.len() > MAX_LINES {
         patch.lines.truncate(MAX_LINES);
         patch.lines.push(devet_git::Line {
@@ -63,12 +71,42 @@ fn preview(change: &Change, mut patch: Patch) -> Report {
         });
     }
     Report::Diff(Arc::new(Preview {
-        path: change.path.display().to_string(),
-        group: change.group,
+        path,
+        group,
         lines: patch.lines,
         additions: patch.additions,
         removals: patch.removals,
     }))
+}
+
+fn history(
+    task: &Task,
+    head: &str,
+    read: impl FnOnce(Query<'_>) -> Result<Vec<u8>>,
+) -> Result<Report> {
+    match task {
+        Task::History(skip) => {
+            if head == "(initial)" {
+                return Ok(Report::History(0, vec![], false));
+            }
+            let data = read(Query::Page { head, skip: *skip })?;
+            let (rows, more) = parse_log(&data).map_err(anyhow::Error::msg)?;
+            Ok(Report::History(
+                *skip,
+                rows.into_iter().map(Arc::new).collect(),
+                more,
+            ))
+        }
+        Task::Show(entry) => {
+            let data = read(Query::Diff(entry))?;
+            Ok(render(
+                format!("{}  {}", entry.oid, entry.subject),
+                None,
+                devet_git::parse_patch(&String::from_utf8_lossy(&data)),
+            ))
+        }
+        _ => unreachable!(),
+    }
 }
 
 pub(crate) fn native(
@@ -106,6 +144,11 @@ pub(crate) fn native(
             );
             ensure!(active(), "Workspace disconnected");
             let job = match task {
+                Task::History(_) | Task::Show(_) => {
+                    return history(task, &now.head, |q| {
+                        q.read(&now.root).map_err(anyhow::Error::msg)
+                    });
+                }
                 Task::Compare(change) => Job::Diff(change.clone()),
                 Task::Toggle(change) => Job::Toggle(change.clone()),
                 Task::Commit(message) => {
@@ -144,7 +187,7 @@ fn command(root: &str, args: &str, discover: bool, for_commit: bool) -> Result<S
         "Invalid repository path"
     );
     let mut script = format!(
-        "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES CDPATH; export GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 LC_ALL=C; cd {} || exit 125; ",
+        "unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES CDPATH; export GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 LC_ALL=C GIT_NO_LAZY_FETCH=1 GIT_NO_REPLACE_OBJECTS=1; command -v git >/dev/null 2>&1 || exit 127; cd {} || exit 125; ",
         quote(root)
     );
     if !discover {
@@ -191,6 +234,9 @@ pub(crate) fn remote(
         match output.exit_code {
             0 => {}
             1 if no_index => {}
+            127 => bail!(
+                "Git was not found on the server. Install Git or add it to the SSH session’s PATH, then refresh."
+            ),
             124 => bail!("Finish the current Git operation first."),
             125 => bail!("Repository changed. Refresh Source Control."),
             _ => bail!(
@@ -244,6 +290,18 @@ fn run_posix(
     );
     let committed = matches!(request.task, Task::Commit(_));
     match request.task {
+        Task::History(_) | Task::Show(_) => {
+            return history(&request.task, &now.head, |q| {
+                let args = q
+                    .args()
+                    .map_err(anyhow::Error::msg)?
+                    .iter()
+                    .map(|arg| quote(arg))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Ok(run(command(root, &args, false, false)?, None, false)?.into_bytes())
+            });
+        }
         Task::Compare(change) => {
             ensure!(
                 now.changes.contains(&change),
@@ -301,6 +359,9 @@ fn run_posix(
 #[derive(Clone, Default)]
 pub(crate) struct Scm {
     pending: Option<u64>,
+    refreshing: bool,
+    log: Option<Arc<Vec<Arc<Commit>>>>,
+    more: bool,
     status: Option<Arc<Status>>,
     preview: Option<Arc<Preview>>,
     diff_window: Option<u32>,
@@ -349,11 +410,13 @@ fn submit(ui: &Ui, task: Task) {
     }) else {
         return;
     };
-    let compare = matches!(request.task, Task::Compare(_));
+    let compare = matches!(request.task, Task::Compare(_) | Task::Show(_));
+    let refreshing = matches!(request.task, Task::Refresh);
     let serial = ui.submit_worker(Action::ServerApps(AppAction::Git(Box::new(request))));
     ui.state.revise(|s| {
         let window = s.desktop_editor.groups.current;
         let pane = &mut s.desktop_editor.scm;
+        pane.refreshing = refreshing;
         pane.feedback.clear();
         pane.diff_window = compare.then_some(window);
         pane.preview = None;
@@ -383,11 +446,20 @@ pub(crate) fn apply(
     pane.pending = None;
     match result {
         Ok(Reply::Git(Report::Status(snapshot, committed))) => {
+            pane.log = None;
             pane.status = Some(snapshot);
             if committed {
                 pane.message.clear();
                 pane.feedback = "Commit created".into();
             }
+        }
+        Ok(Reply::Git(Report::History(skip, rows, more))) => {
+            if skip == 0 {
+                pane.log = Some(Arc::new(rows));
+            } else if let Some(log) = &mut pane.log {
+                Arc::make_mut(log).extend(rows);
+            }
+            pane.more = more;
         }
         Ok(Reply::Git(Report::Diff(patch))) => {
             if pane.diff_window.is_some() {
@@ -395,7 +467,18 @@ pub(crate) fn apply(
             }
         }
         Err(error) => {
-            pane.feedback = error.chars().take(400).collect();
+            if pane.refreshing {
+                pane.status = None;
+                pane.log = None;
+            }
+            pane.feedback = if error.contains("not a git repository") {
+                "This folder is not in a Git repository. Open a repository folder to view changes and history.".into()
+            } else if error.contains("Git executable not found") {
+                "Git was not found on this computer. Install Git or add it to PATH, then refresh."
+                    .into()
+            } else {
+                error.chars().take(400).collect()
+            };
         }
         _ => pane.feedback = "Unexpected Git response".into(),
     }
@@ -469,100 +552,235 @@ fn changes(ui: Ui, group: Group) -> impl Widget {
     ))
 }
 
+fn log_list(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    let more = ui.clone();
+    let entries = state
+        .map(|s| {
+            scm(s)
+                .log
+                .iter()
+                .flat_map(|v| v.iter())
+                .enumerate()
+                .map(|(i, c)| {
+                    (
+                        i,
+                        c.oid.clone(),
+                        c.subject.clone(),
+                        format!("{} · {} · {}", &c.oid[..8], c.date, c.author),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .with_partial_eq();
+    col().class("scm-log").fill((
+        each(entries).key(|v| v.1.clone()).children(move |item| {
+            let value = item.value;
+            let open = ui.clone();
+            sapid::button()
+                .class("scm-entry")
+                .enabled(state.map(enabled))
+                .name(value.map(|v| v.2.clone()))
+                .fill((
+                    text()
+                        .class("scm-title")
+                        .content(value.map(|v| v.2.clone())),
+                    text()
+                        .class("scm-detail")
+                        .content(value.map(|v| v.3.clone())),
+                ))
+                .on_press(move || {
+                    let (index, id, ..) = value.get();
+                    if let Some(entry) = state.with(|s| {
+                        scm(s)
+                            .log
+                            .as_ref()?
+                            .get(index)
+                            .filter(|c| c.oid == id)
+                            .cloned()
+                    }) {
+                        submit(&open, Task::Show(entry));
+                    }
+                })
+        }),
+        when(state.map(|s| scm(s).more), move || {
+            let load = more.clone();
+            sapid::button()
+                .class("scm-more")
+                .label(bind("Load older commits"))
+                .enabled(state.map(enabled))
+                .on_press(move || {
+                    submit(
+                        &load,
+                        Task::History(state.with(|s| scm(s).log.as_ref().map_or(0, |v| v.len()))),
+                    )
+                })
+        }),
+    ))
+}
+
 pub(crate) fn pane(ui: Ui) -> impl Widget {
     let state = ui.state;
     let refresh = ui.clone();
     let commit_ui = ui.clone();
-    col().class("editor-explorer scm-pane").fill((
-        row().class("explorer-header").fill((
-            text().content(bind("Source control")),
-            icon_action("Refresh", Icon::Refresh)
-                .class("icon-button scm-refresh")
-                .enabled(state.map(enabled))
-                .on_press(move || activate(&refresh)),
-        )),
-        row().class("scm-branch").fill((
-            icons::glyph(Icon::Branch),
-            text().class("scm-branch-name").content(state.map(|s| {
-                scm(s)
-                    .status
-                    .as_ref()
-                    .map(|st| {
-                        if st.upstream.is_empty() {
-                            st.branch.clone()
-                        } else {
-                            format!("{}  ↑{} ↓{}", st.branch, st.ahead, st.behind)
-                        }
-                    })
-                    .unwrap_or_default()
-            })),
-        )),
-        text()
-            .class("scm-root")
-            .selectable(true)
-            .content(state.map(|s| {
-                scm(s)
-                    .status
-                    .as_ref()
-                    .map(|st| st.root.display().to_string())
-                    .unwrap_or_default()
-            })),
-        input()
-            .class("scm-message")
-            .name(bind("Commit message"))
-            .semantics(Some(Box::new(Semantics {
-                placeholder: Some(i18n::desktop::translate("Commit message")),
-                ..Default::default()
-            })))
-            .enabled(state.map(enabled))
-            .value(state.map(|s| scm(s).message.clone()))
-            .on(value_changed, move |event| {
-                if let Event::ValueChanged { value, .. } = event {
-                    state.revise(|s| s.desktop_editor.scm.message = value);
-                }
-            }),
-        sapid::button()
-            .class("button primary scm-commit")
-            .label(bind("Commit staged changes"))
-            .enabled(state.map(|s| {
-                enabled(s)
-                    && s.file_pending.is_none()
-                    && valid_message(&scm(s).message).is_ok()
-                    && scm(s).status.as_ref().is_some_and(|st| {
-                        st.operation.is_none()
-                            && st.staged().next().is_some()
-                            && !st.changes.iter().any(|c| c.kind == 'U')
-                    })
-            }))
-            .on_press(move || {
-                submit(
-                    &commit_ui,
-                    Task::Commit(state.with(|s| scm(s).message.clone())),
-                )
-            }),
-        text().class("scm-feedback").content(state.map(|s| {
-            let pane = scm(s);
-            let label = if s.demo_read_only() {
-                "Git requires a read-write desktop"
-            } else if pane.pending.is_some() {
-                "Loading…"
-            } else if !pane.feedback.is_empty() {
-                &pane.feedback
-            } else if pane.status.as_ref().is_some_and(|st| st.changes.is_empty()) {
-                "Working tree clean"
-            } else if s.desktop_editor.documents.values().any(|e| e.dirty) {
-                "Git uses saved files only"
+    let history_ui = ui.clone();
+    let folder = ui.clone();
+    let list = ui.clone();
+    col()
+        .class(state.map(|s| {
+            if scm(s).status.is_none() {
+                "editor-explorer scm-pane scm-empty"
+            } else if scm(s).log.is_some() {
+                "editor-explorer scm-pane scm-history"
             } else {
-                ""
-            };
-            i18n::desktop::translate(label)
-        })),
-        col().class("scm-sections").fill((
-            changes(ui.clone(), Group::Staged),
-            changes(ui.clone(), Group::Changes),
-            changes(ui, Group::Untracked),
-        )),
-    ))
+                "editor-explorer scm-pane"
+            }
+            .to_owned()
+        }))
+        .fill((
+            row().class("explorer-header").fill((
+                text().content(state.map(|s| {
+                    i18n::desktop::translate(if scm(s).log.is_some() {
+                        "Commit history"
+                    } else {
+                        "Source control"
+                    })
+                })),
+                sapid::button()
+                    .class("icon-button scm-history-toggle")
+                    .name(bind("Commit history"))
+                    .pressed(state.map(|s| scm(s).log.is_some()))
+                    .enabled(state.map(|s| enabled(s) && scm(s).status.is_some()))
+                    .fill(icons::glyph(Icon::History))
+                    .on_press(move || {
+                        if state.with(|s| scm(s).log.is_some()) {
+                            state.revise(|s| {
+                                let pane = &mut s.desktop_editor.scm;
+                                pane.log = None;
+                                pane.close_diff();
+                                pane.feedback.clear();
+                            });
+                        } else {
+                            submit(&history_ui, Task::History(0));
+                        }
+                    }),
+                icon_action("Refresh", Icon::Refresh)
+                    .class("icon-button scm-refresh")
+                    .enabled(state.map(enabled))
+                    .on_press(move || activate(&refresh)),
+            )),
+            row().class("scm-branch").fill((
+                icons::glyph(Icon::Branch),
+                text().class("scm-branch-name").content(state.map(|s| {
+                    scm(s)
+                        .status
+                        .as_ref()
+                        .map(|st| {
+                            if st.upstream.is_empty() {
+                                st.branch.clone()
+                            } else {
+                                format!("{}  ↑{} ↓{}", st.branch, st.ahead, st.behind)
+                            }
+                        })
+                        .unwrap_or_default()
+                })),
+                text()
+                    .class("scm-root")
+                    .selectable(true)
+                    .content(state.map(|s| {
+                        scm(s)
+                            .status
+                            .as_ref()
+                            .map(|st| {
+                                st.root
+                                    .file_name()
+                                    .unwrap_or(st.root.as_os_str())
+                                    .to_string_lossy()
+                                    .into_owned()
+                            })
+                            .unwrap_or_default()
+                    })),
+            )),
+            input()
+                .class("scm-message")
+                .name(bind("Commit message"))
+                .semantics(Some(Box::new(Semantics {
+                    placeholder: Some(i18n::desktop::translate("Commit message")),
+                    ..Default::default()
+                })))
+                .enabled(state.map(enabled))
+                .value(state.map(|s| scm(s).message.clone()))
+                .on(value_changed, move |event| {
+                    if let Event::ValueChanged { value, .. } = event {
+                        state.revise(|s| s.desktop_editor.scm.message = value);
+                    }
+                }),
+            sapid::button()
+                .class("button primary scm-commit")
+                .label(bind("Commit staged changes"))
+                .enabled(state.map(|s| {
+                    enabled(s)
+                        && s.file_pending.is_none()
+                        && valid_message(&scm(s).message).is_ok()
+                        && scm(s).status.as_ref().is_some_and(|st| {
+                            st.operation.is_none()
+                                && st.staged().next().is_some()
+                                && !st.changes.iter().any(|c| c.kind == 'U')
+                        })
+                }))
+                .on_press(move || {
+                    submit(
+                        &commit_ui,
+                        Task::Commit(state.with(|s| scm(s).message.clone())),
+                    )
+                }),
+            text().class("scm-feedback").content(state.map(|s| {
+                let pane = scm(s);
+                let label = if s.demo_read_only() {
+                    "Git requires a read-write desktop"
+                } else if pane.pending.is_some() {
+                    "Loading…"
+                } else if !pane.feedback.is_empty() {
+                    &pane.feedback
+                } else if let Some(rows) = &pane.log {
+                    if rows.is_empty() {
+                        "No commits yet"
+                    } else {
+                        ""
+                    }
+                } else if pane.status.is_none() {
+                    "Open a folder containing a Git repository."
+                } else if pane.status.as_ref().is_some_and(|st| st.changes.is_empty()) {
+                    "Working tree clean"
+                } else if s.desktop_editor.documents.values().any(|e| e.dirty) {
+                    "Git uses saved files only"
+                } else {
+                    ""
+                };
+                i18n::desktop::translate(label)
+            })),
+            when(
+                state.map(|s| {
+                    scm(s).status.is_none() && scm(s).pending.is_none() && !s.demo_read_only()
+                }),
+                move || {
+                    let browse = folder.clone();
+                    sapid::button()
+                        .class("scm-open")
+                        .label(bind("Open Folder…"))
+                        .enabled(state.map(can_browse))
+                        .on_press(move || explorer::choose_folder(&browse))
+                },
+            ),
+            when(state.map(|s| scm(s).log.is_some()), move || {
+                log_list(list.clone())
+            }),
+            col().class("scm-sections").fill((
+                changes(ui.clone(), Group::Staged),
+                changes(ui.clone(), Group::Changes),
+                changes(ui, Group::Untracked),
+            )),
+        ))
 }
 
 pub(crate) fn diff(ui: Ui, window: u32) -> impl Widget {
@@ -588,7 +806,9 @@ pub(crate) fn diff(ui: Ui, window: u32) -> impl Widget {
                             .map(|p| {
                                 format!(
                                     "{}  ·  {}",
-                                    i18n::desktop::translate(p.group.title()),
+                                    i18n::desktop::translate(
+                                        p.group.map(|g| g.title()).unwrap_or("Commit history")
+                                    ),
                                     p.path
                                 )
                             })
