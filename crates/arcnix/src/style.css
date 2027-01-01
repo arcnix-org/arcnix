@@ -1075,6 +1075,7 @@ input.sapid-text-field:disabled { color: var(--muted); cursor: default; }
 [data-desktop-icon-family=color] .desktop-app-icon:not(.folder-custom-mark)::before,
 [data-desktop-icon-family=color] .file-entry-icon:not(.folder-custom-mark),
 [data-desktop-icon-family=color] .glyph-syntra,
+[data-desktop-icon-family=color] .glyph-code,
 [data-desktop-icon-family=color] .files-place .action-glyph,
 [data-desktop-icon-family=color] .folder-icon-preview .glyph-folder {
   background: var(--color-app-icon) center / contain no-repeat;
@@ -3396,8 +3397,8 @@ button,
   background: var(--input); color: var(--text);
 }
 .editor-sheet, .editor-sheet .remote-editor-content, .editor-code-lines, .editor-numbers {
-  font: var(--font-code)/var(--editor-line-height) 'Cascadia Mono', Consolas, monospace;
-  font-variant-ligatures: none; letter-spacing: normal; tab-size: 4;
+  font: var(--font-code)/var(--editor-line-height) var(--editor-family, 'Cascadia Mono', Consolas, monospace);
+  font-variant-ligatures: none; letter-spacing: normal; tab-size: var(--editor-tab-width, 4);
 }
 .editor-sheet .remote-editor-content {
   position: absolute; z-index: 2; left: var(--editor-gutter-width); top: 0;
@@ -4085,3 +4086,42 @@ button,
 .explorer-prompt form > div { overflow-wrap:anywhere; color:var(--muted); }
 .explorer-prompt form > input { width:100%; min-width:0; padding:7px 10px; background:var(--input); color:var(--text); border:1px solid var(--accent); }
 .explorer-prompt form > button:first-of-type { grid-column:2; }
+
+.editor-rail { overflow-y:auto; scrollbar-width:none; }
+.editor-rail .icon-button { flex:none; }
+.editor-sheet.editor-no-line .editor-active-line,.editor-no-crumbs .editor-crumbs { display:none !important; }
+.app-editor[data-editor-theme]:not([data-editor-theme=desktop]) {
+  --line:color-mix(in srgb,var(--text) 14%,var(--surface));
+  --line-hover:color-mix(in srgb,var(--text) 30%,var(--surface));
+  --raised:color-mix(in srgb,var(--text) 7%,var(--surface));
+  --accent-bg:color-mix(in srgb,var(--accent) 18%,var(--surface));
+  --faint:var(--muted); color:var(--text); background:var(--surface);
+}
+.app-editor[data-editor-theme=paper] {
+  color-scheme:light; --surface:#f1f4f8; --input:#ffffff; --text:#202936; --muted:#5b6979; --accent:#145cbb;
+}
+.app-editor[data-editor-theme=midnight] {
+  color-scheme:dark; --surface:#1e2536; --input:#161c2a; --text:#e1e7fa; --muted:#a1adca; --accent:#90b4ff;
+}
+.app-editor[data-editor-theme=forest] {
+  color-scheme:dark; --surface:#18302e; --input:#102421; --text:#e0f1e8; --muted:#9cb9b1; --accent:#65dabb;
+}
+.app-editor[data-editor-theme=solarized] {
+  color-scheme:light; --surface:#eee8d5; --input:#fdf6e3; --text:#304d54; --muted:#546b70; --accent:#006aa1;
+}
+.app-editor[data-editor-theme=contrast] {
+  color-scheme:dark; --surface:#080808; --input:#000; --text:#fff; --muted:#dedede; --accent:#ffdd46;
+}
+.app-editor[data-editor-theme=contrast]:not([data-editor-theme=desktop]) { --line:#aaa; --line-hover:#fff; }
+.app-editor[data-editor-theme]:not([data-editor-theme=desktop]) > :is(.desktop-window-titlebar,.desktop-window-content) {
+  background:var(--surface); color:var(--text);
+}
+.app-editor[data-editor-theme]:not([data-editor-theme=desktop]) :is(.explorer-name,.editor-tab-label,.editor-menubar .editor-menu-trigger,.desktop-window-title,.editor-panel-title) {color:var(--text);}
+.app-editor[data-editor-theme]:not([data-editor-theme=desktop]) .app-settings-rows .settings-segmented .sapid-segment:has(input:checked) {
+  background:var(--accent) !important; color:var(--input) !important;
+}
+.app-editor .app-settings-rows .desktop-setting-row { display:grid; grid-template-columns:minmax(0,1fr) minmax(105px,48%); align-items:center; gap:8px; }
+.app-editor .app-settings-rows .desktop-setting-row > * { min-width:0; }
+
+.glitty-suggestion { position:absolute; pointer-events:none; user-select:none; white-space:pre; color:var(--terminal-foreground); opacity:.57; line-height:var(--ch); }
+.glitty:not(:focus-within) .glitty-suggestion, .glitty-suggestion[hidden] { display:none !important; }

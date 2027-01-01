@@ -2591,11 +2591,17 @@ fn app(ui: Ui) -> impl Widget {
 #[cfg(windows)]
 const APP_CSS: &str = concat!(
     include_str!("style.css"),
+    include_str!("../assets/workspace-search.css"),
+    include_str!("../assets/source-control.css"),
     "\n",
     include_str!("shell/wsl.css")
 );
 #[cfg(not(windows))]
-const APP_CSS: &str = include_str!("style.css");
+const APP_CSS: &str = concat!(
+    include_str!("style.css"),
+    include_str!("../assets/workspace-search.css"),
+    include_str!("../assets/source-control.css")
+);
 
 #[derive(Debug)]
 struct UsageError(&'static str);
@@ -2903,6 +2909,7 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
                     include_str!("../assets/image-viewer.js"),
                     include_str!("../assets/pdf-reader.js"),
                     include_str!("../assets/devet-events.js"),
+                    include_str!("../assets/workspace-search.js"),
                     include_str!("../assets/copilot-panel.js"),
                     include_str!("../assets/desktop-motion.js"),
                     include_str!("../assets/desktop-shortcuts.js"),

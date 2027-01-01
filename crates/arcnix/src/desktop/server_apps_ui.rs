@@ -604,6 +604,9 @@ impl State {
             Ok(None) => return Ok(SessionFollowUp::None),
             Err(remaining) => *remaining,
         };
+        let Some(result) = code_editor::source_control::apply(&mut session, serial, result) else {
+            return Ok(SessionFollowUp::None);
+        };
         let Some(result) = device_info_ui::apply(&mut session, serial, result) else {
             return Ok(SessionFollowUp::None);
         };
@@ -647,6 +650,9 @@ impl State {
             return Ok(SessionFollowUp::None);
         };
         let Some(result) = network_ui::apply(&mut session, serial, result) else {
+            return Ok(SessionFollowUp::None);
+        };
+        let Some(result) = code_editor::search::apply(&mut session, serial, result) else {
             return Ok(SessionFollowUp::None);
         };
         let Some(result) = terminal_commands::apply(&mut session, serial, result) else {

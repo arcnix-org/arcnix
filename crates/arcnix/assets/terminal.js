@@ -81,7 +81,7 @@
         // again. UI operations must not replay after switching sessions.
         engine.outbound.push(...[pending,...queue].filter(packet=>packet &&
             packet.epoch===engine.epoch && packet.session===engine.id &&
-            (packet.kind==="data" || packet.kind==="binary" || packet.kind==="pasted")));
+            (packet.kind==="data" || packet.kind==="submit" || packet.kind==="binary" || packet.kind==="pasted")));
         pending=null;queue=[];
         engine.resize.disconnect();
         engine.wrapper.remove();
@@ -113,6 +113,8 @@
         const id=metadata.id, epoch=metadata.epoch,key=`${metadata.epoch}:${id}`;
         const {term, fit:addon} = glittyView(wrapper, options, delta => {
                 if (engine?.key === key) emit({kind:'scroll', id, delta});
+            }, event => {
+                if (engine?.key===key && engine.status==="running") emit({...event,id});
             });
         const current={id,epoch,key,term,fit:addon,wrapper,surface,lastPacket:0,ackPacket:0,sentAckPacket:0,clear:metadata.clear,paste:0,visible:false,status:null,selected:false,outbound:[],commandRevision:0,commandAck:0};
         current.resize=new ResizeObserver(()=>{if(engine?.key===key)fit();});
@@ -404,6 +406,7 @@
         if(!visible && !engines.has(`${metadata.epoch}:${metadata.id}`)){detach();return;}
         activate(metadata,surface);
         const options = engine.term.options;
+        if (options.suggestions !== metadata.suggestions) options.suggestions=metadata.suggestions;
         if (options.fontSize !== metadata.font_size || options.fontFamily !== metadata.font_family) {
             options.fontFamily = metadata.font_family;
             options.fontSize = metadata.font_size;

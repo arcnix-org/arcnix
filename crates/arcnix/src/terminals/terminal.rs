@@ -345,6 +345,14 @@ enum Input {
         id: u64,
         data: String,
     },
+    Submit {
+        id: u64,
+    },
+    AcceptSuggestion {
+        id: u64,
+        revision: u64,
+        suffix: String,
+    },
     Binary {
         id: u64,
         data: String,
@@ -401,6 +409,7 @@ struct Metadata<'a> {
     font_size: u8,
     cursor_style: arcnix_core::desktop::server_apps::CursorStyle,
     cursor_blink: bool,
+    suggestions: bool,
     epoch: u64,
     id: u64,
     status: Status,
@@ -1129,6 +1138,27 @@ fn handle_input(ui: &Ui, json: String) {
                     .is_some_and(|port| port.write(bytes))
             };
             match &event {
+                Input::Submit { id } if *id == current => {
+                    match (&s.terminal.grid, &s.terminal.input_port) {
+                        (Some(grid), Some(port)) => grid.submit(port),
+                        _ => write(b"\r"),
+                    }
+                }
+                Input::AcceptSuggestion {
+                    id,
+                    revision,
+                    suffix,
+                } if *id == current
+                    && !s.terminal.selected
+                    && s.dialog.is_none()
+                    && visible(s)
+                    && server_apps_ui::current(s).app_settings.terminal.suggestions =>
+                {
+                    match (&s.terminal.grid, &s.terminal.input_port) {
+                        (Some(grid), Some(port)) => grid.accept(port, *revision, suffix),
+                        _ => true,
+                    }
+                }
                 Input::Data { id, data } if *id == current && data.len() <= 16_384 => {
                     write(data.as_bytes())
                 }
@@ -1500,6 +1530,11 @@ fn page_state(s: &State) -> String {
     let palette = prefs.terminal.palette;
     s.terminal
         .show_in(terminal_colors::Colors::of(palette, dark));
+    for session in s.terminal.background.iter().chain([&s.terminal.active]) {
+        if let Some(grid) = &session.grid {
+            grid.suggestions(prefs.terminal.suggestions);
+        }
+    }
     serde_json::to_string(&Metadata {
         dark,
         palette,
@@ -1507,6 +1542,7 @@ fn page_state(s: &State) -> String {
         font_size: prefs.terminal.font_size,
         cursor_style: prefs.terminal.cursor_style,
         cursor_blink: prefs.terminal.cursor_blink,
+        suggestions: prefs.terminal.suggestions,
         epoch: s.epoch,
         id: s.terminal.id,
         status: s.terminal.status,

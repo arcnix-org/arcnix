@@ -4894,3 +4894,51 @@ Arcnix 尚未运行这些程序。“检查版本”会将它们各运行一次�
 请先保存未保存的更改	Save pending changes first
 文件已打开	File already open
 确定	OK
+跟随桌面	Follow desktop
+编辑器主题	Editor theme
+纸白	Paper
+午夜	Midnight
+森林	Forest
+高对比度	High contrast
+制表符宽度	Tab width
+自动缩进	Automatic indentation
+突出显示当前行	Highlight current line
+面包屑导航	Breadcrumbs
+恢复编辑器默认设置	Restore editor defaults
+命令建议	Command suggestions
+按 → 接受建议，历史仅保留在当前标签页，关闭后清除。	Press → to accept a suggestion. History stays in this tab until it closes.
+源代码管理	Source control
+搜索工作区	Search workspace
+应用替换中…	Applying replacements…
+搜索 1 MiB 以内的 UTF-8 文件，跳过链接、依赖和构建目录。	UTF-8 files up to 1 MiB. Skips links, dependencies and build folders.
+处匹配	match
+处匹配	matches
+个文件	file
+个文件	files
+仅显示部分结果，请缩小范围后再替换。	Partial results. Narrow the search to replace.
+未保存的文件不参与替换。	Unsaved files are excluded from replacement.
+个文件已更新	file updated
+个文件已更新	files updated
+搜索内容超过 4 KiB	Search input exceeds 4 KiB
+文件已更改，请先保存或重新加载，再次预览。	Files changed. Save or reload and preview again.
+区分大小写	Match case
+全字匹配	Whole word
+正则表达式	Regular expression
+在文件中替换	Replace in files
+已暂存的更改	Staged Changes
+更改	Changes
+未跟踪	Untracked
+暂存更改	Stage changes
+取消暂存	Unstage changes
+提交说明	Commit message
+提交已暂存的更改	Commit staged changes
+提交成功	Commit created
+关闭差异视图	Close diff
+工作区无更改	Working tree clean
+Git 仅使用已保存的文件	Git uses saved files only
+请在可读写桌面中使用 Git	Git requires a read-write desktop
+仓库已更改，请刷新源代码管理。	Repository changed. Refresh Source Control.
+文件已更改，请刷新源代码管理。	File changed. Refresh Source Control.
+请先完成当前 Git 操作。	Finish the current Git operation first.
+请先在终端中解决冲突。	Resolve conflicts in the terminal first.
+暂存区已更改，请刷新并检查已暂存的更改。	Index changed. Refresh and review staged changes.

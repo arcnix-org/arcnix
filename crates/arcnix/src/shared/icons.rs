@@ -52,7 +52,8 @@ icons! {
     Archive => "archive";
     Sidebar => "sidebar";
     Copy => "copy";
-    Edit => "edit", "editor";
+    Edit => "edit";
+    Branch => "branch";
     Code => "code", "code";
     Settings => "settings", "settings";
     Info => "info";
@@ -219,6 +220,11 @@ pub fn css() -> String {
         }
         if let Some((art, svg)) = icon.color() {
             let color = STANDARD.encode(svg);
+            let art = if matches!(icon, Icon::Code) {
+                "editor"
+            } else {
+                art
+            };
             css.push_str(&format!(
                 ".app-{art} .desktop-app-icon::before{{mask-image:url(\"data:image/svg+xml;base64,{line}\")}}\n\
                  .app-{art},.glyph-{name}{{--color-app-icon:url(\"data:image/svg+xml;base64,{color}\")}}\n"

@@ -112,6 +112,17 @@ impl Buffer {
         doc.dirty()
     }
 
+    pub fn reveal(&mut self, range: std::ops::Range<usize>) {
+        let text = self.text();
+        if text.get(range.clone()).is_some() {
+            let start = text[..range.start].encode_utf16().count();
+            let end = start + text[range.clone()].encode_utf16().count();
+            self.kernel.set_head(range.start, false);
+            self.kernel.set_head(range.end, true);
+            self.selection = (self.selection.0 + 1, start, end);
+        }
+    }
+
     pub fn show(&mut self, first: usize, end: usize) {
         self.viewport = (first, end.min(first.saturating_add(512)));
     }

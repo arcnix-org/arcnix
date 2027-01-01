@@ -32,6 +32,9 @@ impl Session {
     fn apps(&self, action: AppAction, active: &dyn Fn() -> bool) -> Result<Reply> {
         let target = &self.target;
         Ok(match action {
+            AppAction::Git(request) => Reply::Git(crate::code_editor::source_control::native(
+                target, *request, active,
+            )?),
             AppAction::SystemPower(action) => {
                 target.system_power(action)?;
                 Reply::Operated
@@ -39,6 +42,9 @@ impl Session {
             AppAction::Discover => Reply::Applications(Default::default()),
             AppAction::Clock => Reply::Clock(target.read_host_clock()?),
             AppAction::DeviceInfo => Reply::DeviceInfo(target.device_info()?),
+            AppAction::EditorSearch(request) => {
+                Reply::EditorSearch(crate::code_editor::search::run(target, *request, active)?)
+            }
             AppAction::Disks => Reply::Disks(target.read_disk_inventory()?),
             AppAction::ShellHistory(_) => {
                 ensure!(
