@@ -1,0 +1,59 @@
+/* Keep the native Glory page and zoom controls in the same row as the Office tools. */
+.office-pdf .pdf-reader { container-type:inline-size; }
+.pdf-header {
+  display:grid !important; grid-template-columns:minmax(0,1fr) auto; grid-template-rows:auto auto;
+  flex:none; position:relative; z-index:3; background:var(--surface); border-bottom:1px solid var(--line);
+}
+.pdf-command-host { display:contents !important; --pdf-line:var(--line); --pdf-accent:var(--accent); --pdf-muted:var(--muted); }
+.pdf-header .syntra-command-bar[data-kind] {
+  display:contents; --ink:var(--text); --muted:var(--pdf-muted); --line:var(--pdf-line);
+  --accent:var(--pdf-accent); --tint:var(--accent-bg);
+}
+.pdf-header .syntra-menubar { grid-column:1/-1; grid-row:1; background:var(--surface); border-color:var(--line); }
+.pdf-header .syntra-menu-popup { background:var(--surface); color:var(--text); }
+.pdf-header .syntra-command-bar button { font-size:13px !important; }
+.pdf-header .syntra-command-bar button:is(:hover:enabled,[aria-expanded=true]) { background:var(--raised) !important; }
+.pdf-header .syntra-command-bar button[aria-pressed=true] { color:var(--accent) !important; background:var(--tint) !important; }
+.pdf-header .syntra-command-bar .pdf-delete:hover:enabled { color:var(--danger) !important; }
+.pdf-header .syntra-toolbar { grid-column:1; grid-row:2; flex-wrap:nowrap; overflow-x:auto; scrollbar-width:thin; }
+.pdf-header .syntra-tool { width:30px; flex:none; }
+.pdf-navigation { grid-column:2; grid-row:2; display:flex; align-items:center; gap:6px; padding:3px 8px 3px 0; }
+.pdf-navigation .viewer-controls { gap:2px; padding-left:6px; }
+.pdf-navigation .viewer-controls .icon-button { width:29px !important; height:30px !important; }
+.pdf-navigation .pdf-zoom-box, .pdf-navigation .pdf-page-number { height:26px; min-height:0; font-size:13px; }
+.pdf-navigation .pdf-zoom-input { font-size:13px; }
+.pdf-navigation .pdf-total { margin:0 2px; font-size:13px; }
+@container (max-width: 872px) {
+  .pdf-header .syntra-tool:is(.pdf-copy,.pdf-open,.pdf-earlier,.pdf-later) { display:none; }
+}
+@container (max-width: 740px) {
+  .pdf-header .syntra-tool:is(.pdf-delete,.pdf-left,.pdf-right) { display:none; }
+  .pdf-header .syntra-tool-group:has(.pdf-delete) { display:none; }
+  .pdf-header .syntra-tool { width:26px; padding-inline:4px; }
+}
+@container (max-width: 620px) {
+  .pdf-header .syntra-toolbar { grid-column:1/-1; }
+  .pdf-navigation { grid-column:1/-1; grid-row:3; justify-content:center; }
+  .pdf-navigation .viewer-controls:first-child { border:0; }
+}
+.pdf-reader:is([data-tool=text],[data-tool=highlight]) .pdf-sheet { cursor:crosshair; touch-action:none; }
+.pdf-reader:is([data-tool=text],[data-tool=highlight]) .textLayer { pointer-events:none; }
+.pdf-reader[data-tool=text] .pdf-sheet { cursor:text; }
+.pdf-note {
+  position:absolute; z-index:4; width:min(248px,100%); display:flex; flex-direction:column;
+  color:var(--text); background:var(--surface); cursor:auto;
+  border-radius:6px; box-shadow:0 0 0 1px var(--accent),0 5px 18px #0003; overflow:hidden;
+}
+.pdf-note-text {
+  margin:0; padding:4px 5px; width:100%; min-height:30px; resize:none; background:white;
+  line-height:1.25; font-family:'Segoe UI',sans-serif; outline:none; border:0; border-radius:0;
+}
+.pdf-note-options { display:flex; align-items:center; gap:4px; padding:4px; border-top:1px solid var(--line); }
+.pdf-note-options input, .pdf-note-options select { height:26px; width:auto; font-size:12px; color:var(--text); background:var(--input); border:1px solid var(--line); border-radius:4px; }
+.pdf-note-options input { width:28px; padding:2px; cursor:pointer; }
+.pdf-note-options select { padding:0 4px; margin-right:auto; }
+.pdf-note-options button { width:26px; height:26px; font-size:17px !important; }
+.pdf-note-options button:hover { background:var(--raised) !important; }
+.pdf-note-options .pdf-note-apply { color:var(--accent) !important; background:var(--accent-bg) !important; }
+.pdf-note-anchor { position:absolute; width:6px; height:6px; transform:translate(-50%,-50%); background:var(--accent); box-shadow:0 0 0 1px white; border-radius:50%; pointer-events:none; z-index:5; }
+.pdf-reader[data-tool=highlight] .pdf-sheet { cursor:crosshair; }

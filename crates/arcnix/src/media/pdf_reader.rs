@@ -249,9 +249,6 @@ pub(crate) struct Document {
     zoom: String,
     serial: Option<u64>,
     commands: Option<async_channel::Sender<Command>>,
-    editing: bool,
-    tool: edit::Tool,
-    note: String,
     protected: bool,
     changing: bool,
     snapshot: Option<Snapshot>,
@@ -426,124 +423,122 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
     let loaded = state.map(move |s| s.office.selected(window).pdf.rendered.is_some());
     syntra_pdf_ui::reader(
         "pdf-reader",
-        row().class("viewer-toolbar").fill((
-            row().class("viewer-controls").fill((
-                reader_control("Previous page", "previous", Icon::ChevronRight)
-                    .enabled(state.map(move |s| {
-                        !s.office.selected(window).pdf.busy
-                            && s.office.selected(window).pdf.total > 0
-                            && s.office.selected(window).pdf.page > 1
-                    }))
-                    .on_press(move || {
-                        state.revise(|s| {
-                            let doc = &mut s.office.selected_mut(window).pdf;
-                            doc.show(doc.page.saturating_sub(1))
-                        })
-                    }),
-                input()
-                    .class("pdf-page-number")
-                    .name(i18n::bind("Page number"))
-                    .enabled(state.map(move |s| {
-                        s.office.selected(window).pdf.total > 0
-                            && !s.office.selected(window).pdf.busy
-                    }))
-                    .value(state.map(move |s| s.office.selected(window).pdf.page_input.clone()))
-                    .on(value_changed, move |e| {
-                        if let Event::ValueChanged { value, .. } = e {
-                            state.revise(|s| s.office.selected_mut(window).pdf.page_input = value);
-                        }
-                    })
-                    .on(commit, move |e| {
-                        if let Event::Commit { value, .. } = e {
+        col().class("pdf-header").fill((
+            edit::commands(ui.clone(), window),
+            row().class("pdf-navigation").fill((
+                row().class("viewer-controls").fill((
+                    reader_control("Previous page", "previous", Icon::ChevronRight)
+                        .enabled(state.map(move |s| {
+                            !s.office.selected(window).pdf.busy
+                                && s.office.selected(window).pdf.total > 0
+                                && s.office.selected(window).pdf.page > 1
+                        }))
+                        .on_press(move || {
                             state.revise(|s| {
-                                s.office
-                                    .selected_mut(window)
-                                    .pdf
-                                    .show(value.trim().parse().unwrap_or_default())
-                            });
-                        }
-                    }),
-                text().class("pdf-total").content(state.map(move |s| {
-                    if s.office.selected(window).pdf.total > 0 {
-                        format!("/ {}", s.office.selected(window).pdf.total)
-                    } else {
-                        String::new()
-                    }
-                })),
-                reader_control("Next page", "next", Icon::ChevronRight)
-                    .enabled(state.map(move |s| {
-                        !s.office.selected(window).pdf.busy
-                            && s.office.selected(window).pdf.page
-                                < s.office.selected(window).pdf.total
-                    }))
-                    .on_press(move || {
-                        state.revise(|s| {
-                            let doc = &mut s.office.selected_mut(window).pdf;
-                            doc.show(doc.page + 1)
-                        })
-                    }),
-            )),
-            row().class("viewer-controls").fill((
-                row().class("pdf-zoom-box").fill((
+                                let doc = &mut s.office.selected_mut(window).pdf;
+                                doc.show(doc.page.saturating_sub(1))
+                            })
+                        }),
                     input()
-                        .class("pdf-zoom-input")
-                        .name(i18n::bind("Zoom percentage"))
-                        .enabled(loaded),
-                    sapid::dropdown_menu(format!("pdf-zoom-presets-{window}"))
-                        .label(i18n::bind("Zoom presets"))
-                        .trigger_content(icons::glyph(Icon::Collapse))
-                        .position(glory::render::AnchorPlacement::new(
-                            glory::render::AnchorSide::Bottom,
-                            glory::render::AnchorAlign::End,
-                        ))
-                        .width(100.0)
-                        .enabled(loaded)
-                        .radio_group(
-                            sapid::menu_radio_group("zoom")
-                                .value(state.map(move |s| {
+                        .class("pdf-page-number")
+                        .name(i18n::bind("Page number"))
+                        .enabled(state.map(move |s| {
+                            s.office.selected(window).pdf.total > 0
+                                && !s.office.selected(window).pdf.busy
+                        }))
+                        .value(state.map(move |s| s.office.selected(window).pdf.page_input.clone()))
+                        .on(value_changed, move |e| {
+                            if let Event::ValueChanged { value, .. } = e {
+                                state.revise(|s| {
+                                    s.office.selected_mut(window).pdf.page_input = value
+                                });
+                            }
+                        })
+                        .on(commit, move |e| {
+                            if let Event::Commit { value, .. } = e {
+                                state.revise(|s| {
                                     s.office
-                                        .selected(window)
+                                        .selected_mut(window)
                                         .pdf
-                                        .zoom
-                                        .parse::<u16>()
-                                        .ok()
-                                        .filter(|p| ZOOM_PRESETS.contains(p))
-                                        .map(|p| p.to_string())
-                                        .unwrap_or_default()
-                                }))
-                                .items(ZOOM_PRESETS.map(|p| {
-                                    sapid::menu_radio_item(p.to_string(), format!("{p}%"))
-                                }))
-                                .close_on_select(true)
-                                .on_value_change(move |zoom| {
-                                    state.revise(|s| s.office.selected_mut(window).pdf.zoom = zoom)
-                                }),
+                                        .show(value.trim().parse().unwrap_or_default())
+                                });
+                            }
+                        }),
+                    text().class("pdf-total").content(state.map(move |s| {
+                        if s.office.selected(window).pdf.total > 0 {
+                            format!("/ {}", s.office.selected(window).pdf.total)
+                        } else {
+                            String::new()
+                        }
+                    })),
+                    reader_control("Next page", "next", Icon::ChevronRight)
+                        .enabled(state.map(move |s| {
+                            !s.office.selected(window).pdf.busy
+                                && s.office.selected(window).pdf.page
+                                    < s.office.selected(window).pdf.total
+                        }))
+                        .on_press(move || {
+                            state.revise(|s| {
+                                let doc = &mut s.office.selected_mut(window).pdf;
+                                doc.show(doc.page + 1)
+                            })
+                        }),
+                )),
+                row().class("viewer-controls").fill((
+                    row().class("pdf-zoom-box").fill((
+                        input()
+                            .class("pdf-zoom-input")
+                            .name(i18n::bind("Zoom percentage"))
+                            .enabled(loaded),
+                        sapid::dropdown_menu(format!("pdf-zoom-presets-{window}"))
+                            .label(i18n::bind("Zoom presets"))
+                            .trigger_content(icons::glyph(Icon::Collapse))
+                            .position(glory::render::AnchorPlacement::new(
+                                glory::render::AnchorSide::Bottom,
+                                glory::render::AnchorAlign::End,
+                            ))
+                            .width(100.0)
+                            .enabled(loaded)
+                            .radio_group(
+                                sapid::menu_radio_group("zoom")
+                                    .value(state.map(move |s| {
+                                        s.office
+                                            .selected(window)
+                                            .pdf
+                                            .zoom
+                                            .parse::<u16>()
+                                            .ok()
+                                            .filter(|p| ZOOM_PRESETS.contains(p))
+                                            .map(|p| p.to_string())
+                                            .unwrap_or_default()
+                                    }))
+                                    .items(ZOOM_PRESETS.map(|p| {
+                                        sapid::menu_radio_item(p.to_string(), format!("{p}%"))
+                                    }))
+                                    .close_on_select(true)
+                                    .on_value_change(move |zoom| {
+                                        state.revise(|s| {
+                                            s.office.selected_mut(window).pdf.zoom = zoom
+                                        })
+                                    }),
+                            ),
+                    )),
+                    reader_control("Zoom out", "out", Icon::ZoomOut).enabled(loaded),
+                    reader_control("Zoom in", "in", Icon::ZoomIn).enabled(loaded),
+                )),
+                row()
+                    .class("viewer-controls")
+                    .fill(viewer_fullscreen_button(
+                        state,
+                        window_tabs::page(
+                            arcnix_core::desktop::server_apps::DesktopApp::Office,
+                            window,
                         ),
-                )),
-                reader_control("Zoom out", "out", Icon::ZoomOut).enabled(loaded),
-                reader_control("Zoom in", "in", Icon::ZoomIn).enabled(loaded),
-                sapid::button()
-                    .class("button pdf-fit")
-                    .label(i18n::bind("Fit page"))
-                    .enabled(loaded),
-                sapid::button()
-                    .class("button pdf-width")
-                    .label(i18n::bind("Fit width"))
-                    .enabled(loaded),
+                    )),
             )),
-            edit::toggle(ui.clone(), window),
-            row()
-                .class("viewer-controls")
-                .fill(viewer_fullscreen_button(
-                    state,
-                    window_tabs::page(
-                        arcnix_core::desktop::server_apps::DesktopApp::Office,
-                        window,
-                    ),
-                )),
         )),
         (
-            edit::toolbar(ui, window),
+            edit::status(ui, window),
             col().class("pdf-stage").fill((
                 each(state.map(move |s| {
                     s.office
@@ -689,10 +684,7 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
                     },
                 ),
             )),
-            row().class("viewer-status").fill((
-                text().class("viewer-filename").content(
-                    state.map(move |s| filename(&s.office.selected(window).path).to_owned()),
-                ),
+            row().class("hidden").fill((
                 text()
                     .class("hidden pdf-document-id")
                     .content(state.map(move |s| {
@@ -703,7 +695,6 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
                             .map(|n| n.to_string())
                             .unwrap_or_default()
                     })),
-                text().class("pdf-scale"),
                 text()
                     .class("hidden pdf-zoom-mode")
                     .content(state.map(move |s| s.office.selected(window).pdf.zoom.clone())),

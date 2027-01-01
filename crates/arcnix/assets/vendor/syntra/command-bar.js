@@ -2,6 +2,16 @@
 // share one dispatcher, availability state, shortcuts and accessible labels.
 window.SyntraOffice = (() => {
   const paths = {
+    select: 'M5 3l15 10-7 1-4 7z',
+    highlight: 'M5 14 16 3l5 5-11 11z M6 15l-3 5 5-2 M13 6l5 5 M3 22h18',
+    text: 'M5 8V4h14v4 M12 4v16 M8 20h8',
+    left: 'M3 4v6h6 M3 10a9 9 0 1 1 2 8',
+    right: 'M21 4v6h-6 M21 10a9 9 0 1 0-2 8',
+    earlier: 'M4 4h16 M12 20V8 M7 13l5-5 5 5',
+    later: 'M4 20h16 M12 4v12 M7 11l5 5 5-5',
+    delete: 'M3 6h18 M6 6l1 15h10l1-15 M9 6V3h6v3 M10 10v7 M14 10v7',
+    width: 'M3 5v14 M21 5v14 M5 12h14 M9 8l-4 4 4 4 M15 8l4 4-4 4',
+    fit_page: 'M3 8V4h4 M17 4h4v4 M21 16v4h-4 M7 20H3v-4 M9 6h6v12H9z',
     find: 'M16 16l5 5 M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0',
     print: 'M7 8V3h10v5 M6 17H3V9h18v8h-3 M7 14h10v7H7z M17 11h1',
     open: 'M3 7V5h6l2 2h10v3M3 9h19l-3 10H4z',
@@ -20,6 +30,7 @@ window.SyntraOffice = (() => {
     next: 'M10 6l6 6-6 6'
   };
   const titles = {
+    page: ['Page', '页面'],
     file: ['File', '文件'],
     edit: ['Edit', '编辑'],
     view: ['View', '视图'],
@@ -38,7 +49,7 @@ window.SyntraOffice = (() => {
     svg.append(path);
     return svg;
   }
-  function mount({ root, menus, actions, groups, extra = {}, zh = false, kind = 'writer', content }) {
+  function mount({ root, menus, actions, groups, extra = {}, zh = false, kind = 'writer', content, signal, active }) {
     root.className = 'syntra-command-bar';
     root.dataset.kind = kind;
     const element = (tag, cls, parent) => {
@@ -217,9 +228,11 @@ window.SyntraOffice = (() => {
       const a = actions[id],
         label = lang(a.label);
       const node = button(tool ? 'syntra-tool' : 'syntra-item', parent, label);
+      if (a.className && tool) node.classList.add(a.className);
       if (!tool) node.setAttribute('role', 'menuitem');
-      if (tool && paths[id]) node.append(glyph(id));
-      if (!tool || a.caption || !paths[id]) element('span', 'syntra-caption', node).textContent = label;
+      const icon = a.icon || id;
+      if (tool && paths[icon]) node.append(glyph(icon));
+      if (!tool || a.caption || !paths[icon]) element('span', 'syntra-caption', node).textContent = label;
       if (!tool && a.shortcut) element('kbd', '', node).textContent = a.shortcut;
       node.title = label + (a.shortcut ? ' (' + a.shortcut + ')' : '');
       // Keep the document selection for pointer-initiated formatting.
@@ -253,7 +266,7 @@ window.SyntraOffice = (() => {
         popup.style.left =
           Math.min(
             0,
-            innerWidth - popup.getBoundingClientRect().width - wrap.getBoundingClientRect().left - 4
+            Math.min(innerWidth, menusRow.getBoundingClientRect().right) - popup.getBoundingClientRect().width - wrap.getBoundingClientRect().left - 4
           ) + 'px';
         if (focus) popup.querySelector('button:enabled')?.focus();
       };
@@ -302,12 +315,13 @@ window.SyntraOffice = (() => {
       (e) => {
         if (!menusRow.contains(e.target)) close();
       },
-      true
+      { capture: true, signal }
     );
     document.addEventListener('focusin', (e) => {
       if (!menusRow.contains(e.target)) close();
-    });
+    }, { signal });
     document.addEventListener('keydown', (e) => {
+      if (active && !active(e)) return;
       if (e.isComposing || e.altKey || !(e.ctrlKey || e.metaKey)) return;
       let key = e.key.toLowerCase();
       if (key === '=') key = '+';
@@ -317,7 +331,7 @@ window.SyntraOffice = (() => {
         e.preventDefault();
         invoke(a);
       }
-    });
+    }, { signal });
     root.append(findBar);
     refresh();
     return {

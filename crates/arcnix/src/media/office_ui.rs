@@ -201,6 +201,22 @@ pub fn menus(document_type: &str) -> Vec<(&'static str, &'static str, Vec<MenuIt
 /// Grouped action identifiers for the embedded browser command bar. The host
 /// supplies handlers for its supported commands; other entries stay hidden.
 pub fn embedded_menus(document_type: &str) -> Vec<(&'static str, Vec<&'static str>)> {
+    if document_type == "pdf" {
+        return vec![
+            ("file", vec!["open", "save", "save_as"]),
+            ("edit", vec!["undo", "redo", "select", "highlight", "text"]),
+            (
+                "view",
+                vec!["zoom_in", "zoom_out", "fit", "width", "fullscreen"],
+            ),
+            (
+                "page",
+                vec![
+                    "previous", "next", "left", "right", "earlier", "later", "delete",
+                ],
+            ),
+        ];
+    }
     menus(document_type)
         .into_iter()
         .map(|(group, _, items)| {

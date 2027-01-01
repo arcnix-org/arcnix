@@ -132,10 +132,11 @@ def main():
             p.keyboard.press('Escape')
             expect(reader.get_by_role('button', name='View fullscreen in Desktop')).to_be_visible()
             zoom = reader.get_by_role('textbox', name='Zoom percentage')
-            bar = reader.locator('.viewer-toolbar').bounding_box()
-            groups = reader.locator('.viewer-controls')
-            first, last = groups.first.bounding_box(), groups.last.bounding_box()
-            assert abs(first['x'] + last['x'] + last['width'] - 2 * bar['x'] - bar['width']) < 3
+            bar = reader.get_by_role('toolbar').bounding_box()
+            nav = reader.locator('.pdf-navigation').bounding_box()
+            assert abs(bar['y'] - nav['y']) < 2 and bar['height'] <= 42, (bar, nav)
+            expect(reader.get_by_role('menubar')).to_be_visible()
+            assert reader.locator('.pdf-header').bounding_box()['height'] < 80
             box = reader.locator('.pdf-zoom-box').bounding_box()
             def center_y(bounds):
                 return bounds['y'] + bounds['height'] / 2
@@ -154,7 +155,7 @@ def main():
             preset_width = image.bounding_box()['width']
             zoom.fill('105.3%')
             zoom.press('Enter')
-            expect(reader.locator('.pdf-scale')).to_have_text('105.3%')
+            expect(zoom).to_have_value('105.3%')
             eventually(lambda: abs(image.bounding_box()['width'] / preset_width - 1.053 / 1.5) < 0.01)
             pick('Invalid.pdf')
             expect(reader.locator('.viewer-placeholder')).to_contain_text('Could not read this PDF.')
@@ -174,7 +175,7 @@ def main():
             secret.fill('reader-test')
             secret.press('Enter')
             expect(image).to_have_attribute('alt', 'Protected.pdf · 1', timeout=30000)
-            expect(reader.locator('.pdf-edit')).to_have_count(0)
+            expect(reader.locator('.pdf-highlight, .pdf-text, .pdf-save')).to_have_count(0)
             tabs = win.locator('.office-tabs .window-tab-select')
             expect(tabs).to_have_count(4)
             pick(name)
@@ -203,7 +204,7 @@ def main():
             expect(image).to_have_attribute('alt', 'Second.pdf · 1', timeout=30000)
             zoom.fill('80%')
             zoom.press('Enter')
-            expect(reader.locator('.pdf-scale')).to_have_text('80%')
+            expect(zoom).to_have_value('80%')
             pick(name)
             rendered(3)
             expect(zoom).to_have_value('105.3%')
@@ -251,7 +252,7 @@ def main():
             app.file(name).dblclick()
             reader = p.locator('.pdf-reader')
             expect(reader.locator('.pdf-strips img')).to_have_attribute('alt', name + ' · 1', timeout=30000)
-            expect(reader.locator('.pdf-edit')).to_have_count(0)
+            expect(reader.locator('.pdf-highlight, .pdf-text, .pdf-save')).to_have_count(0)
             reader.get_by_role('button', name='Next page').click()
             expect(reader.locator('.pdf-strips img')).to_have_attribute('alt', name + ' · 2', timeout=30000)
 

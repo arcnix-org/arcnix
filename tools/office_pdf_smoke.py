@@ -39,8 +39,6 @@ def exercise(app, folder, remote):
     def place(key):
         previous = sheet.locator('.pdf-strips img').first.get_attribute('src')
         button(key).click()
-        if key == 'text':
-            button('note-text').fill('中文 PDF')
         box = sheet.bounding_box()
         x, y = box['x'] + box['width']*.2, box['y'] + box['height']*.52
         p.mouse.move(x, y)
@@ -48,12 +46,23 @@ def exercise(app, folder, remote):
         if key == 'highlight':
             p.mouse.move(x+90, y+16, steps=5)
         p.mouse.up()
+        if key == 'text':
+            field = button('note-text')
+            expect(field).to_be_focused()
+            field.fill('中文 PDF')
+            reader.get_by_label('Font size').select_option('18')
+            win.screenshot(path=str(app.out/'pdf-note.png'))
+            field.press('Enter')
+        else:
+            button(key).click()
         eventually(lambda: sheet.locator('.pdf-strips img').first.get_attribute('src') != previous)
-        button(key).click()
 
     try:
         expect(sheet).to_be_visible(timeout=30000)
-        button('edit').click()
+        expect(reader.get_by_role('toolbar')).to_be_visible()
+        reader.get_by_role('menubar').get_by_role('menuitem', name='Edit', exact=True).click()
+        expect(reader.get_by_role('menuitem', name='Undo')).to_be_disabled()
+        p.keyboard.press('Escape')
         edit('right')
         assert sheet.bounding_box()['width'] > sheet.bounding_box()['height']
         edit('undo')
@@ -120,7 +129,10 @@ def exercise(app, folder, remote):
         expect(win).to_have_count(0)
         app.file('Saved.pdf').dblclick()
         expect(button('total')).to_have_text('/ 2')
-        button('edit').click()
+        expect(reader.get_by_role('toolbar')).to_be_visible()
+        reader.get_by_role('menubar').get_by_role('menuitem', name='Edit', exact=True).click()
+        expect(reader.get_by_role('menuitem', name='Undo')).to_be_disabled()
+        p.keyboard.press('Escape')
         edit('right')
         copy.write_bytes(source)
         button('save').click()
