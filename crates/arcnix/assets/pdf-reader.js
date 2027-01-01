@@ -34,6 +34,7 @@
             if (mode === 'page') scale = Math.min(widthSpace / base, heightSpace / height);
             const width = Math.max(1, Math.floor(base * scale)) + 'px';
             if (sheet.style.width !== width) sheet.style.width = width;
+            fitPdfText(sheet);
             refine();
             const label = Number((scale * 100).toFixed(1)) + '%';
             const field = panel.querySelector('.pdf-zoom-input');

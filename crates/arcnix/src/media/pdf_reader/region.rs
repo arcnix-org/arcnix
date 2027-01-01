@@ -2,6 +2,7 @@
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::kurbo::Affine;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
+use syntra_pdf_core::hayro;
 
 use super::{preview, resources};
 

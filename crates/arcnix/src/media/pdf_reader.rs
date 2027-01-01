@@ -6,8 +6,9 @@ use std::sync::LazyLock;
 
 use arcnix_core::files::file_associations::{FileApp, filename};
 use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfData};
-use hayro::{PixmapSettings, RenderCache};
 use region::Region;
+use syntra_pdf_core::hayro;
+use syntra_pdf_ui::PageText;
 use zeroize::Zeroizing;
 
 use super::preview;
@@ -40,6 +41,7 @@ pub struct RenderedPage {
     width: f32,
     height: f32,
     raster_width: usize,
+    text: PageText,
 }
 
 // Encode adjacent rows of one raster. Even noisy RGBA data leaves room for
@@ -79,6 +81,7 @@ fn encode_page(
         width,
         height: width * rows as f32 / cols as f32,
         raster_width: cols,
+        text: PageText::default(),
     })
 }
 
@@ -86,31 +89,10 @@ fn render<'a>(
     page: &'a hayro::hayro_syntax::page::Page<'a>,
     budget: &resources::Budget,
 ) -> anyhow::Result<RenderedPage> {
-    let (width, height) = page.render_dimensions();
-    anyhow::ensure!(
-        width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0,
-        "Invalid PDF page dimensions."
-    );
-    let scale = 2.5_f32
-        .min(4096.0 / width.max(height))
-        .min((5_000_000.0 / (width * height)).sqrt());
-    anyhow::ensure!(
-        width * scale >= 1.0 && height * scale >= 1.0,
-        "Invalid PDF page dimensions."
-    );
-    let pixels = hayro::render(
-        page,
-        // Hayro cannot clear an existing cache. Keep it for one page only.
-        &RenderCache::new(),
-        &Default::default(),
-        &Default::default(),
-        &PixmapSettings {
-            x_scale: scale,
-            y_scale: scale,
-            bg_color: hayro::vello_cpu::color::palette::css::WHITE,
-        },
-    );
-    encode_page(pixels, width * (96.0 / 72.0), budget)
+    let pixels = syntra_pdf_core::preview(page)?;
+    let mut rendered = encode_page(pixels, page.render_dimensions().0 * (96.0 / 72.0), budget)?;
+    rendered.text = PageText::from_page(page);
+    Ok(rendered)
 }
 
 fn serve(
@@ -409,7 +391,8 @@ pub(crate) fn received(ui: &Ui, serial: u64, reply: Reply) {
 pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
     let state = ui.state;
     let loaded = state.map(move |s| s.pdf.selected(window).rendered.is_some());
-    col().class("pdf-reader").fill((
+    syntra_pdf_ui::reader(
+        "pdf-reader",
         row().class("viewer-toolbar").fill((
             row().class("viewer-controls").fill((
                 reader_control("Previous page", "previous", Icon::ChevronRight)
@@ -521,171 +504,182 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
                     ),
                 )),
         )),
-        col().class("pdf-stage").fill((
-            each(state.map(move |s| {
-                s.pdf
-                    .selected(window)
-                    .rendered
-                    .as_ref()
-                    .map(|_| (s.pdf.selected(window).serial, s.pdf.selected(window).page))
-                    .into_iter()
-                    .collect::<Vec<_>>()
-            }))
-            .key(|key| *key)
-            .children(move |_| {
-                let (strips, width, height, alt) = state.with(|s| {
-                    let r = s.pdf.selected(window);
-                    let p = r.rendered.as_ref().unwrap();
-                    (
-                        p.strips
-                            .iter()
-                            .map(|strip| strip.path().to_owned())
-                            .collect::<Vec<_>>(),
-                        p.width.to_string(),
-                        p.height.to_string(),
-                        format!("{} · {}", filename(&r.path), r.page),
-                    )
-                });
-                col().class("pdf-sheet").fill((
-                    text()
-                        .class("hidden pdf-region-page")
-                        .content(state.with(|s| s.pdf.selected(window).page.to_string())),
-                    text().class("hidden pdf-page-width").content(width),
-                    text().class("hidden pdf-page-height").content(height),
-                    col().class("pdf-strips").fill(
-                        strips
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, src)| {
-                                glory::ui::image().source(src).alt(if i == 0 {
-                                    alt.clone()
-                                } else {
-                                    String::new()
-                                })
-                            })
-                            .collect::<Vec<_>>(),
-                    ),
-                    each(state.map(move |s| {
-                        let doc = s.pdf.selected(window);
-                        doc.detail
-                            .as_ref()
-                            .zip(doc.region)
-                            .map(|(img, region)| (img.path().to_owned(), region))
-                            .into_iter()
-                            .collect::<Vec<_>>()
-                    }))
-                    .key(|(path, _)| path.clone())
-                    .children(move |item| {
-                        let (path, region) = item.value.get();
-                        glory::ui::image()
-                            .class("pdf-detail")
-                            .style(region.style())
-                            .source(path)
-                            .alt("")
-                    }),
-                ))
-            }),
-            when(
-                state.map(move |s| s.pdf.selected(window).rendered.is_none()),
-                move || {
-                    col().class("viewer-placeholder").fill((
-                        icons::glyph(Icon::File),
-                        text().content(i18n::bind(state.map(move |s| {
-                            if !s.pdf.selected(window).error.is_empty() {
-                                return s.pdf.selected(window).error.clone();
-                            }
-                            if s.pdf.selected(window).locked {
-                                "Enter the PDF password."
-                            } else if s.pdf.selected(window).busy {
-                                "Loading PDF…"
-                            } else {
-                                "Open a PDF to read it."
-                            }
-                            .into()
-                        }))),
-                        when(
-                            state.map(move |s| s.pdf.selected(window).locked),
-                            move || {
-                                row().class("pdf-unlock").fill((
-                                    input()
-                                        .purpose(Purpose::Password)
-                                        .name(i18n::bind("PDF password"))
-                                        .value(state.map(move |s| {
-                                            s.pdf.selected(window).password.to_string()
-                                        }))
-                                        .on(value_changed, move |e| {
-                                            if let Event::ValueChanged { value, .. } = e {
-                                                state.revise(|s| {
-                                                    s.pdf.selected_mut(window).password =
-                                                        Zeroizing::new(value)
-                                                });
-                                            }
-                                        })
-                                        .on(commit, move |_| {
-                                            state.revise(|s| s.pdf.selected_mut(window).unlock())
-                                        }),
-                                    i18n::btn("Unlock PDF", move || {
-                                        state.revise(|s| s.pdf.selected_mut(window).unlock())
-                                    })
-                                    .enabled(state.map(move |s| !s.pdf.selected(window).busy)),
-                                ))
-                            },
-                        ),
-                    ))
-                },
-            ),
-        )),
-        row().class("viewer-status").fill((
-            text()
-                .class("viewer-filename")
-                .content(state.map(move |s| filename(&s.pdf.selected(window).path).to_owned())),
-            text()
-                .class("hidden pdf-document-id")
-                .content(state.map(move |s| {
+        (
+            col().class("pdf-stage").fill((
+                each(state.map(move |s| {
                     s.pdf
                         .selected(window)
-                        .serial
-                        .map(|n| n.to_string())
-                        .unwrap_or_default()
-                })),
-            text().class("pdf-scale"),
-            text()
-                .class("hidden pdf-zoom-mode")
-                .content(state.map(move |s| s.pdf.selected(window).zoom.clone())),
-            input()
-                .class("hidden pdf-region-command")
-                .on(value_changed, move |event| {
-                    if let Event::ValueChanged { value, .. } = event
-                        && let Some((serial, region)) = value.split_once(':')
-                        && let Ok(serial) = serial.parse::<u64>()
-                    {
-                        state.revise(|s| {
-                            if s.pdf.groups.selected(window) == Some(serial) {
-                                s.pdf.selected_mut(window).request_detail(region);
-                            }
+                        .rendered
+                        .as_ref()
+                        .map(|_| (s.pdf.selected(window).serial, s.pdf.selected(window).page))
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                }))
+                .key(|key| *key)
+                .children(move |_| {
+                    widget(move |scope| {
+                        let (strips, width, height, alt, lines) = state.with(|s| {
+                            let r = s.pdf.selected(window);
+                            let p = r.rendered.as_ref().unwrap();
+                            (
+                                p.strips
+                                    .iter()
+                                    .map(|strip| strip.path().to_owned())
+                                    .collect::<Vec<_>>(),
+                                p.width.to_string(),
+                                p.height.to_string(),
+                                format!("{} · {}", filename(&r.path), r.page),
+                                p.text.clone(),
+                            )
                         });
-                    }
+                        syntra_pdf_ui::page(
+                            "pdf-sheet",
+                            (
+                                text().class("hidden pdf-region-page").content(
+                                    state.with(|s| s.pdf.selected(window).page.to_string()),
+                                ),
+                                text().class("hidden pdf-page-width").content(width),
+                                text().class("hidden pdf-page-height").content(height),
+                                col().class("pdf-strips").fill(
+                                    strips
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(i, src)| {
+                                            glory::ui::image().source(src).alt(if i == 0 {
+                                                alt.clone()
+                                            } else {
+                                                String::new()
+                                            })
+                                        })
+                                        .collect::<Vec<_>>(),
+                                ),
+                            ),
+                            scope.cage(lines),
+                            each(state.map(move |s| {
+                                let doc = s.pdf.selected(window);
+                                doc.detail
+                                    .as_ref()
+                                    .zip(doc.region)
+                                    .map(|(img, region)| (img.path().to_owned(), region))
+                                    .into_iter()
+                                    .collect::<Vec<_>>()
+                            }))
+                            .key(|(path, _)| path.clone())
+                            .children(move |item| {
+                                let (path, region) = item.value.get();
+                                glory::ui::image()
+                                    .class("pdf-detail")
+                                    .style(region.style())
+                                    .source(path)
+                                    .alt("")
+                            }),
+                        )
+                        .show_in(scope)
+                    })
                 }),
-            input()
-                .class("hidden pdf-zoom-command")
-                .on(value_changed, move |event| {
-                    if let Event::ValueChanged { value, .. } = event
-                        && let Some((id, zoom)) = value.split_once(':')
-                        && let Ok(id) = id.parse::<u64>()
-                        && (matches!(zoom, "page" | "width")
-                            || zoom
-                                .parse::<f64>()
-                                .is_ok_and(|z| (10.0..=400.0).contains(&z)))
-                    {
-                        state.revise(|s| {
-                            if s.pdf.groups.selected(window) == Some(id) {
-                                s.pdf.selected_mut(window).zoom = zoom.to_owned();
-                            }
-                        });
-                    }
-                }),
-        )),
-    ))
+                when(
+                    state.map(move |s| s.pdf.selected(window).rendered.is_none()),
+                    move || {
+                        col().class("viewer-placeholder").fill((
+                            icons::glyph(Icon::File),
+                            text().content(i18n::bind(state.map(move |s| {
+                                if !s.pdf.selected(window).error.is_empty() {
+                                    return s.pdf.selected(window).error.clone();
+                                }
+                                if s.pdf.selected(window).locked {
+                                    "Enter the PDF password."
+                                } else if s.pdf.selected(window).busy {
+                                    "Loading PDF…"
+                                } else {
+                                    "Open a PDF to read it."
+                                }
+                                .into()
+                            }))),
+                            when(
+                                state.map(move |s| s.pdf.selected(window).locked),
+                                move || {
+                                    row().class("pdf-unlock").fill((
+                                        input()
+                                            .purpose(Purpose::Password)
+                                            .name(i18n::bind("PDF password"))
+                                            .value(state.map(move |s| {
+                                                s.pdf.selected(window).password.to_string()
+                                            }))
+                                            .on(value_changed, move |e| {
+                                                if let Event::ValueChanged { value, .. } = e {
+                                                    state.revise(|s| {
+                                                        s.pdf.selected_mut(window).password =
+                                                            Zeroizing::new(value)
+                                                    });
+                                                }
+                                            })
+                                            .on(commit, move |_| {
+                                                state
+                                                    .revise(|s| s.pdf.selected_mut(window).unlock())
+                                            }),
+                                        i18n::btn("Unlock PDF", move || {
+                                            state.revise(|s| s.pdf.selected_mut(window).unlock())
+                                        })
+                                        .enabled(state.map(move |s| !s.pdf.selected(window).busy)),
+                                    ))
+                                },
+                            ),
+                        ))
+                    },
+                ),
+            )),
+            row().class("viewer-status").fill((
+                text()
+                    .class("viewer-filename")
+                    .content(state.map(move |s| filename(&s.pdf.selected(window).path).to_owned())),
+                text()
+                    .class("hidden pdf-document-id")
+                    .content(state.map(move |s| {
+                        s.pdf
+                            .selected(window)
+                            .serial
+                            .map(|n| n.to_string())
+                            .unwrap_or_default()
+                    })),
+                text().class("pdf-scale"),
+                text()
+                    .class("hidden pdf-zoom-mode")
+                    .content(state.map(move |s| s.pdf.selected(window).zoom.clone())),
+                input()
+                    .class("hidden pdf-region-command")
+                    .on(value_changed, move |event| {
+                        if let Event::ValueChanged { value, .. } = event
+                            && let Some((serial, region)) = value.split_once(':')
+                            && let Ok(serial) = serial.parse::<u64>()
+                        {
+                            state.revise(|s| {
+                                if s.pdf.groups.selected(window) == Some(serial) {
+                                    s.pdf.selected_mut(window).request_detail(region);
+                                }
+                            });
+                        }
+                    }),
+                input()
+                    .class("hidden pdf-zoom-command")
+                    .on(value_changed, move |event| {
+                        if let Event::ValueChanged { value, .. } = event
+                            && let Some((id, zoom)) = value.split_once(':')
+                            && let Ok(id) = id.parse::<u64>()
+                            && (matches!(zoom, "page" | "width")
+                                || zoom
+                                    .parse::<f64>()
+                                    .is_ok_and(|z| (10.0..=400.0).contains(&z)))
+                        {
+                            state.revise(|s| {
+                                if s.pdf.groups.selected(window) == Some(id) {
+                                    s.pdf.selected_mut(window).zoom = zoom.to_owned();
+                                }
+                            });
+                        }
+                    }),
+            )),
+        ),
+    )
 }
 
 #[cfg(test)]

@@ -79,8 +79,27 @@ def main():
                 picker.get_by_role('button', name=filename, exact=True).click()
                 picker.get_by_role('button', name='Open', exact=True).click()
 
+            def select_line(number):
+                line = reader.locator('.pdf-text-run').filter(has_text='Survey results and measurements')
+                expect(line).to_be_visible()
+                expect(reader.locator('.textLayer')).to_contain_text(f'Field notes  /  {number}')
+                eventually(lambda: line.evaluate("e => getComputedStyle(e).transform !== 'none'"))
+                box = line.bounding_box()
+                sheet = reader.locator('.pdf-sheet').bounding_box()
+                # The selection follows page points through fit and manual zoom.
+                assert abs(box['x'] - sheet['x'] - sheet['width'] * 24 / 360) < 2, (box, sheet)
+                assert abs(box['y'] + box['height'] * .8 - sheet['y'] - sheet['height'] * 140 / 480) < 3
+                y = box['y'] + box['height'] / 2
+                p.mouse.move(box['x'] + 1, y)
+                p.mouse.down()
+                p.mouse.move(box['x'] + box['width'] - 1, y, steps=8)
+                p.mouse.up()
+                assert 'results and measurements' in p.evaluate('getSelection().toString()')
+                p.evaluate('getSelection().removeAllRanges()')
+
             r, g, b = rendered(1)
             assert b > g > r
+            select_line(1)
             expect(reader.locator('.pdf-total')).to_have_text('/ 3')
             expect(win.locator('.desktop-window-titlebar .pdf-open + .window-minimize')).to_have_count(1)
             expect(win.locator('.desktop-window-titlebar .window-tab-select')).to_have_text(name)
@@ -106,6 +125,7 @@ def main():
             eventually(lambda: image.bounding_box()['width'] > width)
             reader.get_by_role('button', name='Fit page').click()
             expect(reader.locator('.pdf-fit')).to_have_attribute('aria-pressed', 'true')
+            select_line(3)
             reader.get_by_role('button', name='View fullscreen in Desktop').click()
             eventually(lambda: abs(win.bounding_box()['width'] - p.locator('.desktop-canvas').bounding_box()['width']) < 1)
             assert p.evaluate('document.fullscreenElement === null')
