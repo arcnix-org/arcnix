@@ -4065,3 +4065,23 @@ button,
 
 .glitty-lines ::selection {background:var(--selection);color:var(--selection-text)}
 .glitty .composition-view {position:absolute;white-space:pre;pointer-events:none;text-decoration:underline;background:var(--terminal-background);color:var(--terminal-foreground)}
+
+.editor-terminal-host:has(.editor-terminal) { display:flex; flex-direction:column; flex:none; min-height:105px; height:38%; max-height:76%; }
+.editor-terminal-host:not(:has(.editor-terminal)) { display:none !important; }
+.editor-terminal { display:flex; flex-direction:column; flex:1; min-height:0; overflow:hidden; }
+.editor-terminal > .terminal-controls { display:flex; position:relative; flex:none; width:100%; min-height:35px; height:35px; align-items:center; gap:8px; padding:4px 7px 1px 12px; border-top:1px solid var(--line); background:var(--surface); }
+.editor-terminal > .terminal-controls::before { content:""; position:absolute; inset:0 0 auto; height:5px; cursor:ns-resize; z-index:1; }
+.editor-panel-title { text-transform:uppercase; font-size:var(--font-small); letter-spacing:1px; border-bottom:2px solid var(--accent); padding:5px 0; }
+.editor-terminal .terminal-module { border:0; border-radius:0; }
+.explorer-context,.explorer-prompt { color:var(--text); background:var(--surface); border:1px solid var(--line-hover); border-radius:7px; box-shadow:0 8px 28px #0004; }
+.explorer-context:popover-open { display:flex; flex-direction:column; position:fixed; margin:0; inset:auto; padding:5px; min-width:190px; max-height:90vh; overflow:auto; }
+.explorer-context button { text-align:left; border:0 !important; background:transparent !important; padding:6px 12px !important; color:var(--text); font-size:var(--font-label); }
+.explorer-context button:is(:hover,:focus-visible) { background:var(--accent-bg) !important; }
+.explorer-context [data-action=delete] { color:var(--danger,#d35454); }
+.explorer-prompt { width:min(400px,90vw); padding:18px; }
+.explorer-prompt::backdrop { background:#0004; }
+.explorer-prompt form { display:grid; grid-template-columns:1fr auto auto; gap:12px; }
+.explorer-prompt form > :not(button) { grid-column:1/-1; }
+.explorer-prompt form > div { overflow-wrap:anywhere; color:var(--muted); }
+.explorer-prompt form > input { width:100%; min-width:0; padding:7px 10px; background:var(--input); color:var(--text); border:1px solid var(--accent); }
+.explorer-prompt form > button:first-of-type { grid-column:2; }

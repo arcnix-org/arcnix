@@ -419,6 +419,7 @@ pub(crate) fn deleted(
         ui.schedule();
         return;
     };
+    code_editor::explorer::deleted(ui, &removed);
     files_ui::check_permanently_deleted(ui, &removed);
     match result {
         Ok(count) => ui.log(format!("已删除 {count} 个项目")),

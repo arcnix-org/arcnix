@@ -53,6 +53,7 @@ octoscode = []
 [dependencies]
 glitty-core.workspace = true
 devet-editor.workspace = true
+devet-explorer.workspace = true
 portable-pty.workspace = true
 flate2.workspace = true
 hayro.workspace = true

@@ -124,6 +124,7 @@ dependencies = [
  "base64 0.22.1",
  "block2",
  "devet-editor",
+ "devet-explorer",
  "directories",
  "dispatch2",
  "dunce",
@@ -1007,7 +1008,7 @@ dependencies = [
 [[package]]
 name = "devet-editor"
 version = "0.1.0"
-source = "git+https://github.com/taidge/devet?branch=main#c93a58541c3e916cf032989ee11a0268e693207a"
+source = "git+https://github.com/taidge/devet?branch=main#589e25fe832c2129c39baa97b879791f18bf1048"
 dependencies = [
  "devet-search-document",
  "regex",
@@ -1017,9 +1018,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "devet-explorer"
+version = "0.1.0"
+source = "git+https://github.com/taidge/devet?branch=main#589e25fe832c2129c39baa97b879791f18bf1048"
+
+[[package]]
 name = "devet-search-document"
 version = "0.1.0"
-source = "git+https://github.com/taidge/devet?branch=main#c93a58541c3e916cf032989ee11a0268e693207a"
+source = "git+https://github.com/taidge/devet?branch=main#589e25fe832c2129c39baa97b879791f18bf1048"
 dependencies = [
  "serde",
 ]

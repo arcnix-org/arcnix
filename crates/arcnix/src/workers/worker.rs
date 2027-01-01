@@ -167,6 +167,7 @@ pub enum Action {
         remote: bool,
         parent: String,
         default_name: String,
+        exact: bool,
         directory: bool,
     },
     Trash {
@@ -576,6 +577,7 @@ fn deletion_progress(
 }
 pub(super) fn create_named_entry(
     default_name: &str,
+    exact: bool,
     mut try_create: impl FnMut(&str) -> anyhow::Result<bool>,
 ) -> anyhow::Result<String> {
     for index in 1u64.. {
@@ -587,6 +589,7 @@ pub(super) fn create_named_entry(
         if try_create(&name)? {
             return Ok(name);
         }
+        anyhow::ensure!(!exact, "File already exists");
     }
     anyhow::bail!("No available name")
 }
@@ -731,8 +734,9 @@ pub(crate) fn start_with_limiter(
                     remote: false,
                     parent,
                     default_name,
+                    exact,
                     directory,
-                } => create_named_entry(&default_name, |name| {
+                } => create_named_entry(&default_name, exact, |name| {
                     let path = Path::new(&parent).join(name);
                     let result = if directory {
                         local::mkdir(&path)
@@ -2158,9 +2162,10 @@ pub(crate) fn start_with_limiter(
                                 remote: true,
                                 parent,
                                 default_name,
+                                exact,
                                 directory,
                             } => {
-                                let name = create_named_entry(&default_name, |name| {
+                                let name = create_named_entry(&default_name, exact, |name| {
                                     remote.try_create_named(
                                         &parent,
                                         name,
@@ -2894,6 +2899,7 @@ mod tests {
                 remote: true,
                 parent: "/".into(),
                 default_name: "must-not-be-created".into(),
+                exact: false,
                 directory: true,
             },
         )?;

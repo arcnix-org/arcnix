@@ -167,9 +167,10 @@ impl Session {
                 remote: true,
                 parent,
                 default_name,
+                exact,
                 directory,
             } => {
-                match create_named_entry(&default_name, |name| {
+                match create_named_entry(&default_name, exact, |name| {
                     target.try_create_named(&parent, name, EntryKind::from_directory(directory))
                 }) {
                     Ok(name) => Update::Created {
@@ -180,6 +181,46 @@ impl Session {
                     Err(error) => Update::Error(format!("{error:#}")),
                 }
             }
+            Action::Delete {
+                remote: true,
+                mut targets,
+                cancel,
+                sudo,
+            } => Update::Deleted {
+                remote: true,
+                result: (|| -> Result<usize> {
+                    ensure!(
+                        sudo.is_none() && matches!(target, Target::Native),
+                        "Deletion is unavailable for this host"
+                    );
+                    for item in &mut targets {
+                        ensure!(!item.symlink, "Cannot delete a link");
+                        #[cfg(windows)]
+                        {
+                            let path =
+                                arcnix_core::connection::local_desktop::windows_host::physical(
+                                    &item.path,
+                                )?;
+                            item.path = path
+                                .into_os_string()
+                                .into_string()
+                                .map_err(|_| anyhow::anyhow!("Invalid path"))?;
+                        }
+                    }
+                    arcnix_core::files::local::delete_with_progress(
+                        &targets,
+                        || {
+                            ensure!(
+                                active() && !cancel.load(Ordering::Relaxed),
+                                "Deletion canceled"
+                            );
+                            Ok(())
+                        },
+                        |_| {},
+                    )
+                })()
+                .map_err(|e| FileFailure::from_error(&e)),
+            },
             Action::RemoteRename(from, to) => match target.rename_entry(&from, &to) {
                 Ok(()) => Update::Renamed {
                     remote: true,

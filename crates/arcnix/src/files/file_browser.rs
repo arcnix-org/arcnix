@@ -1007,6 +1007,7 @@ pub(crate) fn create(ui: &Ui, remote: bool, directory: bool) {
     let serial = ui.send(Action::CreateEntry {
         remote,
         parent: ui.state.with(|s| path(s, remote).to_owned()),
+        exact: false,
         default_name: i18n::translate(if directory {
             "新建文件夹"
         } else {

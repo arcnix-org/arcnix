@@ -1674,10 +1674,13 @@ class Files(paramiko.SFTPServerInterface):
 
     @classmethod
     def moved(cls, source, target):
-        mode = cls.modes.pop(str(source), None)
-        cls.modes.pop(str(target), None)
-        if mode is not None:
-            cls.modes[str(target)] = mode
+        # A directory rename preserves the simulated POSIX metadata of its children.
+        for table in (cls.modes, cls.owners):
+            table.pop(str(target), None)
+            for key in list(table):
+                path = Path(key)
+                if path.is_relative_to(source):
+                    table[str(target / path.relative_to(source))] = table.pop(key)
 
     def __init__(self, server, *args, root, **kwargs):
         super().__init__(server, *args, **kwargs)
