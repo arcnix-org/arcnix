@@ -206,11 +206,16 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
                                     }),
                             )),
                         ),
-                        Purpose::EditorFolder => fragment(
-                            text()
-                                .class("subtle")
-                                .content(i18n::bind("Open the current folder")),
-                        ),
+                        Purpose::EditorFolder => {
+                            fragment(text().class("subtle").content(i18n::bind(state.map(|s| {
+                                if selected_folder(s).is_some() {
+                                    "Open the selected folder"
+                                } else {
+                                    "Open the current folder"
+                                }
+                                .to_owned()
+                            }))))
+                        }
                         _ => fragment(format_filter(state, formats)),
                     },
                     row().class("file-picker-actions").fill((
@@ -218,6 +223,7 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
                         sapid::button()
                             .label(i18n::bind(state.map(move |s| {
                                 match purpose {
+                                    _ if selected_folder(s).is_some() => "Open",
                                     Purpose::SaveText(_)
                                         if s.desktop_file_picker
                                             .as_ref()
@@ -233,7 +239,13 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
                             })))
                             .on_press(move || {
                                 if let Some(path) = state.with(chosen_path) {
-                                    confirm(&choose, &path);
+                                    if purpose != Purpose::EditorFolder
+                                        && state.with(|s| selected_folder(s).is_some())
+                                    {
+                                        read_directory(&choose, path);
+                                    } else {
+                                        confirm(&choose, &path);
+                                    }
                                 }
                             })
                             .class("button primary")
@@ -262,6 +274,9 @@ pub(crate) struct Directory {
 pub(crate) fn set_save_name(ui: &Ui, name: String) {
     ui.state.revise(|s| {
         if let Some(d) = &mut s.desktop_file_picker {
+            if d.selected_folder().is_some() {
+                d.selected = None;
+            }
             d.name = name;
             d.replace = None;
             s.dialog_error.clear();
@@ -287,6 +302,9 @@ fn save_path(s: &State) -> Option<String> {
 }
 
 fn chosen_path(s: &State) -> Option<String> {
+    if let Some(folder) = selected_folder(s) {
+        return Some(folder.to_owned());
+    }
     if current(s) == Some(Purpose::EditorFolder) {
         let d = s.desktop_file_picker.as_ref()?;
         return (d.collection.is_none()
@@ -458,6 +476,14 @@ fn load(ui: &Ui, serial: u64, path: Option<String>, collection: Option<Collectio
 }
 
 impl Directory {
+    fn selected_folder(&self) -> Option<&str> {
+        let path = self.selected.as_deref()?;
+        self.entries
+            .iter()
+            .any(|entry| entry.is_dir && entry.path == path)
+            .then_some(path)
+    }
+
     pub(crate) fn awaiting(&self, serial: u64) -> bool {
         self.request == Some(serial)
     }
@@ -517,6 +543,10 @@ pub(crate) fn apply(
         directory.listed(result);
     }
     Ok(None)
+}
+
+fn selected_folder(s: &State) -> Option<&str> {
+    s.desktop_file_picker.as_ref()?.selected_folder()
 }
 
 fn selected_path(s: &State) -> Option<&str> {
@@ -781,7 +811,6 @@ fn listing(ui: Ui, formats: Formats) -> impl Widget {
                 .key(|entry| entry.path.clone())
                 .children(move |item| {
                     let entry = item.value;
-                    let browse = ui.clone();
                     let open = ui.clone();
                     row()
                         .class(state.map(move |s| {
@@ -803,8 +832,9 @@ fn listing(ui: Ui, formats: Formats) -> impl Widget {
                                 .semantics(state.map(move |s| {
                                     entry.with(|e| {
                                         Some(Box::new(Semantics {
-                                            pressed: (!e.is_dir)
-                                                .then(|| selected_path(s) == Some(e.path.as_str())),
+                                            pressed: Some(
+                                                selected_path(s) == Some(e.path.as_str()),
+                                            ),
                                             ..Default::default()
                                         }))
                                     })
@@ -822,41 +852,42 @@ fn listing(ui: Ui, formats: Formats) -> impl Widget {
                                 ))
                                 .on(activate, move |_| {
                                     let e = entry.get();
-                                    if e.is_dir {
-                                        read_directory(&browse, e.path);
-                                    } else {
-                                        state.revise(|s| {
-                                            let saving = matches!(
-                                                current(s),
-                                                Some(Purpose::SaveText(_) | Purpose::SaveOffice(_))
-                                            );
-                                            if let Some(directory) = &mut s.desktop_file_picker {
-                                                directory.selected = Some(e.path);
-                                                if saving {
-                                                    directory.name = e.name;
-                                                    directory.replace = None;
-                                                    s.dialog_error.clear();
-                                                }
+                                    state.revise(|s| {
+                                        let saving = matches!(
+                                            current(s),
+                                            Some(Purpose::SaveText(_) | Purpose::SaveOffice(_))
+                                        );
+                                        if let Some(directory) = &mut s.desktop_file_picker {
+                                            directory.selected = Some(e.path);
+                                            directory.replace = None;
+                                            if saving && !e.is_dir {
+                                                directory.name = e.name;
                                             }
-                                        });
-                                    }
+                                            s.dialog_error.clear();
+                                        }
+                                    });
                                 }),
                             sapid::button()
-                                .class("hidden file-picker-open-entry")
+                                .class(entry.map(|e| {
+                                    if e.is_dir {
+                                        "hidden file-picker-open-entry file-picker-enter-dir"
+                                    } else {
+                                        "hidden file-picker-open-entry"
+                                    }
+                                    .to_owned()
+                                }))
                                 .on_press(move || {
                                     let file = entry.get();
-                                    if !file.is_dir
-                                        && state.with(|s| {
-                                            s.desktop_file_picker.as_ref().is_some_and(
-                                                |directory| {
-                                                    directory.request.is_none()
-                                                        && directory.entries.contains(&file)
-                                                        && directory.filter.includes(&file, formats)
-                                                },
-                                            )
+                                    if state.with(|s| {
+                                        s.desktop_file_picker.as_ref().is_some_and(|directory| {
+                                            directory.request.is_none()
+                                                && directory.entries.contains(&file)
+                                                && directory.filter.includes(&file, formats)
                                         })
-                                    {
-                                        if matches!(
+                                    }) {
+                                        if file.is_dir {
+                                            read_directory(&open, file.path);
+                                        } else if matches!(
                                             state.with(current),
                                             Some(Purpose::SaveOffice(_))
                                         ) {
