@@ -1,150 +1,223 @@
-// Glory owns the editor UI. Syntra's DOM adapter maps native editing events
-// back to the canonical document, retaining non-text objects and formatting.
-import { createWriterSurface, updateWriterSurface, formatWriterSurface } from './writer-surface.js';
-
+// Only browser editing and selection live here. Syntra owns the source,
+// layout, run styles, embedded objects and validated Glory window splices.
 window.startWriter = async ({ root, get, actions, post, scan }) => {
     const { limit, remote, zh, dirty } = window.officeOptions;
+    const body = root.querySelector('.writer-body');
     const status = get('message'),
         styles = get('styles'),
         discard = get('discard');
-    const body = get('stage').querySelector('.writer-body');
-    let modified = dirty,
-        revision = 0,
-        pending = false,
+    const sources = new Map(),
+        changes = new Map();
+    let ready = false,
+        composing = false,
+        oversize = false,
         invalid = false,
+        modified = dirty,
         bar;
-    const history = [];
-    let index = -1,
-        bytes = 0;
-    const ready = () => index >= 0 && !surface.composing && !pending && !invalid;
-    const remember = (model) => {
-        if (history[index] === model) return;
-        for (const old of history.splice(index + 1)) bytes -= old.length;
-        history.push(model);
-        bytes += model.length;
-        while (history.length > 2 && (history.length > 100 || bytes > 32 * 1024 * 1024))
-            bytes -= history.shift().length;
-        index = history.length - 1;
-    };
-    const surface = createWriterSurface('#body', (raw) => {
+    let selection,
+        last = '';
+    const enabled = () => ready && !composing;
+    const canSave = () => enabled() && !oversize && !invalid;
+    const tags = { paragraph: 'p', heading1: 'h1', heading2: 'h2' };
+
+    function rememberSelection() {
+        const s = getSelection();
+        if (!s.rangeCount || !body.contains(s.anchorNode)) return;
+        selection = s.getRangeAt(0).cloneRange();
+        const el = s.anchorNode.parentElement;
+        styles.value = el?.closest('h1,h2')?.localName || 'p';
+        bar.refresh();
+    }
+    function command(name, value = null) {
+        if (selection?.startContainer.isConnected) {
+            const s = getSelection();
+            s.removeAllRanges();
+            s.addRange(selection);
+        }
+        document.execCommand(name, false, value);
+        rememberSelection();
+    }
+    function line(node) {
+        // Chromium may replace the paragraph element when formatting a heading.
+        const id = node.dataset?.writerId ?? node.querySelector?.('[data-owner]')?.dataset.owner;
+        const runs = [];
+        function read(child) {
+            if (child.nodeType === Node.TEXT_NODE) {
+                if (!child.length) return;
+                const parent = child.parentElement;
+                const run = parent.closest('[data-writer-run]');
+                const style = getComputedStyle(parent);
+                runs.push({
+                    owner: run?.dataset.owner,
+                    index: run ? Number(run.dataset.writerRun) : undefined,
+                    text: child.data.replaceAll('\u00a0', ' '),
+                    bold: Number(style.fontWeight) >= 600,
+                    italic: style.fontStyle === 'italic',
+                });
+                return;
+            }
+            if (child.nodeType !== Node.ELEMENT_NODE || child.hasAttribute('data-writer-marker')) return;
+            if (child.hasAttribute('data-writer-object')) {
+                runs.push({
+                    owner: child.dataset.owner,
+                    index: Number(child.dataset.writerObject),
+                    object: true,
+                });
+            } else if (child.localName === 'br') {
+                if (child.nextSibling) runs.push({ text: '\n' });
+            } else child.childNodes.forEach(read);
+        }
+        read(node);
+        return { id, level: /^h[1-6]$/.test(node.localName) ? Number(node.localName[1]) : 0, runs };
+    }
+    function changed(group) {
+        if (!sources.has(group)) return;
+        const after = Array.from(group.childNodes)
+            .filter((n) => n.nodeType === 1 || (n.nodeType === 3 && n.length))
+            .map(line);
+        changes.set(group, {
+            before: sources.get(group),
+            after: after.length ? after : [{ level: 0, runs: [] }],
+        });
+        const payload = JSON.stringify(Array.from(changes.values()));
+        if (payload === last) return;
         modified = true;
-        invalid = new TextEncoder().encode(raw).length > limit;
-        status.textContent = invalid ? (zh ? '文档超过大小限制' : 'Document exceeds size limit') : '';
-        if (invalid) {
+        last = payload;
+        oversize = new TextEncoder().encode(payload).length > limit;
+        if (oversize) {
             post('dirty');
-            bar.refresh();
-            return;
-        }
-        revision++;
-        pending = raw.startsWith('{"__writer_plain_text":');
-        if (pending) post('plain\n' + revision + '\n' + JSON.parse(raw).__writer_plain_text);
-        else if (raw !== history[index]) {
-            remember(raw);
-            post('model\n' + raw);
-        }
+            status.textContent = zh ? '文档超过编辑大小限制' : 'Document exceeds editing limit';
+        } else post('patch\n' + payload);
         bar.refresh();
         scan();
-    });
-    window.officeRestore = (id, model) => {
-        if (id !== revision || !pending) return;
-        remember(model);
-        pending = false;
-        updateWriterSurface(surface, model, true);
+    }
+    window.officeApplied = (error) => {
+        if (oversize) return;
+        invalid = !!error;
+        status.textContent = error || '';
         bar.refresh();
     };
-    function travel(step) {
-        index += step;
-        modified = true;
-        updateWriterSurface(surface, history[index], true);
-        post('model\n' + history[index]);
-        body.focus();
-        scan();
-    }
     function save(copy) {
-        surface.emit();
-        if (ready()) post(copy || remote ? 'save' : 'confirm_save');
+        if (canSave()) post(copy || remote ? 'save' : 'confirm_save');
     }
-    const styleTags = { paragraph: 'p', heading1: 'h1', heading2: 'h2' };
     styles.setAttribute('aria-label', zh ? '段落样式' : 'Paragraph style');
     styles.replaceChildren();
-    for (const [id, tag] of Object.entries(styleTags)) {
-        const name = root.querySelector('.cmd-' + id).textContent;
-        styles.add(new Option(name, tag));
-        actions[id] = {
-            enabled: ready,
-            run: () => {
-                formatWriterSurface(surface, JSON.stringify({ kind: 'block', value: tag }));
-                styles.value = tag;
-            }
-        };
+    for (const [id, tag] of Object.entries(tags)) {
+        styles.add(new Option(root.querySelector('.cmd-' + id).textContent, tag));
+        actions[id] = { enabled, run: () => command('formatBlock', tag) };
     }
     styles.onchange = () => {
-        if (ready()) actions[Object.keys(styleTags)[styles.selectedIndex]].run();
+        if (enabled()) command('formatBlock', styles.value);
     };
-    for (const key of ['bold', 'italic']) {
-        const pressed = () => document.queryCommandState(key);
-        actions[key] = {
-            enabled: ready,
-            pressed,
-            shortcut: key === 'bold' ? 'Ctrl+B' : 'Ctrl+I',
-            run: () => formatWriterSurface(surface, JSON.stringify({ kind: key, value: !pressed() }))
+    for (const [id, key] of [
+        ['bold', 'B'],
+        ['italic', 'I'],
+    ]) {
+        actions[id] = {
+            enabled,
+            pressed: () => document.queryCommandState(id),
+            shortcut: 'Ctrl+' + key,
+            run: () => command(id),
         };
     }
-    Object.assign(actions, {
-        undo: { enabled: () => ready() && index > 0, shortcut: 'Ctrl+Z', run: () => travel(-1) },
-        redo: {
-            enabled: () => ready() && index + 1 < history.length,
-            shortcut: 'Ctrl+Y',
-            run: () => travel(1)
+    for (const [id, key] of [
+        ['undo', 'Z'],
+        ['redo', 'Y'],
+    ]) {
+        actions[id] = {
+            enabled: () => enabled() && document.queryCommandEnabled(id),
+            shortcut: 'Ctrl+' + key,
+            run: () => command(id),
+        };
+    }
+    actions.reading = {
+        run: () => {
+            if (modified) discard.hidden = false;
+            else post('discard');
         },
-        reading: {
-            run: () => {
-                if (modified) discard.hidden = false;
-                else post('discard');
-            }
-        },
-        [remote ? 'upload' : 'save']: {
-            enabled: () => ready() && modified,
-            shortcut: 'Ctrl+S',
-            run: () => save(false)
-        }
-    });
-    if (!remote) actions.save_as = { enabled: ready, shortcut: 'Ctrl+Shift+S', run: () => save(true) };
+    };
+    actions[remote ? 'upload' : 'save'] = {
+        enabled: () => canSave() && modified,
+        shortcut: 'Ctrl+S',
+        run: () => save(false),
+    };
+    if (!remote) actions.save_as = { enabled: canSave, shortcut: 'Ctrl+Shift+S', run: () => save(true) };
     get('keep').onclick = () => {
         discard.hidden = true;
-        body.focus();
     };
     get('abandon').onclick = () => post('discard');
     bar = bindOfficeControls(
         root,
         actions,
         undefined,
-        (e) => e.target !== get('query') || ['f', 'p'].includes(e.key)
+        (e) => e.target !== get('query') || ['f', 'p'].includes(e.key),
     );
-    document.addEventListener('selectionchange', () => {
-        const anchor = getSelection()?.anchorNode;
-        if (!body.contains(anchor)) return;
-        styles.value = anchor.parentElement?.closest('h1,h2')?.localName || 'p';
-        bar.refresh();
-    });
-    document.addEventListener('click', (e) => {
+    document.addEventListener('selectionchange', rememberSelection);
+    body.addEventListener('click', (e) => {
         if (e.target.closest('a')) e.preventDefault();
     });
-    body.addEventListener(
-        'input',
-        () => {
-            modified = true;
-            post('dirty');
-        },
-        { once: true }
-    );
-    try {
-        const response = await fetch('./model.json', { cache: 'no-store' });
-        if (!response.ok) throw new Error(String(response.status));
-        remember(await response.text());
-        updateWriterSurface(surface, history[index], true);
+    body.addEventListener('paste', (e) => {
+        e.preventDefault();
+        document.execCommand('insertText', false, e.clipboardData.getData('text/plain'));
+    });
+    body.addEventListener('drop', (e) => e.preventDefault());
+    body.addEventListener('compositionstart', () => {
+        composing = true;
         bar.refresh();
-    } catch (e) {
-        status.textContent = (zh ? '打开文档失败 ' : 'Could not open document ') + e.message;
+    });
+    body.addEventListener('compositionend', (e) => {
+        composing = false;
+        changed(e.target.closest('.writer-window'));
+        bar.refresh();
+    });
+    body.addEventListener('input', (e) => {
+        if (!composing && !e.isComposing) changed(e.target.closest('.writer-window'));
+        queueMicrotask(() => bar.refresh());
+    });
+    try {
+        const response = await fetch('./writer.html', { cache: 'no-store' });
+        if (!response.ok) throw new Error(await response.text());
+        const layout = new DOMParser().parseFromString(await response.text(), 'text/html');
+        for (const style of layout.head.querySelectorAll('style')) document.head.prepend(style);
+        body.replaceChildren(...Array.from(layout.body.childNodes));
+        body.querySelectorAll('a').forEach((a) => a.removeAttribute('href'));
+        for (const child of body.children) child.contentEditable = 'false';
+        let active,
+            previous,
+            length = 0;
+        for (const p of body.querySelectorAll('[data-writer-id]')) {
+            const list = p.hasAttribute('data-list-item');
+            const id = p.dataset.writerId;
+            for (const run of p.querySelectorAll('[data-writer-run],[data-writer-object]'))
+                run.dataset.owner = id;
+            if (
+                !previous ||
+                previous.nextElementSibling !== p ||
+                sources.get(active).length >= 32 ||
+                length + p.textContent.length > 16000 ||
+                list
+            ) {
+                active = document.createElement(list ? 'span' : 'div');
+                active.className = 'writer-window';
+                active.contentEditable = 'true';
+                active.setAttribute('role', 'textbox');
+                active.setAttribute('aria-label', zh ? '文档正文' : 'Document body');
+                active.setAttribute('aria-multiline', 'true');
+                p.before(active);
+                sources.set(active, []);
+                length = 0;
+            }
+            previous = list ? null : p;
+            length += p.textContent.length;
+            sources.get(active).push(id);
+        }
+        // Group after discovery so nextElementSibling still follows source order.
+        const nodes = Array.from(body.querySelectorAll('[data-writer-id]'));
+        let offset = 0;
+        for (const [group, ids] of sources) for (const _ of ids) group.append(nodes[offset++]);
+        ready = true;
+        bar.refresh();
+    } catch (error) {
+        status.textContent = (zh ? '打开文档失败 ' : 'Could not open document ') + error.message;
     }
 };

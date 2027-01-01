@@ -26,6 +26,10 @@ def fixtures(folder):
     title.paragraph_format.line_spacing_rule = WD_LINE_SPACING.AT_LEAST
     doc.add_paragraph('Offline document preview')
     doc.add_table(rows=1, cols=1).cell(0, 0).text = '表格内容'
+    picture = BytesIO()
+    Image.new('RGB', (4, 4), 'blue').save(picture, format='PNG')
+    picture.seek(0)
+    doc.add_picture(picture)
     doc.save(folder / '报告.DOCX')
 
     book = Workbook()
@@ -268,7 +272,7 @@ def run():
             app.file(folder.name).dblclick()
             app.file('报告.DOCX').dblclick()
             host = p.locator('.desktop-window.app-office.active')
-            editor = office_page(app, '/edit', '#body[contenteditable="true"]')
+            editor = office_page(app, '/edit', '#body .writer-window[contenteditable="true"]')
             check_docx_layout(editor, editor.locator('.writer-page'))
             active_label = host.locator('.office-tabs .window-tab-item.active .editor-tab-label')
             expect(active_label).to_have_text('报告.DOCX')
@@ -276,14 +280,14 @@ def run():
             reader = office_page(app, '/document', '.reader-paper')
             reader.get_by_role('menuitem', name='Edit', exact=True).click()
             reader.get_by_role('menuitem', name='Edit Word document', exact=True).click()
-            office_page(app, '/edit', '#body[contenteditable="true"]')
+            office_page(app, '/edit', '#body .writer-window[contenteditable="true"]')
             # An untouched editable tab closes immediately. Reopening from Files also edits directly.
             host.locator('.window-close').click()
             expect(p.locator('.desktop-window.app-office')).to_have_count(0)
             app.application('Files')
             app.file('报告.DOCX').dblclick()
-            editor = office_page(app, '/edit', '#body[contenteditable="true"]')
-            editor.locator('#body').focus()
+            editor = office_page(app, '/edit', '#body .writer-window[contenteditable="true"]')
+            editor.locator('.writer-window').first.focus()
             editor.evaluate("""() => {
                 const runs = document.querySelectorAll('#body .writer-surface-run');
                 const range = new Range();
@@ -386,6 +390,7 @@ def run():
             assert copy.paragraphs[1].text == 'Offline document preview · 已修改'
             assert copy.paragraphs[1].style.name == 'Heading 2'
             assert any(r.bold for r in copy.paragraphs[1].runs)
+            assert len(copy.inline_shapes) == 1
             assert copy.tables[0].cell(0, 0).text == '表格内容'
             # Save repeatedly to the selected DOCX, check the destination and read the result from disk.
             copy_path = folder / '修订版.docx'
@@ -400,7 +405,7 @@ def run():
                 expect(p.locator(f'.server-desktop.desktop-{mode.lower()}')).to_be_visible()
                 accent = panel.evaluate("el => getComputedStyle(el).getPropertyValue('--accent-fill').trim()")
                 app.application('Office')
-                editor = office_page(app, '/edit', '#body[contenteditable="true"]')
+                editor = office_page(app, '/edit', '#body .writer-window[contenteditable="true"]')
                 bar = editor.locator('.office-command-bar')
                 expect(bar).to_have_css('color-scheme', mode.lower())
                 if mode == 'Dark':
@@ -437,7 +442,7 @@ def run():
                 eventually(lambda: Document(copy_path).paragraphs[1].text.endswith(marker))
                 expect(host.locator('.office-message')).to_have_text('Document saved.')
                 expect(active_label).to_have_text('修订版.docx')
-            editor = office_page(app, '/edit', '#body[contenteditable="true"]')
+            editor = office_page(app, '/edit', '#body .writer-window[contenteditable="true"]')
             editor.locator('#body h2').first.click()
             editor.keyboard.press('End')
             editor.keyboard.insert_text(' · conflict')
