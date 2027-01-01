@@ -36,11 +36,7 @@ impl Surface {
     }
 }
 
-#[derive(Clone, Copy)]
-enum CloseTarget {
-    Tab(u64),
-    Window(WorkspacePage),
-}
+use unsaved::CloseTarget;
 
 #[derive(Clone, Default)]
 pub(crate) struct Tabs {
@@ -48,7 +44,6 @@ pub(crate) struct Tabs {
     documents: BTreeMap<u64, Editor>,
     active: Option<u64>,
     next_id: u64,
-    confirm_close: Option<CloseTarget>,
     hide_status: bool,
     pub(crate) panel: bool,
     pub(crate) explorer: explorer::Tree,
@@ -57,10 +52,6 @@ pub(crate) struct Tabs {
 }
 
 impl Tabs {
-    pub(crate) fn confirming_close(&self) -> bool {
-        self.confirm_close.is_some()
-    }
-
     pub fn focus_window(&mut self, selected: Option<u64>) {
         self.active = selected;
     }
@@ -80,7 +71,6 @@ impl Tabs {
         self.groups.select(id);
         if self.documents.contains_key(&id) {
             self.active = Some(id);
-            self.confirm_close = None;
         }
     }
 
@@ -96,9 +86,6 @@ impl Tabs {
     fn remove(&mut self, id: u64) {
         self.documents.remove(&id);
         self.groups.remove(id);
-        if matches!(self.confirm_close, Some(CloseTarget::Tab(closing)) if closing == id) {
-            self.confirm_close = None;
-        }
         if self.active == Some(id) {
             self.active = self.groups.selected(self.groups.current);
         }
@@ -128,7 +115,6 @@ pub(crate) struct Editor {
     queued_read: bool,
     cancel: Arc<AtomicBool>,
     dirty: bool,
-    discard: bool,
     error: String,
     saved: bool,
     markdown: bool,
@@ -302,7 +288,6 @@ fn new_editor(epoch: u64, path: &str, preview: bool) -> Editor {
         queued_read: !path.is_empty(),
         cancel: Arc::new(AtomicBool::new(false)),
         dirty: false,
-        discard: false,
         error: String::new(),
         saved: false,
         markdown,
@@ -360,7 +345,35 @@ pub(crate) fn cancel(s: &SessionMut<'_>) {
         e.cancel.store(true, Ordering::Relaxed);
     }
 }
+pub(crate) fn transfer_files(s: &State) -> Vec<(u64, String)> {
+    s.remote_editor
+        .iter()
+        .map(|e| (e.epoch, e.path.clone()))
+        .collect()
+}
+
+pub(crate) fn discard_transfer(ui: &Ui) {
+    ui.state.revise(|s| {
+        if s.remote_editor
+            .as_ref()
+            .is_some_and(|e| e.pending.is_none())
+        {
+            s.remote_editor = None;
+            s.dialog = None;
+        }
+    });
+    ui.schedule();
+}
+
 pub(crate) fn dismiss(ui: &Ui) -> bool {
+    if ui
+        .state
+        .with(|s| s.dialog == Some(Dialog::ConfirmDiscard(unsaved::Target::Transfer)))
+    {
+        ui.state.revise(|s| s.dialog = Some(Dialog::TextEditor));
+        ui.schedule();
+        return true;
+    }
     if !ui.state.with(|s| s.dialog == Some(Dialog::TextEditor)) {
         return false;
     }
@@ -370,7 +383,7 @@ pub(crate) fn dismiss(ui: &Ui) -> bool {
                 e.cancel.store(true, Ordering::Relaxed);
                 s.dialog = None;
             } else if e.dirty {
-                e.discard = true;
+                s.dialog = Some(Dialog::ConfirmDiscard(unsaved::Target::Transfer));
             } else {
                 s.remote_editor = None;
                 s.dialog = None;
@@ -381,23 +394,61 @@ pub(crate) fn dismiss(ui: &Ui) -> bool {
     true
 }
 
-pub(crate) fn close_desktop(ui: &Ui, page: WorkspacePage) -> bool {
-    ui.state.revise(|s| {
-        if desktop_busy(s) {
-            return false;
+pub(crate) fn dirty_files(s: &State, target: CloseTarget) -> Vec<(u64, String)> {
+    let tabs = &s.desktop_editor;
+    target
+        .tabs(&tabs.groups)
+        .iter()
+        .filter_map(|&id| {
+            let editor = tabs.documents.get(&id)?;
+            editor.dirty.then(|| {
+                (
+                    id,
+                    if editor.path.is_empty() {
+                        tabs.tab_title(id)
+                    } else {
+                        editor.path.clone()
+                    },
+                )
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn close_unless_blocked(ui: &Ui, target: CloseTarget, approved: &[u64]) {
+    let blocked = ui.state.with(|s| match target {
+        CloseTarget::Window(_) => desktop_busy(s),
+        CloseTarget::Tab(id) => s
+            .desktop_editor
+            .documents
+            .get(&id)
+            .is_none_or(|e| e.pending.is_some()),
+    });
+    if blocked || unsaved::Target::Code(target).needs_confirmation(ui, approved) {
+        return;
+    }
+    match target {
+        CloseTarget::Window(window) => {
+            ui.state.revise(|s| {
+                let tabs = &mut s.desktop_editor;
+                for id in tabs.groups.tabs(window).to_vec() {
+                    tabs.remove(id);
+                }
+            });
+            ui.finish_desktop_close(window_page(window));
         }
-        let tabs = &mut s.desktop_editor;
-        let ids = tabs.groups.tabs(page.tab_window().unwrap()).to_vec();
-        if ids.iter().any(|id| tabs.documents[id].dirty) {
-            tabs.confirm_close = Some(CloseTarget::Window(page));
-            return false;
-        }
-        for id in ids {
+        CloseTarget::Tab(id) => ui.state.revise(|s| {
+            let tabs = &mut s.desktop_editor;
+            let Some(window) = tabs.groups.owner(id) else {
+                return;
+            };
             tabs.remove(id);
-        }
-        tabs.confirm_close = None;
-        true
-    })
+            let page = window_page(window);
+            if tabs.groups.tabs(window).is_empty() && server_desktop::has_siblings(s, page) {
+                server_desktop::remove_window(s, page);
+            }
+        }),
+    }
 }
 
 pub(crate) fn close_selected(ui: &Ui) {
@@ -407,34 +458,18 @@ pub(crate) fn close_selected(ui: &Ui) {
 }
 
 fn close_tab(ui: &Ui, id: u64) {
+    // Keep editing should return to the draft even when its tab was in the background.
     ui.state.revise(|s| {
         let tabs = &mut s.desktop_editor;
-        let Some(editor) = tabs.documents.get(&id) else {
-            return;
-        };
-        if editor.pending.is_some() {
-            return;
-        }
-        if editor.dirty {
+        if tabs
+            .documents
+            .get(&id)
+            .is_some_and(|e| e.pending.is_none() && e.dirty)
+        {
             tabs.select(id);
-            tabs.confirm_close = Some(CloseTarget::Tab(id));
-        } else {
-            tabs.remove(id);
-            prune_empty(s);
         }
     });
-}
-
-fn prune_empty(s: &mut State) {
-    let page = window_tabs::current(s, WorkspacePage::Editor);
-    if s.desktop_editor
-        .groups
-        .tabs(page.tab_window().unwrap())
-        .is_empty()
-        && server_desktop::has_siblings(s, page)
-    {
-        server_desktop::remove_window(s, page);
-    }
+    close_unless_blocked(ui, CloseTarget::Tab(id), &[]);
 }
 
 pub(crate) fn disconnect(s: &mut SessionMut<'_>) {
@@ -452,35 +487,6 @@ pub(crate) fn disconnect(s: &mut SessionMut<'_>) {
     *s.remote_editor = None;
     if *s.dialog == Some(Dialog::TextEditor) {
         *s.dialog = None;
-    }
-}
-
-fn discard_desktop(ui: &Ui) {
-    let close_window = ui.state.revise(|s| {
-        let busy = desktop_busy(s);
-        let tabs = &mut s.desktop_editor;
-        match tabs.confirm_close {
-            Some(CloseTarget::Tab(id))
-                if tabs.documents.get(&id).is_some_and(|e| e.pending.is_none()) =>
-            {
-                tabs.remove(id);
-                tabs.confirm_close = None;
-                prune_empty(s);
-                None
-            }
-            Some(CloseTarget::Window(page)) if !busy => {
-                let ids = tabs.groups.tabs(page.tab_window().unwrap()).to_vec();
-                for id in ids {
-                    tabs.remove(id);
-                }
-                tabs.confirm_close = None;
-                Some(page)
-            }
-            _ => None,
-        }
-    });
-    if let Some(page) = close_window {
-        ui.finish_desktop_close(page);
     }
 }
 
@@ -782,7 +788,6 @@ fn editor_status(state: Cage<State>, surface: Surface) -> impl Widget {
 
 fn body(ui: Ui, surface: Surface) -> impl Widget {
     let state = ui.state;
-    let discard_ui = ui.clone();
     let retry_ui = ui.clone();
     let failed = move |s: &State| {
         surface
@@ -961,45 +966,6 @@ fn body(ui: Ui, surface: Surface) -> impl Widget {
         when(
             state.map(move |s| surface == Surface::Transfer || !s.desktop_editor.hide_status),
             move || editor_status(state, surface),
-        ),
-        when(
-            state.map(move |s| {
-                surface == Surface::Transfer && surface.editor(s).is_some_and(|e| e.discard)
-            }),
-            move || {
-                let discard_ui = discard_ui.clone();
-                col().class("editor-discard").fill((
-                    text().content(i18n::bind("Discard unsaved changes?")),
-                    row().class("choice-list").fill((
-                        sapid::button()
-                            .class("button")
-                            .label(i18n::bind("Keep editing"))
-                            .on_press(move || {
-                                state.revise(|s| {
-                                    if let Some(editor) = surface.editor_mut(s) {
-                                        editor.discard = false;
-                                    }
-                                })
-                            }),
-                        sapid::button()
-                            .class("button danger")
-                            .label(i18n::bind("Discard changes"))
-                            .on_press(move || {
-                                discard_ui.state.revise(|s| {
-                                    if s.dialog == Some(Dialog::TextEditor)
-                                        && s.remote_editor
-                                            .as_ref()
-                                            .is_some_and(|e| e.discard && e.pending.is_none())
-                                    {
-                                        s.remote_editor = None;
-                                        s.dialog = None;
-                                    }
-                                });
-                                discard_ui.schedule();
-                            }),
-                    )),
-                ))
-            },
         ),
     ))
 }
@@ -1308,39 +1274,6 @@ pub(crate) fn file_tabs(ui: Ui, window: u32) -> impl Widget {
         )
 }
 
-fn close_confirmation(ui: Ui, window: u32) -> impl Widget {
-    let state = ui.state;
-    when(
-        state.map(move |s| match s.desktop_editor.confirm_close {
-            Some(CloseTarget::Window(page)) => page == window_page(window),
-            Some(CloseTarget::Tab(id)) => s.desktop_editor.groups.tabs(window).contains(&id),
-            None => false,
-        }),
-        move || {
-            let ui = ui.clone();
-            col().class("editor-discard").fill((
-                text().content(i18n::bind(state.map(|s| {
-                    if matches!(s.desktop_editor.confirm_close, Some(CloseTarget::Window(_))) {
-                        "Discard unsaved changes in all open files?"
-                    } else {
-                        "Discard unsaved changes?"
-                    }
-                    .to_owned()
-                }))),
-                row().class("choice-list").fill((
-                    btn("Keep editing", move || {
-                        state.revise(|s| s.desktop_editor.confirm_close = None)
-                    }),
-                    sapid::button()
-                        .class("button danger")
-                        .label(i18n::bind("Discard changes"))
-                        .on_press(move || discard_desktop(&ui)),
-                )),
-            ))
-        },
-    )
-}
-
 pub(crate) fn page(ui: Ui, window: u32) -> impl Widget {
     let state = ui.state;
     let open = ui.clone();
@@ -1393,7 +1326,6 @@ pub(crate) fn page(ui: Ui, window: u32) -> impl Widget {
                 },
             ),
             explorer::breadcrumbs(ui.clone(), window),
-            close_confirmation(ui.clone(), window),
             each(state.map(move |s| {
                 s.desktop_editor
                     .groups

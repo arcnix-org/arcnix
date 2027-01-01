@@ -482,7 +482,7 @@ pub(crate) fn owns_dialog(s: &State) -> bool {
                 Dialog::SoftwareInstall
                     | Dialog::OpenDesktopFile(_)
                     | Dialog::ConfirmOfficeSave(_)
-                    | Dialog::ConfirmOfficeClose(_)
+                    | Dialog::ConfirmDiscard(unsaved::Target::Office(_) | unsaved::Target::Code(_))
                     | Dialog::DesktopTimeZone
                     | Dialog::DesktopIcons
                     | Dialog::Launcher
@@ -859,10 +859,8 @@ impl Ui {
     pub(super) fn close_active_desktop(&self, tab: bool) {
         let Some(page) = self.state.with(|s| {
             let page = s.workspace_page;
-            (s.workbench.window_visible(page)
-                && can_close_app(s, page)
-                && !(page.base() == WorkspacePage::Editor && s.desktop_editor.confirming_close()))
-            .then_some(page)
+            (s.workbench.window_visible(page) && can_close_app(s, page) && s.dialog.is_none())
+                .then_some(page)
         }) else {
             return;
         };
@@ -913,7 +911,12 @@ impl Ui {
             );
             return;
         }
-        if page.base() == WorkspacePage::Editor && !code_editor::close_desktop(self, page) {
+        if page.base() == WorkspacePage::Editor {
+            code_editor::close_unless_blocked(
+                self,
+                unsaved::CloseTarget::Window(page.tab_window().unwrap()),
+                &[],
+            );
             return;
         }
         self.finish_desktop_close(page);
