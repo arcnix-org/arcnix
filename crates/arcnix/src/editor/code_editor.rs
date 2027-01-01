@@ -1350,7 +1350,7 @@ pub(crate) fn page(ui: Ui, window: u32) -> impl Widget {
             .class("editor-preferences hidden")
             .content(state.map(|s| {
                 let p = &server_apps_ui::current(s).app_settings;
-                let e=p.editor;
+                let e=&p.editor;
                 serde_json::json!({"size":e.font_size,"numbers":e.line_numbers,"family":e.font_family.css(),
                     "theme":e.theme,"width":e.tab_width.columns(),"autoIndent":e.auto_indent,"activeLine":e.active_line,"breadcrumbs":e.breadcrumbs}).to_string()
             })),
