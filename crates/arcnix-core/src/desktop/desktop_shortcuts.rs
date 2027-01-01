@@ -319,10 +319,10 @@ impl<'de> Deserialize<'de> for Shortcuts {
         enum Stored {
             // A defaulted profile would also accept the legacy action map.
             Legacy(BTreeMap<Action, Option<String>>),
-            Profiles(Profiles),
+            Profiles(Box<Profiles>),
         }
         Ok(Self(match Stored::deserialize(deserializer)? {
-            Stored::Profiles(profiles) => profiles,
+            Stored::Profiles(profiles) => *profiles,
             Stored::Legacy(overrides) => {
                 let profile = Profile {
                     overrides,
