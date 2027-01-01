@@ -113,7 +113,8 @@ def open_file(app, row):
 def close_editor(app):
     host = app.page.locator(".remote-editor-modal")
     host.get_by_role("button", name="Close dialog", exact=True).click()
-    host.get_by_role("button", name="Discard changes", exact=True).click()
+    confirm = app.page.get_by_role('dialog', name='Discard unsaved changes?', exact=True)
+    confirm.get_by_role("button", name="Discard changes", exact=True).click()
     host.wait_for(state="detached")
 
 

@@ -218,7 +218,6 @@ pub fn movable(s: &State, page: WorkspacePage) -> bool {
         && s.fingerprint.is_none()
         && match page.base() {
             WorkspacePage::Files(_) => files_tabs::available(s),
-            WorkspacePage::Editor => !s.desktop_editor.confirming_close(),
             _ => true,
         }
 }

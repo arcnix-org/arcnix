@@ -64,7 +64,7 @@ enum Dialog {
     },
     OpenDesktopFile(desktop_file_picker::Purpose),
     ConfirmOfficeSave(u64),
-    ConfirmOfficeClose(office_reader::CloseTarget),
+    ConfirmDiscard(unsaved::Target),
     TextEditor,
     DesktopTimeZone,
     DesktopIcons,
@@ -2170,7 +2170,9 @@ fn modal_with_header(
                             | Dialog::SystemPower(..)
                             | Dialog::OpenDesktopFile(_)
                             | Dialog::ConfirmOfficeSave(_)
-                            | Dialog::ConfirmOfficeClose(_)
+                            | Dialog::ConfirmDiscard(
+                                unsaved::Target::Office(_) | unsaved::Target::Code(_)
+                            )
                             | Dialog::DesktopIcons
                             | Dialog::DockShortcuts
                             | Dialog::RedisNewKey
@@ -2253,7 +2255,8 @@ fn modal_with_header(
                                 Some(Dialog::DeleteFiles { .. }) => "modal-card file-delete-dialog",
                                 Some(Dialog::DefaultSshImport) => "modal-card ssh-import-dialog",
                                 Some(Dialog::OpenDesktopFile(_)) => "modal-card file-picker-dialog",
-                                Some(Dialog::ConfirmOfficeSave(_) | Dialog::ConfirmOfficeClose(_)) => "modal-card office-save-dialog",
+                                Some(Dialog::ConfirmDiscard(_)) => "modal-card unsaved-dialog",
+                                Some(Dialog::ConfirmOfficeSave(_)) => "modal-card office-save-dialog",
                                 Some(Dialog::TextEditor) => "modal-card remote-editor-modal",
                                 _ => "modal-card",
                             }
@@ -2499,7 +2502,7 @@ fn app(ui: Ui) -> impl Widget {
                 fragment((
                     desktop_file_picker::dialog(ui.clone()),
                     office_reader::confirm_save_dialog(ui.clone()),
-                    office_reader::confirm_close_dialog(ui.clone()),
+                    unsaved::confirm_close_dialog(ui.clone()),
                 )),
                 files_ui::folder_icon_dialog(ui.clone()),
                 network_ui::dialog(ui.clone()),

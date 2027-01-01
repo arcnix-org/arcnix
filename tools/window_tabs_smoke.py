@@ -163,10 +163,11 @@ def main():
             editors = p.locator('.desktop-window.app-editor:not(.hidden)')
             expect(editors).to_have_count(2)
             active.locator('.window-close').click()
-            active.get_by_role('button', name='Keep editing', exact=True).click()
+            confirm = p.get_by_role('dialog', name='Discard unsaved changes?', exact=True)
+            confirm.get_by_role('button', name='Keep editing', exact=True).click()
             expect(active.get_by_role('textbox', name='File contents')).to_have_value('second unsaved draft')
             active.locator('.window-close').click()
-            active.get_by_role('button', name='Discard changes', exact=True).click()
+            confirm.get_by_role('button', name='Discard changes', exact=True).click()
             expect(editors).to_have_count(1)
             expect(active.get_by_role('textbox', name='File contents')).to_have_value('first unsaved draft')
             assert not errors, errors

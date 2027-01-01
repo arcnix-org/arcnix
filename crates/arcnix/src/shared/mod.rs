@@ -9,3 +9,4 @@ pub(crate) mod icons;
 pub(crate) mod log_text;
 pub(crate) mod scoped_css;
 pub(crate) mod splitter;
+pub(crate) mod unsaved;

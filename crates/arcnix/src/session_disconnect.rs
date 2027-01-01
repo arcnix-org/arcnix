@@ -11,7 +11,7 @@ pub(super) fn closes_dialog(dialog: &Option<Dialog>) -> bool {
         Some(
             Dialog::TransferConflict
                 | Dialog::ConfirmOfficeSave(_)
-                | Dialog::ConfirmOfficeClose(_)
+                | Dialog::ConfirmDiscard(_)
                 | Dialog::DesktopTimeZone
                 | Dialog::DesktopIcons
                 | Dialog::DockShortcuts
