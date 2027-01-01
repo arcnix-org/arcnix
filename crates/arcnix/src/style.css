@@ -4025,3 +4025,4 @@ button,
 .devet-find {position:absolute;z-index:4;top:6px;right:22px;max-width:70%;padding:6px 10px;background:var(--input);color:var(--text);border:1px solid var(--accent);border-radius:5px}
 
 .glitty-lines ::selection {background:var(--selection);color:var(--selection-text)}
+.glitty .composition-view {position:absolute;white-space:pre;pointer-events:none;text-decoration:underline;background:var(--terminal-background);color:var(--terminal-foreground)}

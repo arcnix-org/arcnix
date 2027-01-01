@@ -7,6 +7,9 @@ function glittyView(wrapper, options, scroll) {
     rows.setAttribute('role', 'log');
     const cursor = document.createElement('div');
     cursor.className = 'glitty-cursor';
+    const composition = document.createElement('span');
+    composition.className = 'composition-view';
+    composition.hidden = true;
     const textarea = document.createElement('textarea');
     textarea.setAttribute('aria-label', 'Terminal');
     textarea.spellcheck = false;
@@ -18,7 +21,7 @@ function glittyView(wrapper, options, scroll) {
     track.className = 'glitty-track';
     const spacer = document.createElement('div');
     track.appendChild(spacer);
-    root.append(rows, cursor, meter, textarea, track);
+    root.append(rows, cursor, meter, textarea, track, composition);
     wrapper.appendChild(root);
 
     let cols = 80, height = 24, cw = 8, ch = 16;
@@ -35,8 +38,8 @@ function glittyView(wrapper, options, scroll) {
         cursor.hidden = !frame.cursor;
         cursor.dataset.style = options.cursorStyle;
         cursor.classList.toggle('blinking', options.cursorBlink);
-        cursor.style.left = textarea.style.left = x*cw+'px';
-        cursor.style.top = textarea.style.top = y*ch+'px';
+        composition.style.left = cursor.style.left = textarea.style.left = x*cw+'px';
+        composition.style.top = cursor.style.top = textarea.style.top = y*ch+'px';
     }
     function fit() {
         if (!root.clientWidth || !root.clientHeight) return;
@@ -121,7 +124,13 @@ function glittyView(wrapper, options, scroll) {
         input(textarea.value);
         textarea.value = '';
     });
+    textarea.addEventListener('compositionupdate', event => {
+        composition.textContent = event.data;
+        composition.hidden = !event.data;
+    });
     textarea.addEventListener('compositionend', () => {
+        composition.hidden = true;
+        composition.textContent = '';
         // Some engines only deliver the final input before compositionend.
         setTimeout(() => {
             if (!signal.aborted && textarea.value) {

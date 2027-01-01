@@ -222,12 +222,10 @@ struct Tab {
     name: Option<String>,
 }
 fn tab_label(tab: &Tab) -> String {
-    let name = tab
-        .name
+    tab.name
         .clone()
         .or_else(|| tab.directory.clone())
-        .unwrap_or_else(|| i18n::translate(&format!("终端 {}", tab.id)));
-    name
+        .unwrap_or_else(|| i18n::translate(&format!("终端 {}", tab.id)))
 }
 pub(crate) fn visible(s: &State) -> bool {
     #[cfg(windows)]

@@ -478,6 +478,9 @@ fn answer(s: &State, ask: &Ask) -> Answer {
 /// it was bound, and the tab still its own with nothing left unshown.
 #[cfg(test)]
 fn captured(s: &State, pending: &Pending, captured: Captured) -> Result<Value, String> {
+    if captured.request != pending.request {
+        return Err("Stale terminal capture".into());
+    }
     tab_of(s, &pending.identity, &pending.tab)?;
     if captured.missing {
         return Err(
@@ -928,7 +931,7 @@ mod tests {
         let mut older = ask(&identity, terminal("1"));
         older.reply = first;
         let older = desktop.begin_capture(older, "1".into()).unwrap();
-        let (second, _second_answer) = mpsc::channel();
+        let (second, second_answer) = mpsc::channel();
         let mut newer = ask(&identity, terminal("2"));
         newer.reply = second;
         let newer = desktop.begin_capture(newer, "2".into()).unwrap();
@@ -938,7 +941,10 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
         assert!(desktop.take_capture(older).is_none());
-        assert_eq!(desktop.take_capture(newer).map(|p| p.tab), Some("2".into()));
+        let pending = desktop.take_capture(newer).unwrap();
+        assert_eq!(pending.tab, "2");
+        pending.reply.send(Ok(json!("second"))).unwrap();
+        assert_eq!(second_answer.recv().unwrap().unwrap(), json!("second"));
         assert!(desktop.take_capture(newer).is_none(), "taken once");
     }
 
