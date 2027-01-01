@@ -2844,8 +2844,6 @@ Linux 目录	Linux directory
 选择服务器，或在本机体验 Arcnix 桌面。	Select a server or try the Arcnix desktop on this computer.
 本机体验提供部分功能，连接服务器可使用更多功能。	This local desktop has limited features. Connect to a server for more.
 打开位置	Open in
-新建终端标签页	New Terminal tab
-新建终端窗口	New Terminal window
 字号	Font size
 光标样式	Cursor style
 方块	Block
@@ -4950,4 +4948,3 @@ Git 仅使用已保存的文件	Git uses saved files only
 服务器上找不到 Git。请在服务器安装 Git 或将它加入 SSH 会话的 PATH，然后刷新。	Git was not found on the server. Install Git or add it to the SSH session’s PATH, then refresh.
 本机找不到 Git。请安装 Git 或将它加入 PATH，然后刷新。	Git was not found on this computer. Install Git or add it to PATH, then refresh.
 在此处打开代码编辑器	Code Editor here
-终端打开方式	Terminal options

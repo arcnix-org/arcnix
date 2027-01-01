@@ -315,7 +315,7 @@ def main():
             notes = desktop_button('notes.txt')
             notes.click(button='right')
             trigger = menu('Open with')
-            submenu = bubble.locator('.file-open-branch:not(.file-terminal-split) .file-open-submenu')
+            submenu = bubble.locator('.file-open-submenu')
             trigger.hover()
             expect(menu('Code Editor')).to_be_visible()
             parent = bubble.bounding_box()

@@ -257,7 +257,7 @@ def main():
                 expect(buttons).to_have_count(len(labels))
                 for position, label in enumerate(labels):
                     expect(buttons.nth(position)).to_have_accessible_name(label)
-            check_group(1, ['Open in Code Editor', 'Terminal here', 'Terminal options'])
+            check_group(1, ['Open in Code Editor', 'Terminal here'])
             check_group(2, ['Copy', 'Duplicate', 'Make alias', 'Compress to', 'Paste', 'Send to server…', 'Rename'])
             check_group(3, ['Copy selected paths', 'Properties'])
             expect(groups.nth(4).locator('.file-color-swatch')).to_have_count(8)
