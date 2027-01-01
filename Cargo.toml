@@ -75,6 +75,7 @@ webview2-com = "=0.39.1"
 windows = "0.62.2"
 windows-native-keyring-store = { version = "1.1.0", default-features = false }
 windows-sys = "0.61"
+wingy = "=0.32.1"
 winresource = { version = "0.1.31", default-features = false }
 wry = "=0.58.2"
 zeroize = "1.8"
@@ -88,9 +89,13 @@ opt-level = 2
 [profile.dev.package."sha2:0.10.9"]
 opt-level = 3
 
-# Share the same render types as Syntra until Glory publishes RichWindow.
+# Use one coherent Glory UI stack with native window observers.
 [patch.crates-io]
-glory-href = { git = "https://github.com/glory-rs/glory", rev = "4803e99456b1a37d1425521e12af8aa3e274c6dc" }
-glory-render = { git = "https://github.com/glory-rs/glory", rev = "4803e99456b1a37d1425521e12af8aa3e274c6dc" }
-glory-runtime-types = { git = "https://github.com/glory-rs/glory", rev = "4803e99456b1a37d1425521e12af8aa3e274c6dc" }
-glory-style = { git = "https://github.com/glory-rs/glory", rev = "4803e99456b1a37d1425521e12af8aa3e274c6dc" }
+glory-apace = { git = "https://github.com/glory-rs/glory", rev = "3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39" }
+glory-core = { git = "https://github.com/glory-rs/glory", rev = "3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39" }
+glory-html = { git = "https://github.com/glory-rs/glory", rev = "3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39" }
+glory-ui = { git = "https://github.com/glory-rs/glory", rev = "3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39" }
+glory-href = { git = "https://github.com/glory-rs/glory", rev = "3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39" }
+glory-render = { git = "https://github.com/glory-rs/glory", rev = "3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39" }
+glory-runtime-types = { git = "https://github.com/glory-rs/glory", rev = "3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39" }
+glory-style = { git = "https://github.com/glory-rs/glory", rev = "3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39" }

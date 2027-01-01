@@ -72,6 +72,7 @@ pub(crate) fn build_features() -> Vec<&'static str> {
         ),
         ("copilot-preview", COPILOT_PREVIEW),
         ("copilot-tasks", COPILOT_TASKS),
+        ("native-desktop", cfg!(feature = "native-desktop")),
         ("octoscode", cfg!(feature = "octoscode")),
         (
             "test-support",
@@ -106,6 +107,10 @@ mod tests {
         assert_eq!(
             manifest(),
             [
+                (
+                    "native-desktop",
+                    r#"["glory/apace-shell", "glory/apace-package", "dep:wingy"]"#,
+                ),
                 ("copilot-preview", "[]"),
                 ("copilot-tasks", "[]"),
                 ("copilot-commands", "[]"),

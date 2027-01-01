@@ -384,17 +384,17 @@ pub(crate) fn stop_playback(playback: &mut Option<Playback>) {
 pub(crate) struct Player {
     #[cfg(windows)]
     pub viewport: Cage<Option<native_viewport::Viewport>>,
-    renderer: Renderer,
+    renderer: Option<Renderer>,
     node: Cage<Option<glory::render::NodeId>>,
     mounted: Rc<std::cell::RefCell<Option<(glory::render::NodeId, u64)>>>,
     pub source: CurrentSource,
 }
 impl Player {
-    pub fn new(renderer: Renderer, scope: &Scope) -> Self {
+    pub fn new(renderer: impl Into<Option<Renderer>>, scope: &Scope) -> Self {
         Self {
             #[cfg(windows)]
             viewport: scope.cage(None),
-            renderer,
+            renderer: renderer.into(),
             node: scope.cage(None),
             mounted: Default::default(),
             source: Default::default(),
@@ -497,17 +497,20 @@ impl Player {
             })
         });
         let key = next.as_ref().map(|(node, serial, ..)| (*node, *serial));
+        let Some(renderer) = &self.renderer else {
+            return;
+        };
         let mut mounted = self.mounted.borrow_mut();
         if *mounted == key {
             return;
         }
         if let Some((node, _)) = *mounted {
-            let _ = self.renderer.set_local_media(node, None);
+            let _ = renderer.set_local_media(node, None);
         }
         *mounted = key;
         *self.source.lock().unwrap() = next.as_ref().map(|(_, _, source, _)| source.clone());
         if let Some((node, serial, source, title)) = next
-            && let Err(error) = self.renderer.set_local_media(
+            && let Err(error) = renderer.set_local_media(
                 node,
                 Some(LocalMedia {
                     kind: MediaKind::Video,

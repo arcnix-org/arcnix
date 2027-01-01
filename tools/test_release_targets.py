@@ -12,7 +12,7 @@ import release_targets
 
 ROOT = Path(__file__).resolve().parents[1]
 READ_ONLY = {"copilot-preview", "copilot-local", "copilot-key-relay"}
-CHANGES = {"copilot-tasks", "copilot-commands", "copilot-edits", "copilot-local-commands", "octoscode"}
+CHANGES = {"copilot-tasks", "copilot-commands", "copilot-edits", "copilot-local-commands", "octoscode", "native-desktop"}
 
 
 class ReleaseFeatures(unittest.TestCase):

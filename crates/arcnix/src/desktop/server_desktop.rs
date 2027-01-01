@@ -144,6 +144,11 @@ impl Workbench {
         self.stack.push(page);
     }
 
+    #[cfg(all(windows, feature = "native-desktop"))]
+    pub(crate) fn stacking_order(&self) -> &[WorkspacePage] {
+        &self.stack
+    }
+
     pub(crate) fn window_visible(&self, page: WorkspacePage) -> bool {
         self.stack.contains(&page)
     }

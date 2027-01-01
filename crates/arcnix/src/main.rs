@@ -7,6 +7,8 @@ mod files;
 mod maintenance;
 mod media;
 mod monitoring;
+#[cfg(all(windows, feature = "native-desktop"))]
+mod native_desktop;
 mod session_disconnect;
 mod session_routing;
 mod shared;
@@ -2388,12 +2390,49 @@ fn shell_blocked(s: &State) -> bool {
         || updates_ui::applying(s)
 }
 
-fn app(ui: Ui) -> impl Widget {
+fn fingerprint_dialog(ui: Ui) -> impl Widget {
     let state = ui.state;
-    let menus = ui.clone();
     let trust = ui.clone();
     let once = ui.clone();
     let reject = ui.clone();
+    when(state.map(|s| s.fingerprint.is_some()), move || {
+        let trust = trust.clone();
+        let once = once.clone();
+        let reject = reject.clone();
+        modal(
+                    ui.clone(),
+                    "确认服务器身份",
+                    col().class("dialog-stack").fill((
+                        text().content(i18n::bind("首次连接此服务器，请核对 SSH 主机指纹。")),
+                        text()
+                            .class("fingerprint")
+                            .selectable(true)
+                            .content(state.map(|s| s.fingerprint.clone().unwrap_or_default())),
+                        text().class("hint").content(i18n::bind(
+                            "确认指纹后再继续认证。可选择仅本次信任，或保存供下次连接校验。",
+                        )),
+                        when(state.map(|s| s.remember_ssh_credential), || {
+                            text().class("hint").content(i18n::bind(
+                                "To remember this credential, verify the fingerprint and choose Trust and save.",
+                            ))
+                        }),
+                    )),
+                    (
+                        btn("取消", move || reject.disconnect()),
+                        btn("仅本次信任", move || once.authenticate(false))
+                            .enabled(state.map(|s| !s.remember_ssh_credential)),
+                        sapid::button()
+                            .class("button primary")
+                            .label(i18n::bind("信任并保存"))
+                            .on_press(move || trust.authenticate(true)),
+                    ),
+                )
+    })
+}
+
+fn app(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    let menus = ui.clone();
     let keyboard_ui = ui.clone();
     col()
         .class(state.map(|s| {
@@ -2556,39 +2595,7 @@ fn app(ui: Ui) -> impl Widget {
                 files_transfer::download_dialog(ui.clone()),
                 files_transfer::send_dialog(ui.clone()),
             )),
-            when(state.map(|s| s.fingerprint.is_some()), move || {
-                let trust = trust.clone();
-                let once = once.clone();
-                let reject = reject.clone();
-                modal(
-                    ui.clone(),
-                    "确认服务器身份",
-                    col().class("dialog-stack").fill((
-                        text().content(i18n::bind("首次连接此服务器，请核对 SSH 主机指纹。")),
-                        text()
-                            .class("fingerprint")
-                            .selectable(true)
-                            .content(state.map(|s| s.fingerprint.clone().unwrap_or_default())),
-                        text().class("hint").content(i18n::bind(
-                            "确认指纹后再继续认证。可选择仅本次信任，或保存供下次连接校验。",
-                        )),
-                        when(state.map(|s| s.remember_ssh_credential), || {
-                            text().class("hint").content(i18n::bind(
-                                "To remember this credential, verify the fingerprint and choose Trust and save.",
-                            ))
-                        }),
-                    )),
-                    (
-                        btn("取消", move || reject.disconnect()),
-                        btn("仅本次信任", move || once.authenticate(false))
-                            .enabled(state.map(|s| !s.remember_ssh_credential)),
-                        sapid::button()
-                            .class("button primary")
-                            .label(i18n::bind("信任并保存"))
-                            .on_press(move || trust.authenticate(true)),
-                    ),
-                )
-            }),
+            fingerprint_dialog(ui),
         ))
 }
 
@@ -2674,11 +2681,15 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
         }
         return Ok(());
     }
+    #[cfg(all(windows, feature = "native-desktop"))]
+    let mut native = false;
     let mut config_path = None;
     let mut health_marker = None;
     let mut args = arguments.into_iter();
     while let Some(argument) = args.next() {
         match argument.as_str() {
+            #[cfg(all(windows, feature = "native-desktop"))]
+            "--native-desktop" => native = true,
             "--config" if config_path.is_none() => {
                 config_path = Some(PathBuf::from(
                     args.next().ok_or(UsageError("--config requires a path"))?,
@@ -2692,6 +2703,8 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
             }
             "--help" => {
                 println!("Arcnix desktop\nUsage: arcnix [--config <path>] [--version]");
+                #[cfg(all(windows, feature = "native-desktop"))]
+                println!("  --native-desktop    Start the experimental Windows Apace desktop");
                 return Ok(());
             }
             _ => return Err(UsageError("Usage: arcnix [--config <path>] [--version]").into()),
@@ -2739,9 +2752,28 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
     let (update_controller, update_rx) = updates_ui::start()?;
     formatting::configure(config.settings.display);
     let logger = Rc::new(client_logs::Logger::new(store.path()));
-    let window = WindowApp::new();
-    window.renderer().enable_local_media();
-    let scope = window.app().scope();
+    enum MainWindow {
+        Web(Box<WindowApp>),
+        #[cfg(all(windows, feature = "native-desktop"))]
+        Native(Box<glory::apace::shell::WindowApp>),
+    }
+    let web = || MainWindow::Web(Box::default());
+    #[cfg(all(windows, feature = "native-desktop"))]
+    let window = if native {
+        MainWindow::Native(Box::new(native_desktop::window()?))
+    } else {
+        web()
+    };
+    #[cfg(not(all(windows, feature = "native-desktop")))]
+    let window = web();
+    let (scope, media) = match &window {
+        MainWindow::Web(window) => {
+            window.renderer().enable_local_media();
+            (window.app().scope(), Some(window.renderer().clone()))
+        }
+        #[cfg(all(windows, feature = "native-desktop"))]
+        MainWindow::Native(window) => (window.app().scope(), None),
+    };
     i18n::init(scope, config.settings.resolved_language());
     let mut initial = State::new(config, local_display(&path), String::new());
     initial.settings.config_diagnostic = diagnostic;
@@ -2751,7 +2783,7 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
     let ui = Ui {
         #[cfg(windows)]
         webview_data_root: Rc::new(store.webview_data_root()?),
-        player: video_player::Player::new(window.renderer().clone(), scope),
+        player: video_player::Player::new(media, scope),
         update_controller,
         transfer_limiter: Default::default(),
         batch_controller: Rc::new(std::cell::RefCell::new(None)),
@@ -2825,6 +2857,11 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
             }
         }
     })?;
+    let window = match window {
+        #[cfg(all(windows, feature = "native-desktop"))]
+        MainWindow::Native(window) => return native_desktop::run(*window, ui),
+        MainWindow::Web(window) => *window,
+    };
     // Locale bindings patch the existing document. Remounting it would retire
     // live button identities while their browser activations are still queued.
     window.mount(app(ui.clone()))?;

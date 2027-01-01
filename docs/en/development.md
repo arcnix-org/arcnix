@@ -10,6 +10,22 @@ The interface defaults to English and can be switched to Simplified Chinese from
 
 `crates/arcnix-core/src/` is grouped by connection, configuration, desktop, files, observability, automation, maintenance, and software. Both the client and core organize software management under `software/`. The client handles the App Center, Docker, and installation UI; core handles software sources, package managers, installation plans, and remote operations. Embedded Shell and Python programs live alongside the features that call them. Public modules are exported through `lib.rs`, and the client and integration tests continue to use the original module paths.
 
+## Windows native desktop preview
+
+Build with the optional feature and pass the runtime flag to use Glory's Apace shell. Omitting the flag keeps the regular Wry desktop. Add `--config <path>` after the flag to use a separate profile.
+
+```powershell
+cargo run --locked -p arcnix --features native-desktop -- --native-desktop
+cargo test --locked -p arcnix --features native-desktop --bin arcnix native_desktop
+cargo test --locked -p arcnix --features native-desktop --bin arcnix apace_child_clips_and_returns_focus -- --ignored --test-threads=1
+```
+
+Open This computer or a saved SSH server. Launch Files and Monitor from the dock, drag the title bars, resize from the lower right and check that overlapping windows rise on click. Files offers read-only navigation in pages of 100 entries. Monitor shows CPU and memory samples while active. Check the Arcnix process tree for zero WebView2 children.
+
+On an SSH session, open pgAdmin and start the PostgreSQL tunnel. Only a running backend creates the child WebView2. Cover it with Files and the application menu, switch sessions, minimize and restore. Repeat across monitors with different DPI. The ignored test requires an interactive Windows desktop with GPU and WebView2. It exercises the child host and clipping using a reserved loopback port. Database login needs a live server.
+
+This preview uses in-memory window positions and the bundled Tide wallpaper. Use the regular desktop for editing profiles, file transfers, Terminal, Code and other apps.
+
 ## Cargo dependencies and licenses
 
 The root `Cargo.toml` declares Rust dependency versions and Git sources in `[workspace.dependencies]` and uses `[patch.crates-io]` to keep transitive dependencies on the same revision. Member crates inherit dependencies with `workspace = true` and select the features and platform conditions they need.
