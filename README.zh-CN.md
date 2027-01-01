@@ -58,7 +58,7 @@
 
 ### 远程代码编辑
 
-![阿牛桌面在代码编辑器中打开 handover.md，保存修改并在分栏中显示 Markdown 预览。](docs/media/remote-editing.gif)
+![阿牛桌面编辑并保存服务器上的 handover.md，然后切换到 Markdown 预览。](docs/media/remote-editing.gif)
 
 ### 服务器监控
 

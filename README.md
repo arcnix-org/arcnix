@@ -58,7 +58,7 @@ Desktop packages are available for **Windows (x64)**, **macOS (Apple Silicon & I
 
 ### Remote code editing
 
-![Arcnix opens handover.md in the code editor and renders the saved changes in a split Markdown preview.](docs/media/remote-editing.gif)
+![Arcnix edits and saves handover.md on the server, then switches to the Markdown preview.](docs/media/remote-editing.gif)
 
 ### Server monitoring
 
