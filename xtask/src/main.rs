@@ -13,6 +13,7 @@ Usage: cargo xtask <task>
   fmt                    Check formatting with the pinned nightly
   clippy                 Lint all workspace targets
   test [--target TRIPLE] Test the workspace
+  test-native            Test the Windows native desktop
   doc                    Check core documentation
   ci                     Run tools and check (portable subset of CI)
   tools                  Test release scripts and editor requests, plus Linux helpers on Linux
@@ -103,6 +104,22 @@ fn task(args: &[&str]) -> Result<()> {
             ],
         )?,
         ["test"] => workspace_tests(None)?,
+        ["test-native"] => {
+            ensure!(cfg!(windows), "test-native requires a Windows host");
+            run(
+                "cargo",
+                &[
+                    "test",
+                    "--locked",
+                    "-p",
+                    "arcnix",
+                    "--bin",
+                    "arcnix",
+                    "--features",
+                    "native-desktop",
+                ],
+            )?;
+        }
         ["test", "--target", target] if !target.starts_with('-') && !target.is_empty() => {
             workspace_tests(Some(target))?
         }

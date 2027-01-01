@@ -16,15 +16,15 @@ Rust + Glory + Sapid 桌面服务器管理工作台。通过 SSH 管理多台服
 
 ```powershell
 cargo run --locked -p arcnix --features native-desktop -- --native-desktop
-cargo test --locked -p arcnix --features native-desktop --bin arcnix native_desktop
+cargo xtask test-native
 cargo test --locked -p arcnix --features native-desktop --bin arcnix apace_child_clips_and_returns_focus -- --ignored --test-threads=1
 ```
 
-打开本机或已保存的 SSH 服务器。从 Dock 启动文件管理和资源监控，拖动标题栏、从右下角调整大小，检查重叠窗口能否点击置顶。文件管理支持只读浏览，每页 100 项。资源监控在活动时显示 CPU 和内存采样。确认 Arcnix 进程树中没有 WebView2 子进程。
+在独立配置中新建、编辑 SSH 服务器，按分组、主机和标签搜索。清空筛选后打开本机或已保存的 SSH 服务器。从 Dock 启动文件管理和资源监控，拖动标题栏、从右下角调整大小，检查重叠窗口能否点击置顶。文件管理支持只读浏览，每页 100 项。检查资源监控中的 CPU、内存、网络速率和磁盘用量，尝试手动刷新。网络速率需要两次采样。确认 Arcnix 进程树中没有 WebView2 子进程。
 
 在 SSH 会话里打开 pgAdmin 并启动 PostgreSQL 隧道。后端就绪后才创建 WebView2 子窗口。用文件管理和应用菜单遮挡它，切换会话，最小化再恢复，在不同 DPI 的显示器间重复验证。忽略测试需要带 GPU 和 WebView2 的交互式 Windows 桌面，使用预留的回环端口检查子窗口宿主和裁剪。数据库登录需另接真实服务器。
 
-预览版使用内置 Tide 壁纸，窗口位置仅保存在内存中。编辑服务器、文件传输、终端、Code 等功能请使用常规桌面。
+预览版使用内置 Tide 壁纸，窗口位置仅保存在内存中。文件传输、终端、Code 等功能请使用常规桌面。
 
 ## Cargo 依赖与许可证
 
