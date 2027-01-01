@@ -445,7 +445,7 @@
                 clearTimeout(submenuClose);
                 branch.querySelector('.file-open-submenu button:not(:disabled)')?.focus();
             }
-        } else if (focus) trigger.focus();
+        } else if (focus) (branch.querySelector(".file-terminal-primary") || trigger).focus();
     }
     document.addEventListener('pointerover', event => {
         const branch = event.target.closest?.('.file-open-branch');
@@ -453,6 +453,8 @@
         clearTimeout(submenuClose);
         const trigger = event.target.closest?.('.file-open-trigger');
         if (trigger && event.pointerType !== 'touch') setFileSubmenu(branch, true);
+        if (event.target.closest?.('.file-terminal-primary') && branch.hasAttribute('data-submenu-open')
+            && !branch.querySelector('.file-open-submenu').contains(document.activeElement)) setFileSubmenu(branch, false);
     }, true);
     document.addEventListener('pointerout', event => {
         const branch = event.target.closest?.('.file-open-branch[data-submenu-open]');
@@ -496,8 +498,11 @@
             const horizontal=palette&&['ArrowLeft','ArrowRight'].includes(event.key);
             if(horizontal||['ArrowDown','ArrowUp','Home','End'].includes(event.key)){
                 const buttons=[...(horizontal ? palette : submenu || menu).querySelectorAll('button:not(:disabled), input[type=range]:not(:disabled)')]
-                    .filter(button => (!button.closest('.file-open-submenu') || submenu) && button.getClientRects().length);
-                const index=buttons.indexOf(event.target.closest('button,input[type=range]'));
+                    .filter(button => !button.matches('.file-terminal-options') && (!button.closest('.file-open-submenu') || submenu) && button.getClientRects().length);
+                // The split row is one stop. Right opens its disclosure, Enter runs the default.
+                const focused = event.target.closest('button,input[type=range]');
+                const index=buttons.indexOf(focused?.matches('.file-terminal-options')
+                    ? branch.querySelector('.file-terminal-primary') : focused);
                 const back=event.key==='ArrowUp'||event.key==='ArrowLeft';
                 const next=event.key==='Home'?0:event.key==='End'?buttons.length-1:(index+(back?-1:1)+buttons.length)%buttons.length;
                 if (branch && !submenu && buttons[next] !== event.target) setFileSubmenu(branch, false);

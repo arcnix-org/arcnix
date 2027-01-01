@@ -162,8 +162,11 @@ def main():
                 expect(menu.get_by_role('button', name='Open folder', exact=True)).to_have_count(0)
                 menu.get_by_role('button', name='Open in', exact=True).hover()
                 expect(menu.locator('.file-open-submenu:visible button')).to_have_text(
-                    ['New tab', 'New window', 'New Terminal tab', 'New Terminal window'])
-                app.open_in(destination)
+                    ['New tab', 'New window'])
+                menu.locator('.file-terminal-options').hover()
+                expect(menu.locator('.file-open-submenu:visible button')).to_have_text(
+                    ['New Terminal tab', 'New Terminal window'])
+                app.action(destination)
                 active = page.locator('.desktop-window.app-terminal.active')
                 expect(active.locator('.terminal-status')).to_have_text('Interactive SSH')
                 active.locator('.glitty textarea').focus()

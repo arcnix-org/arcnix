@@ -1239,15 +1239,6 @@ pub(crate) fn context_menu(ui: Ui) -> impl Widget {
                         }
                         None => None,
                     };
-                    let directory = file.as_deref().and_then(|name| {
-                        state.with(|s| {
-                            find_file(s, name)
-                                .filter(|entry| {
-                                    entry.is_dir && terminal::directory_supported(&entry.path)
-                                })
-                                .map(|entry| entry.path.clone())
-                        })
-                    });
                     fragment((
                         file_open::menu(
                             ui.clone(),
@@ -1262,6 +1253,20 @@ pub(crate) fn context_menu(ui: Ui) -> impl Widget {
                             Ui::close_desktop_menu,
                             false,
                         ),
+                        when(!dock && file.is_some(), {
+                            let ui = ui.clone();
+                            let name = file.clone().unwrap_or_default();
+                            move || {
+                                let name = name.clone();
+                                file_context::app_actions(
+                                    ui.clone(),
+                                    move |s| {
+                                        find_file(s, &name).map(file_context::OpenTarget::entry)
+                                    },
+                                    Ui::close_desktop_menu,
+                                )
+                            }
+                        }),
                         when(
                             !dock && file.is_some() && state.with(|s| s.local_desktop.is_none()),
                             {
@@ -1285,17 +1290,6 @@ pub(crate) fn context_menu(ui: Ui) -> impl Widget {
                                 }
                             },
                         ),
-                        when(directory.is_some(), {
-                            let ui = ui.clone();
-                            move || {
-                                let path = directory.clone();
-                                menu_action(&ui, "在此处打开终端", move |ui| {
-                                    if let Some(path) = &path {
-                                        ui.terminal_here(path.clone());
-                                    }
-                                })
-                            }
-                        }),
                         files_ui::appearance_menu(
                             ui.clone(),
                             {

@@ -590,9 +590,6 @@ impl Ui {
         });
         self.terminal_open(columns, rows, directory, shell, false);
     }
-    pub(crate) fn terminal_here(&self, directory: String) {
-        self.terminal_here_in(directory, false);
-    }
     pub(crate) fn terminal_here_in(&self, directory: String, new_window: bool) {
         if !directory_supported(&directory) {
             return;
