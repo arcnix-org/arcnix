@@ -88,6 +88,7 @@ pub(crate) fn files(ui: Ui, window: u32) -> impl Widget {
 }
 
 fn files_tab_tools(ui: Ui) -> impl Widget {
+    let folder = ui.clone();
     row()
         .class("files-window-tools")
         .fill(file_browser::pathbar(
@@ -97,6 +98,11 @@ fn files_tab_tools(ui: Ui) -> impl Widget {
             row().class("files-path-actions").fill((
                 file_browser::view_controls(ui.clone(), true),
                 pane_actions(ui, true, true),
+                col().class("pane-menu-anchor folder-menu-anchor").fill(
+                    i18n::desktop::icon_action("Current folder actions", Icon::More)
+                        .class("icon-button folder-menu-button")
+                        .on_press(move || file_context::toggle_folder_menu(&folder)),
+                ),
             )),
         ))
 }
@@ -214,6 +220,7 @@ fn pane_actions(ui: Ui, remote: bool, files: bool) -> impl Widget {
         col().class("pane-menu-anchor").fill((
             (if files {
                 i18n::desktop::icon_action("File view options", Icon::More)
+                    .icon(icons::disclosure_icon(true))
             } else {
                 icon_action(
                     if remote {
@@ -229,12 +236,9 @@ fn pane_actions(ui: Ui, remote: bool, files: bool) -> impl Widget {
                 menu.state.revise(|s| {
                     s.host_menu = None;
                     s.group_menu = None;
+                    let toggle_off = s.file_menu == Some(remote) && s.file_context.is_none();
                     s.file_context = None;
-                    s.file_menu = if s.file_menu == Some(remote) {
-                        None
-                    } else {
-                        Some(remote)
-                    }
+                    s.file_menu = if toggle_off { None } else { Some(remote) }
                 })
             }),
             when(!files, move || {

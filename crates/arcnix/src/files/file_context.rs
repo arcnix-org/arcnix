@@ -131,11 +131,32 @@ impl OpenTarget {
         terminal::directory_supported(dir).then(|| dir.to_owned())
     }
 }
+pub(crate) fn folder_target(s: &State) -> bool {
+    s.workspace_page.is_files() && s.file_context.as_ref().is_some_and(|c| c.remote && !c.item)
+}
+
+pub(crate) fn toggle_folder_menu(ui: &Ui) {
+    ui.state.revise(|s| {
+        s.host_menu = None;
+        s.group_menu = None;
+        if s.file_menu == Some(true) && folder_target(s) {
+            s.file_menu = None;
+        } else {
+            // Bind to the directory without disturbing the selection in the list.
+            s.file_context = Some(Target {
+                remote: true,
+                item: false,
+            });
+            s.file_menu = Some(true);
+        }
+    })
+}
+
 fn selected_target(s: &State) -> Option<OpenTarget> {
     if !workspace::ready(s, true) {
         return None;
     }
-    if s.remote_selection.is_empty() {
+    if folder_target(s) || s.remote_selection.is_empty() {
         return Some(OpenTarget::Folder(s.remote_path.clone()));
     }
     single(s, true).as_ref().map(OpenTarget::entry)
@@ -799,13 +820,16 @@ fn view_actions(ui: Ui, remote: bool) -> impl Widget {
     let columns = ui.clone();
     let defaults = ui.clone();
     menu_group((
-        action(
-            &ui,
-            remote,
-            "显示列",
-            |s, _| s.file_pending.is_none(),
-            move || file_columns::open(&columns, remote),
-        ),
+        when(state.map(|s| !s.workspace_page.is_files()), move || {
+            let open = columns.clone();
+            action(
+                &columns,
+                remote,
+                "显示列",
+                |s, _| s.file_pending.is_none(),
+                move || file_columns::open(&open, remote),
+            )
+        }),
         when(state.map(|s| !s.workspace_page.is_files()), move || {
             let open = defaults.clone();
             action(
@@ -863,6 +887,8 @@ pub(crate) fn menu(ui: Ui, remote: bool, files: bool) -> impl Widget {
             state.map(move |s| {
                 if files && s.file_context.is_none() {
                     "File view options"
+                } else if files && folder_target(s) {
+                    "Current folder actions"
                 } else if remote {
                     "远程文件操作"
                 } else {

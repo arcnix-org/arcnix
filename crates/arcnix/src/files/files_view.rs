@@ -171,7 +171,7 @@ pub(crate) fn options(ui: Ui) -> impl Widget {
     let direction = ui.clone();
     let reset = ui;
     fragment((
-        col().class("file-menu-group").fill(
+        col().class("file-menu-group file-layout-fallback").fill(
             [(false, "详细列表"), (true, "平铺图标")]
                 .into_iter()
                 .map(move |(grid, label)| {

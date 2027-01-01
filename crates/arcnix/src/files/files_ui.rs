@@ -438,7 +438,7 @@ pub(crate) fn item_target(s: &State) -> Option<(String, bool)> {
     if !editable(s) || !s.workspace_page.is_files() || !s.remote_ready {
         return None;
     }
-    let (path, directory) = if s.remote_selection.is_empty() {
+    let (path, directory) = if file_context::folder_target(s) || s.remote_selection.is_empty() {
         (s.remote_path.clone(), true)
     } else {
         if s.remote_selection.len() != 1 {

@@ -1,4 +1,5 @@
 """Exercise the shared two-row launcher on an isolated SSH desktop."""
+import re
 import time
 from desktop_fixture import Desktop, Peer, ROOT, expect
 
@@ -55,6 +56,39 @@ def main():
                             group.firstElementChild.getBoundingClientRect().top-rect.top-1];
                 })""")
             assert gaps and all(abs(a-4)<0.2 and abs(b-4)<0.2 for a,b in gaps), gaps
+            labels = menu.get_by_role('button').all_text_contents()
+            expect(menu.get_by_role('button', name='Visible columns')).to_have_count(0)
+            page.keyboard.press('Escape')
+            current = files.get_by_role('button', name='Current folder actions', exact=True)
+            view = files.get_by_role('button', name='File view options', exact=True)
+            app.file('readme.txt').click()
+            current.click()
+            expect(menu.get_by_role('button')).to_have_text(labels)
+            expect(menu.get_by_role('button', name='Open with')).to_have_count(0)
+            expect(app.file('readme.txt').locator('..')).to_have_class(re.compile('row-selected'))
+            page.keyboard.press('Escape')
+            expect(current).to_be_focused()
+            expect(app.file('readme.txt').locator('..')).to_have_class(re.compile('row-selected'))
+            view.click()
+            settings = files.locator('.file-actions-menu')
+            expect(settings.get_by_role('button', name='Visible columns')).to_be_visible()
+            expect(settings.get_by_role('button', name='Icon grid')).to_have_count(0)
+            page.keyboard.press('Escape')
+            original = files.evaluate('el => el.style.width')
+            files.evaluate("el => el.style.setProperty('width', '560px', 'important')")
+            try:
+                expect(files.locator('.view-switch')).to_be_hidden()
+                view.click()
+                expect(settings.get_by_role('button', name='Icon grid', exact=True)).to_be_visible()
+                expect(settings.get_by_role('button', name='Detailed list', exact=True)).to_be_visible()
+                files.screenshot(path=out / 'compact.png')
+                page.keyboard.press('Escape')
+            finally:
+                files.evaluate('(el, width) => el.style.width = width', original)
+            app.file('project folder').click()
+            current.click()
+            expect(menu.get_by_role('button')).to_have_text(labels)
+            files.screenshot(path=out / 'actions.png')
             app.action('Code Editor here')
             expect(editor.locator('.explorer-root')).to_have_text('/')
             expect(editor.locator('.explorer-tree')).to_contain_text('readme.txt')

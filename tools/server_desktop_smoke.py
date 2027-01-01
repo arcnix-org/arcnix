@@ -89,7 +89,10 @@ def main():
             expect(office.locator('.viewer-placeholder')).to_contain_text(
                 'Open a DOCX, XLSX or PPTX file to read it.'
             )
-            expect(office.get_by_role('button', name='Open Office document')).to_be_enabled()
+            open_document = office.get_by_role('button', name='Open Office document', exact=True)
+            expect(open_document).to_have_count(2)
+            for button in open_document.all():
+                expect(button).to_be_enabled()
             office.locator('.window-close').click()
 
             def fullscreen():
@@ -237,13 +240,13 @@ def main():
                 assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
                 app.screenshot(f'files-compact-{size["width"]}.png')
                 if size['width'] == 900:
-                    menu = page.locator('.file-actions-menu')
-                    actions.click()
-                    menu.get_by_role('button', name='Icon grid', exact=True).click()
-                    expect(page.locator('.files-pane.icons-view')).to_be_visible()
-                    actions.click()
-                    menu.get_by_role('button', name='Detailed list', exact=True).click()
-                    expect(page.locator('.files-pane.details-view')).to_be_visible()
+                    for label, mode in [('Icon grid', 'icons-view'), ('Detailed list', 'details-view')]:
+                        switch = tab_tools.locator('.view-switch')
+                        if not switch.is_visible():
+                            actions.click()
+                            switch = page.locator('.file-actions-menu')
+                        switch.get_by_role('button', name=label, exact=True).click()
+                        expect(page.locator('.files-pane.' + mode)).to_be_visible()
             page.set_viewport_size(dict(width=1440,height=980))
             checks.append('Files fits rounded tabs between the sidebar toggle and window actions, with navigation tools below at both widths')
             app.file('work').dblclick()
@@ -268,9 +271,9 @@ def main():
             contents.press('Control+s')
             eventually(lambda: (peer.root / 'work' / 'renamed.txt').read_text() == 'Edited from desktop Files\n')
             page.locator('.desktop-window.active .window-close').click()
-            launch('Files')
+            expect(page.locator('.desktop-window.app-files.active')).to_be_visible()
             tab_tools.get_by_role('button', name='Icon grid', exact=True).click()
-            page.locator('.files-pane .file-list-container').click(button='right', position={'x': 2, 'y': 2})
+            tab_tools.get_by_role('button', name='Current folder actions', exact=True).click()
             app.action('New folder')
             field = page.locator('.files-pane .file-inline-name')
             expect(field).to_be_focused()

@@ -115,8 +115,7 @@ def main():
             expect(crumb).to_have_attribute('aria-label', '/home/arcnix/Desktop')
 
             for view, pane_class in [('Icon grid', 'icons-view'), ('Detailed list', 'details-view')]:
-                files.get_by_role('button', name='File view options', exact=True).click()
-                page.locator('.file-actions-menu').get_by_role('button', name=view, exact=True).click()
+                files.locator('.view-switch').get_by_role('button', name=view, exact=True).click()
                 row = files.locator(f'.files-pane.{pane_class} .file-row').filter(has_text='notes-today.txt')
                 expect(row.locator('.file-label')).to_have_css('font-size', '14px')
                 if pane_class == 'icons-view':

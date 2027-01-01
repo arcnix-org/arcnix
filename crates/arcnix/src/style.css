@@ -2525,7 +2525,15 @@ input.sapid-text-field:disabled { color: var(--muted); cursor: default; }
 }
 .files-pane:has(.files-search-field) .file-expander { visibility: hidden; }
 .files-path-actions { display: flex; align-items: center; flex: none; gap: 2px; }
-.files-path-actions .view-switch { margin: 0 2px; }
+.files-path-actions .view-switch { margin:0; }
+.files-path-actions .view-switch + .pane-menu-anchor .icon-button {
+  width:22px !important; min-width:22px !important; padding-inline:3px !important;
+}
+.files-path-actions .folder-menu-anchor { margin-inline-start:3px; padding-inline-start:5px; border-inline-start:1px solid var(--line); }
+.file-actions-menu:not([data-compact-layout]) > .file-layout-fallback { display:none !important; }
+.file-actions-menu:not([data-compact-layout]) > .file-layout-fallback + .file-view-sizes {
+  border-block-start:0; padding-block-start:0; margin-block-start:0;
+}
 .files-pane .file-header { height: 29px; }
 .files-pane .file-header button { height: 27px !important; }
 .files-pane .file-information { flex-direction: row !important; align-items: center; gap: 12px; padding: 5px 10px; }
