@@ -6,7 +6,8 @@ use super::*;
 
 #[derive(Clone, Default)]
 pub(crate) struct Tree {
-    root: String,
+    pub(crate) root: String,
+    pane: Pane,
     shell_opened: bool,
     mutation: Option<Mutation>,
     branches: BTreeMap<String, Vec<FileEntry>>,
@@ -63,6 +64,18 @@ impl Tree {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Pane {
+    #[default]
+    Explorer,
+    Search,
+    Git,
+}
+
+pub(super) fn workspace(s: &State) -> &str {
+    &tree(s).root
+}
+
 fn tree(s: &State) -> &Tree {
     &s.desktop_editor.explorer
 }
@@ -72,8 +85,16 @@ fn read(ui: &Ui, path: String, root: bool) {
         path: path.clone(),
     });
     ui.state.revise(|s| {
+        if root && tree(s).root != path {
+            if s.desktop_editor.search.applying() {
+                return;
+            }
+            s.desktop_editor.search.reset();
+            s.desktop_editor.scm.reset();
+        }
         let t = &mut s.desktop_editor.explorer;
         if root {
+            t.pane = Pane::Explorer;
             if t.root != path {
                 t.shell_opened = false;
             }
@@ -155,30 +176,68 @@ pub(super) fn rail(ui: Ui) -> impl Widget {
     let new = ui.clone();
     let folder = ui.clone();
     let shell = ui.clone();
+    let git = ui.clone();
     col().class("editor-rail").fill((
         sapid::button()
             .class("icon-button explorer-toggle")
             .name(bind("Toggle sidebar"))
-            .pressed(state.map(|s| !tree(s).hidden && !tree(s).search))
+            .pressed(
+                state.map(|s| !tree(s).hidden && tree(s).pane == Pane::Explorer && !tree(s).search),
+            )
             .fill(icons::glyph(Icon::Folder))
             .on_press(move || {
                 state.revise(|s| {
+                    source_control::close_diff(s);
                     let t = &mut s.desktop_editor.explorer;
-                    t.hidden = !t.hidden && !t.search;
+                    t.hidden = t.pane == Pane::Explorer && !t.hidden && !t.search;
+                    t.pane = Pane::Explorer;
                     t.search = false;
                     t.query.clear();
                 })
             }),
         sapid::button()
-            .class("icon-button explorer-search")
-            .name(bind("Search by filename"))
-            .pressed(state.map(|s| tree(s).search && !tree(s).hidden))
+            .class("icon-button editor-search-workspace")
+            .name(bind("Search workspace"))
+            .pressed(state.map(|s| tree(s).pane == Pane::Search && !tree(s).hidden))
             .fill(icons::glyph(Icon::Search))
             .on_press(move || {
                 state.revise(|s| {
+                    source_control::close_diff(s);
+                    let t = &mut s.desktop_editor.explorer;
+                    t.hidden = t.pane == Pane::Search && !t.hidden;
+                    t.pane = Pane::Search;
+                })
+            }),
+        sapid::button()
+            .class("icon-button editor-scm-toggle")
+            .name(bind("Source control"))
+            .pressed(state.map(|s| tree(s).pane == Pane::Git && !tree(s).hidden))
+            .fill(icons::glyph(Icon::Branch))
+            .on_press(move || {
+                let open = state.revise(|s| {
+                    let t = &mut s.desktop_editor.explorer;
+                    t.hidden = t.pane == Pane::Git && !t.hidden;
+                    t.pane = Pane::Git;
+                    !t.hidden
+                });
+                if open {
+                    source_control::activate(&git);
+                }
+            }),
+        sapid::button()
+            .class("icon-button explorer-search")
+            .name(bind("Search by filename"))
+            .pressed(
+                state.map(|s| tree(s).pane == Pane::Explorer && tree(s).search && !tree(s).hidden),
+            )
+            .fill(icons::glyph(Icon::Filter))
+            .on_press(move || {
+                state.revise(|s| {
+                    source_control::close_diff(s);
                     let t = &mut s.desktop_editor.explorer;
                     t.hidden = false;
-                    t.search = !t.search;
+                    t.search = t.pane != Pane::Explorer || !t.search;
+                    t.pane = Pane::Explorer;
                     t.query.clear();
                 })
             }),
@@ -204,12 +263,29 @@ pub(super) fn rail(ui: Ui) -> impl Widget {
 
 pub(super) fn sidebar(ui: Ui, window: u32) -> impl Widget {
     let state = ui.state;
+    let find = ui.clone();
+    let git = ui.clone();
+    fragment((
+        when(
+            state.map(|s| tree(s).pane == Pane::Search && !tree(s).hidden),
+            move || search::sidebar(find.clone()),
+        ),
+        when(
+            state.map(|s| tree(s).pane == Pane::Git && !tree(s).hidden),
+            move || source_control::pane(git.clone()),
+        ),
+        explorer_sidebar(ui, window),
+    ))
+}
+
+fn explorer_sidebar(ui: Ui, window: u32) -> impl Widget {
+    let state = ui.state;
     let up = ui.clone();
     let refresh = ui.clone();
     let rows = state.map(|s| tree(s).rows()).with_partial_eq();
     col()
         .class(state.map(|s| {
-            if tree(s).hidden {
+            if tree(s).hidden || tree(s).pane != Pane::Explorer {
                 "editor-explorer hidden"
             } else {
                 "editor-explorer"

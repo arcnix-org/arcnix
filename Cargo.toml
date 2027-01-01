@@ -14,6 +14,8 @@ homepage = "https://arcnix.org"
 [workspace.dependencies]
 glitty-core = { git = "https://github.com/taidge/glitty", branch = "main", default-features = false }
 devet-editor = { git = "https://github.com/taidge/devet", branch = "main" }
+devet-pattern = { git = "https://github.com/taidge/devet", branch = "main" }
+devet-git = { git = "https://github.com/taidge/devet", branch = "main" }
 devet-explorer = { git = "https://github.com/taidge/devet", branch = "main" }
 anyhow = "1"
 arcnix-core = { version = "0.9.0", path = "crates/arcnix-core" }

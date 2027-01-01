@@ -13,6 +13,8 @@ use arcnix_core::software::software_capabilities::{
 };
 
 pub enum Action {
+    EditorSearch(Box<crate::code_editor::search::Request>),
+    Git(Box<crate::code_editor::source_control::Request>),
     Discover,
     Clock,
     DeviceInfo,
@@ -157,6 +159,8 @@ pub enum Action {
     ScheduleCalendar(String),
 }
 pub enum Reply {
+    EditorSearch(crate::code_editor::search::Outcome),
+    Git(crate::code_editor::source_control::Report),
     Applications(server_apps::Applications),
     Clock(server_apps::ClockSample),
     DeviceInfo(arcnix_core::desktop::device_info::DeviceInfo),
@@ -286,6 +290,9 @@ pub fn handle(
     Ok(match action {
         // The worker runs these itself: they need the connection details.
         Action::Firewall { .. } => anyhow::bail!("Connect a server first"),
+        Action::Git(request) => Reply::Git(crate::code_editor::source_control::remote(
+            session, *request, active,
+        )?),
         Action::SystemPower(action) => {
             session.system_power(action)?;
             Reply::Operated
@@ -298,6 +305,9 @@ pub fn handle(
         Action::Disks => Reply::Disks(session.read_disk_inventory()?),
         Action::NetworkSettings => {
             Reply::NetworkSettings(session.host_os()?, session.read_network_inventory()?)
+        }
+        Action::EditorSearch(request) => {
+            Reply::EditorSearch(crate::code_editor::search::run(session, *request, active)?)
         }
         Action::Processes => Reply::Processes(session.read_process_inventory()?),
         Action::ShellHistory(cancel) => Reply::ShellHistory(

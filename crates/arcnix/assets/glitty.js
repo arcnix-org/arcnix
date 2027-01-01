@@ -1,5 +1,5 @@
 // Glitty owns parsing, protocol replies and scrollback.
-function glittyView(wrapper, options, scroll) {
+function glittyView(wrapper, options, scroll, control) {
     const root = document.createElement('div');
     root.className = 'glitty';
     const rows = document.createElement('div');
@@ -7,6 +7,10 @@ function glittyView(wrapper, options, scroll) {
     rows.setAttribute('role', 'log');
     const cursor = document.createElement('div');
     cursor.className = 'glitty-cursor';
+    const hint = document.createElement('span');
+    hint.className = 'glitty-suggestion';
+    hint.setAttribute('aria-hidden','true');
+    hint.hidden = true;
     const composition = document.createElement('span');
     composition.className = 'composition-view';
     composition.hidden = true;
@@ -21,7 +25,7 @@ function glittyView(wrapper, options, scroll) {
     track.className = 'glitty-track';
     const spacer = document.createElement('div');
     track.appendChild(spacer);
-    root.append(rows, cursor, meter, textarea, track, composition);
+    root.append(rows, cursor, meter, textarea, track, composition, hint);
     wrapper.appendChild(root);
 
     let cols = 80, height = 24, cw = 8, ch = 16;
@@ -36,6 +40,8 @@ function glittyView(wrapper, options, scroll) {
     function placeCursor() {
         const [x, y] = frame.cursor || [0,0];
         cursor.hidden = !frame.cursor;
+        hint.style.left = x*cw+'px';
+        hint.style.top = y*ch+'px';
         cursor.dataset.style = options.cursorStyle;
         cursor.classList.toggle('blinking', options.cursorBlink);
         composition.style.left = cursor.style.left = textarea.style.left = x*cw+'px';
@@ -62,6 +68,8 @@ function glittyView(wrapper, options, scroll) {
     function draw(next) {
         if (selection && next.lines.length) clearSelection();
         frame = next;
+        hint.textContent = options.suggestions && frame.cursor && !frame.alternate && !frame.offset ? frame.suggestion || '' : '';
+        hint.hidden = !hint.textContent || !composition.hidden;
         while (rows.childElementCount < frame.rows) rows.appendChild(document.createElement('div'));
         while (rows.childElementCount > frame.rows) rows.lastChild.remove();
         for (const [y, runs] of frame.lines) {
@@ -118,6 +126,7 @@ function glittyView(wrapper, options, scroll) {
     document.addEventListener('selectionchange', () => selectionChanged?.(), {signal});
     function input(value) {
         if (!options.disableStdin && value) {
+            hint.hidden = true;
             if (selected() && !value.startsWith('\x1b[')) clearSelection();
             if (frame.offset) scroll(0);
             send(value);
@@ -138,6 +147,7 @@ function glittyView(wrapper, options, scroll) {
         textarea.value = '';
     });
     textarea.addEventListener('compositionupdate', event => {
+        hint.hidden = true;
         composition.textContent = event.data;
         composition.hidden = !event.data;
     });
@@ -161,6 +171,22 @@ function glittyView(wrapper, options, scroll) {
             event.getModifierState('AltGraph') || event.metaKey) return;
         const k = event.key, mod = 1 + event.shiftKey + 2*event.altKey + 4*event.ctrlKey;
         let value;
+        if (mod===1 && k==='ArrowRight' && !options.disableStdin && options.suggestions &&
+            !hint.hidden && hint.textContent && !selected() && hint.getClientRects().length &&
+            hint.getBoundingClientRect().right <= root.getBoundingClientRect().right - 12) {
+            event.preventDefault();
+            hint.hidden = true;
+            control({kind:'accept_suggestion', revision:frame.revision, suffix:hint.textContent});
+            return;
+        }
+        if (mod===1 && k==='Enter' && !options.disableStdin) {
+            event.preventDefault();
+            hint.hidden = true;
+            if (selected()) clearSelection();
+            if (frame.offset) scroll(0);
+            control({kind:'submit'});
+            return;
+        }
         if (event.shiftKey && (k==='PageUp' || k==='PageDown')) {
             event.preventDefault();
             scroll((k==='PageUp'?1:-1)*height);
@@ -213,6 +239,7 @@ function glittyView(wrapper, options, scroll) {
         get buffer() { return {active:{cursorX:frame.cursor?.[0]||0,cursorY:frame.cursor?.[1]||0}}; },
         options: new Proxy(options, {set(obj, name, value) {
             obj[name] = value;
+            if (name==='suggestions' && !value) { hint.hidden=true; hint.textContent=''; }
             if (name==='theme') {
                 root.style.setProperty('--selection',value.selectionBackground);
                 root.style.setProperty('--selection-text',value.selectionForeground);

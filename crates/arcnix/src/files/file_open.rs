@@ -39,7 +39,7 @@ fn label(app: FileApp) -> &'static str {
 
 fn icon(app: FileApp) -> Icon {
     match app {
-        FileApp::Code => Icon::Edit,
+        FileApp::Code => Icon::Code,
         FileApp::Player => Icon::Play,
         FileApp::ImageViewer => Icon::Image,
         FileApp::PdfReader => Icon::File,

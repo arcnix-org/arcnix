@@ -99,6 +99,8 @@ pub struct TerminalAppearance {
     pub font_family: TerminalFont,
     pub cursor_style: CursorStyle,
     pub cursor_blink: bool,
+    #[serde(skip_serializing_if = "enabled")]
+    pub suggestions: bool,
 }
 
 fn system_theme(theme: &Theme) -> bool {
@@ -164,6 +166,41 @@ impl Default for TerminalAppearance {
             font_family: TerminalFont::Automatic,
             cursor_style: CursorStyle::Block,
             cursor_blink: true,
+            suggestions: true,
+        }
+    }
+}
+
+fn enabled(value: &bool) -> bool {
+    *value
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditorTheme {
+    #[default]
+    Desktop,
+    Paper,
+    Midnight,
+    Forest,
+    Solarized,
+    Contrast,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabWidth {
+    Two,
+    #[default]
+    Four,
+    Eight,
+}
+impl TabWidth {
+    pub fn columns(self) -> u8 {
+        match self {
+            Self::Two => 2,
+            Self::Four => 4,
+            Self::Eight => 8,
         }
     }
 }
@@ -171,6 +208,17 @@ impl Default for TerminalAppearance {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EditorSettings {
+    #[serde(skip_serializing_if = "is_default")]
+    pub theme: EditorTheme,
+    pub font_family: TerminalFont,
+    #[serde(skip_serializing_if = "is_default")]
+    pub tab_width: TabWidth,
+    #[serde(skip_serializing_if = "enabled")]
+    pub auto_indent: bool,
+    #[serde(skip_serializing_if = "enabled")]
+    pub active_line: bool,
+    #[serde(skip_serializing_if = "enabled")]
+    pub breadcrumbs: bool,
     pub font_size: u8,
     pub line_numbers: bool,
 }
@@ -180,6 +228,12 @@ impl Default for EditorSettings {
         Self {
             font_size: 13,
             line_numbers: true,
+            theme: EditorTheme::default(),
+            font_family: TerminalFont::Automatic,
+            tab_width: TabWidth::default(),
+            auto_indent: true,
+            active_line: true,
+            breadcrumbs: true,
         }
     }
 }

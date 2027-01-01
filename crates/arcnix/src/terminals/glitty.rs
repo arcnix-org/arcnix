@@ -12,6 +12,7 @@ use super::terminal_worker::InputPort;
 pub struct Grid(Arc<Mutex<Screen>>);
 struct Screen {
     model: TerminalModel,
+    suggestions: Option<glitty_core::suggestions::History>,
     colors: Option<super::terminal_colors::Colors>,
     dirty: bool,
     previous: Vec<Vec<glitty_core::Span>>,
@@ -34,9 +35,48 @@ impl Grid {
         Self(Arc::new(Mutex::new(Screen {
             model,
             colors: None,
+            suggestions: None,
             dirty: false,
             previous: vec![],
         })))
+    }
+
+    pub fn suggestions(&self, enabled: bool) {
+        let mut s = self.0.lock().unwrap();
+        if enabled != s.suggestions.is_some() {
+            s.suggestions = enabled.then(Default::default);
+        }
+    }
+
+    // Only a physical Enter at a visibly echoed prompt may populate history.
+    // Holding the model lock prevents a worker echo from changing the row.
+    pub fn submit(&self, port: &InputPort) -> bool {
+        let mut s = self.0.lock().unwrap();
+        if !port.write(b"\r") {
+            return false;
+        }
+        let Screen {
+            model, suggestions, ..
+        } = &mut *s;
+        if let Some(history) = suggestions {
+            model.remember_command(history);
+        }
+        true
+    }
+
+    pub fn accept(&self, port: &InputPort, revision: u64, suffix: &str) -> bool {
+        let s = self.0.lock().unwrap();
+        let Some(history) = s.suggestions.as_ref() else {
+            return true;
+        };
+        let Some(proposal) = s.model.command_suggestion(history) else {
+            return true;
+        };
+        // An obsolete proposal is acknowledged without writing any bytes.
+        if proposal != suffix || s.model.snapshot_frame().revision != revision {
+            return true;
+        }
+        port.write(proposal.as_bytes())
     }
 
     pub fn advance(
@@ -160,7 +200,11 @@ impl Grid {
                 .collect();
             lines.push((i, runs));
         }
-        let packet = json!({"cols":f.cols,"rows":f.lines.len(),"history":f.top-f.base+f.scrollback,
+        let suggestion = s
+            .suggestions
+            .as_ref()
+            .and_then(|h| s.model.command_suggestion(h));
+        let packet = json!({"revision":f.revision, "suggestion":suggestion,"cols":f.cols,"rows":f.lines.len(),"history":f.top-f.base+f.scrollback,
             "offset":f.scrollback,"cursor":f.cursor.map(|(y,x)|(x,y)),"alternate":f.alternate,
             "app_cursor":modes.application_cursor,"bracketed":modes.bracketed_paste,
             "mouse":modes.mouse,"sgr_mouse":modes.sgr_mouse,"drag":modes.drag,"motion":modes.motion,

@@ -9,6 +9,10 @@ use crate::*;
 #[path = "explorer.rs"]
 pub(crate) mod explorer;
 pub(crate) use explorer::enter;
+#[path = "search.rs"]
+pub(crate) mod search;
+#[path = "source_control.rs"]
+pub(crate) mod source_control;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Surface {
@@ -48,6 +52,8 @@ pub(crate) struct Tabs {
     hide_status: bool,
     pub(crate) panel: bool,
     pub(crate) explorer: explorer::Tree,
+    pub(crate) search: search::WorkspaceSearch,
+    pub(crate) scm: source_control::Scm,
 }
 
 impl Tabs {
@@ -70,6 +76,7 @@ impl Tabs {
     }
 
     pub(crate) fn select(&mut self, id: u64) {
+        self.scm.close_diff();
         self.groups.select(id);
         if self.documents.contains_key(&id) {
             self.active = Some(id);
@@ -244,6 +251,7 @@ fn open_path(ui: &Ui, path: &str, preview: bool) {
     }
 
     let (id, created) = ui.state.revise(|s| {
+        source_control::close_diff(s);
         let epoch = s.epoch;
         let tabs = &mut s.desktop_editor;
         if let Some((&id, editor)) = tabs
@@ -414,7 +422,8 @@ fn prune_empty(s: &mut State) {
 }
 
 pub(crate) fn disconnect(s: &mut SessionMut<'_>) {
-    if explorer::mutating(s.desktop_editor)
+    if s.desktop_editor.search.applying()
+        || explorer::mutating(s.desktop_editor)
         || s.desktop_editor
             .documents
             .values()
@@ -606,6 +615,7 @@ pub(crate) fn event(
         let directory = (current && saved && success)
             .then(|| desktop_file_picker::parent(&editor.path))
             .flatten();
+        search::reveal(s);
         if surface == Surface::Transfer && s.dialog != Some(Dialog::TextEditor) {
             s.remote_editor = None;
         } else if let Some(retry) = retry
@@ -816,14 +826,15 @@ fn body(ui: Ui, surface: Surface) -> impl Widget {
                             .unwrap_or_default()
                     }))
                     .enabled(state.map(move |s| {
-                        surface
-                            .editor(s)
-                            .is_some_and(|e| e.editable() && e.pending.is_none())
+                        !s.desktop_editor.search.applying()
+                            && surface
+                                .editor(s)
+                                .is_some_and(|e| e.editable() && e.pending.is_none())
                     }))
                     .on(value_changed, move |event| {
                         if let Event::ValueChanged { value, .. } = event {
                             state.revise(|s| {
-                                if s.demo_read_only() {
+                                if s.demo_read_only() || s.desktop_editor.search.applying() {
                                     return;
                                 }
                                 if let Some(editor) = surface
@@ -856,6 +867,9 @@ fn body(ui: Ui, surface: Surface) -> impl Widget {
                                     serde_json::from_str::<(String, String, usize, u64)>(&value)
                             {
                                 state.revise(|s| {
+                                    if s.desktop_editor.search.applying() {
+                                        return;
+                                    }
                                     let read_only = s.demo_read_only();
                                     if let Some(e) = surface.editor_mut(s).filter(|e| {
                                         e.editable() && !e.preview && e.pending.is_none()
@@ -1320,7 +1334,9 @@ pub(crate) fn page(ui: Ui, window: u32) -> impl Widget {
             .class("editor-preferences hidden")
             .content(state.map(|s| {
                 let p = &server_apps_ui::current(s).app_settings;
-                serde_json::json!([p.editor.font_size, p.editor.line_numbers]).to_string()
+                let e=p.editor;
+                serde_json::json!({"size":e.font_size,"numbers":e.line_numbers,"family":e.font_family.css(),
+                    "theme":e.theme,"width":e.tab_width.columns(),"autoIndent":e.auto_indent,"activeLine":e.active_line,"breadcrumbs":e.breadcrumbs}).to_string()
             })),
         text()
             .class("editor-window-id hidden")
@@ -1371,6 +1387,7 @@ pub(crate) fn page(ui: Ui, window: u32) -> impl Widget {
             }))
             .key(|id| *id)
             .children(move |item| body(doc_ui.clone(), Surface::Desktop(item.value.get()))),
+            source_control::diff(ui.clone(),window),
             terminal::editor_panel(ui, window),
         )),
     ))

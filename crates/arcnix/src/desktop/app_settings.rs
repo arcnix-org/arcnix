@@ -1,5 +1,6 @@
 use arcnix_core::desktop::server_apps::{
-    CursorStyle, DesktopAppSettings, NewTabPosition, TerminalFont, TerminalPalette,
+    CursorStyle, DesktopAppSettings, EditorTheme, NewTabPosition, TabWidth, TerminalFont,
+    TerminalPalette,
 };
 
 use crate::*;
@@ -127,6 +128,32 @@ pub(crate) fn drawer(ui: &Ui, page: WorkspacePage) -> impl Widget + use<> {
             fragment((
                 choice(
                     ui,
+                    "Editor theme",
+                    vec![
+                        (EditorTheme::Desktop, "Follow desktop"),
+                        (EditorTheme::Paper, "Paper"),
+                        (EditorTheme::Midnight, "Midnight"),
+                        (EditorTheme::Forest, "Forest"),
+                        (EditorTheme::Solarized, "Solarized"),
+                        (EditorTheme::Contrast, "High contrast"),
+                    ],
+                    |p| p.editor.theme,
+                    |p, v| p.editor.theme = v,
+                ),
+                choice(
+                    ui,
+                    "Font family",
+                    vec![
+                        (TerminalFont::Automatic, "Default"),
+                        (TerminalFont::System, "System monospace"),
+                        (TerminalFont::Consolas, "Consolas"),
+                        (TerminalFont::Menlo, "Menlo"),
+                    ],
+                    |p| p.editor.font_family,
+                    |p, v| p.editor.font_family = v,
+                ),
+                choice(
+                    ui,
                     "Font size",
                     font_sizes(),
                     |p| p.editor.font_size,
@@ -138,6 +165,38 @@ pub(crate) fn drawer(ui: &Ui, page: WorkspacePage) -> impl Widget + use<> {
                     on_off(),
                     |p| p.editor.line_numbers,
                     |p, v| p.editor.line_numbers = v,
+                ),
+                choice(
+                    ui,
+                    "Tab width",
+                    vec![
+                        (TabWidth::Two, "2"),
+                        (TabWidth::Four, "4"),
+                        (TabWidth::Eight, "8"),
+                    ],
+                    |p| p.editor.tab_width,
+                    |p, v| p.editor.tab_width = v,
+                ),
+                choice(
+                    ui,
+                    "Automatic indentation",
+                    on_off(),
+                    |p| p.editor.auto_indent,
+                    |p, v| p.editor.auto_indent = v,
+                ),
+                choice(
+                    ui,
+                    "Highlight current line",
+                    on_off(),
+                    |p| p.editor.active_line,
+                    |p, v| p.editor.active_line = v,
+                ),
+                choice(
+                    ui,
+                    "Breadcrumbs",
+                    on_off(),
+                    |p| p.editor.breadcrumbs,
+                    |p, v| p.editor.breadcrumbs = v,
                 ),
             )),
         ),
@@ -168,6 +227,16 @@ pub(crate) fn drawer(ui: &Ui, page: WorkspacePage) -> impl Widget + use<> {
             "Close terminal settings",
             fragment((
                 default_terminal_profile(ui),
+                choice(
+                    ui,
+                    "Command suggestions",
+                    on_off(),
+                    |p| p.terminal.suggestions,
+                    |p, v| p.terminal.suggestions = v,
+                ),
+                text().class("subtle").content(i18n::desktop::bind(
+                    "Press → to accept a suggestion. History stays in this tab until it closes.",
+                )),
                 choice(
                     ui,
                     "Color scheme",
@@ -243,6 +312,11 @@ pub(crate) fn drawer(ui: &Ui, page: WorkspacePage) -> impl Widget + use<> {
     let close = ui.clone();
     let restore = match page.base() {
         WorkspacePage::Files(_) => Some(settings::restore_files_defaults(ui)),
+        WorkspacePage::Editor => Some(settings::restore_desktop_defaults(
+            ui,
+            "Restore editor defaults",
+            |prefs| prefs.app_settings.editor = Default::default(),
+        )),
         WorkspacePage::Terminal => Some(settings::restore_desktop_defaults(
             ui,
             "Restore terminal defaults",

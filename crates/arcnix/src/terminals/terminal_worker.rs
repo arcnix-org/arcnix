@@ -771,6 +771,31 @@ mod tests {
     }
 
     #[test]
+    fn suggestion_requires_live_frame_and_is_forgotten_when_disabled() -> anyhow::Result<()> {
+        let grid = Grid::new(80, 4);
+        let port = InputPort::for_test();
+        grid.suggestions(true);
+        grid.advance(b"$ echo my-project", None, false, Instant::now(), &port)?;
+        assert!(grid.submit(&port));
+        grid.advance(b"\r\n$ echo my", None, false, Instant::now(), &port)?;
+        let packet: serde_json::Value = serde_json::from_str(&grid.take().unwrap())?;
+        let revision = packet["revision"].as_u64().unwrap();
+        assert_eq!(packet["suggestion"], "-project");
+        assert!(grid.accept(&port, revision + 1, "-project"));
+        assert!(grid.accept(&port, revision, "fake"));
+        assert!(grid.accept(&port, revision, "-project"));
+        let mut pty = FakePty::default();
+        port.flush(&mut pty, &mut None, &mut 0)?;
+        assert_eq!(pty.received, b"\r-project");
+        grid.suggestions(false);
+        grid.suggestions(true);
+        grid.advance(b"-", None, false, Instant::now(), &port)?;
+        let packet: serde_json::Value = serde_json::from_str(&grid.take().unwrap())?;
+        assert!(packet["suggestion"].is_null());
+        Ok(())
+    }
+
+    #[test]
     fn grid_answers_without_a_page_and_disables_osc52() -> anyhow::Result<()> {
         let grid = Grid::new(80, 24);
         let port = InputPort::for_test();

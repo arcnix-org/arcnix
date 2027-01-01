@@ -125,6 +125,8 @@ dependencies = [
  "block2",
  "devet-editor",
  "devet-explorer",
+ "devet-git",
+ "devet-pattern",
  "directories",
  "dispatch2",
  "dunce",
@@ -1008,7 +1010,7 @@ dependencies = [
 [[package]]
 name = "devet-editor"
 version = "0.1.0"
-source = "git+https://github.com/taidge/devet?branch=main#589e25fe832c2129c39baa97b879791f18bf1048"
+source = "git+https://github.com/taidge/devet?branch=main#0b151ec0afc7e30bbed85b9d0bb66d6ca74740d7"
 dependencies = [
  "devet-search-document",
  "regex",
@@ -1020,12 +1022,30 @@ dependencies = [
 [[package]]
 name = "devet-explorer"
 version = "0.1.0"
-source = "git+https://github.com/taidge/devet?branch=main#589e25fe832c2129c39baa97b879791f18bf1048"
+source = "git+https://github.com/taidge/devet?branch=main#0b151ec0afc7e30bbed85b9d0bb66d6ca74740d7"
+
+[[package]]
+name = "devet-git"
+version = "0.1.0"
+source = "git+https://github.com/taidge/devet?branch=main#0b151ec0afc7e30bbed85b9d0bb66d6ca74740d7"
+dependencies = [
+ "dunce",
+ "similar 2.7.0",
+ "unicode-segmentation",
+]
+
+[[package]]
+name = "devet-pattern"
+version = "0.1.0"
+source = "git+https://github.com/taidge/devet?branch=main#0b151ec0afc7e30bbed85b9d0bb66d6ca74740d7"
+dependencies = [
+ "regex",
+]
 
 [[package]]
 name = "devet-search-document"
 version = "0.1.0"
-source = "git+https://github.com/taidge/devet?branch=main#589e25fe832c2129c39baa97b879791f18bf1048"
+source = "git+https://github.com/taidge/devet?branch=main#0b151ec0afc7e30bbed85b9d0bb66d6ca74740d7"
 dependencies = [
  "serde",
 ]
@@ -1756,7 +1776,7 @@ dependencies = [
 [[package]]
 name = "glitty-core"
 version = "0.1.0"
-source = "git+https://github.com/taidge/glitty?branch=main#049b3c21b5fb0c1366fe220d86ee3a08420ffa75"
+source = "git+https://github.com/taidge/glitty?branch=main#071361771e964684c3af2150ab22043c081ddb08"
 dependencies = [
  "alacritty_terminal",
  "base64 0.23.1",
@@ -4738,7 +4758,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

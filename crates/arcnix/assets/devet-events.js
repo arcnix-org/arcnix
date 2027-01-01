@@ -229,6 +229,28 @@
             return;
         }
         if (input.closest?.('.editor-terminal')) return;
+        if (workspace && (mac ? event.metaKey : event.ctrlKey) && event.shiftKey && !event.altKey) {
+            const key = event.key.toLowerCase();
+            const target = {f: '.editor-search-workspace', h: '.editor-search-workspace',
+                g: '.editor-scm-toggle', e: '.explorer-toggle'}[key];
+            if (target) {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                const button = workspace.querySelector(target);
+                if (button?.getAttribute('aria-pressed') !== 'true') button?.click();
+                if (key !== 'g') {
+                    const focus = key === 'h' ? '.ws-replacement' : key === 'e' ? '.explorer-row' : '.ws-query';
+                    const visit = retries => requestAnimationFrame(() => {
+                        const field = workspace.querySelector(focus);
+                        if (field) { field.focus(); field.select?.(); }
+                        else if (retries > 0 && workspace.isConnected) visit(retries-1);
+                    });
+                    visit(20);
+                }
+                return;
+            }
+        }
+        if (input.closest?.('.workspace-search,.scm-message,.scm-diff,.explorer-filter')) return;
         if (input.matches?.('textarea.remote-editor-content') && (mac ? event.metaKey : event.ctrlKey) && !event.altKey) {
             const view = sheets.get(input.closest('.editor-sheet'));
             const key = event.key.toLowerCase();
@@ -246,7 +268,7 @@
             // the native edit, including selection replacement and undo.
             event.stopPropagation();
             const view = sheets.get(input.closest('.editor-sheet'));
-            if (view?.mode && !input.readOnly && !input.disabled && !event.shiftKey &&
+            if (view?.mode && view.autoIndent !== false && !input.readOnly && !input.disabled && !event.shiftKey &&
                 event.keyCode !== 229 && input.selectionStart === input.selectionEnd) {
                 const prefix = input.value.slice(0, input.selectionStart);
                 const indent = /^[\t ]+/.exec(prefix.slice(prefix.lastIndexOf('\n') + 1));
@@ -503,7 +525,8 @@
                 this.lineNode = this.editor.querySelector('.editor-line-value');
                 setText(this.lineNode, String(line + 1));
                 let col = 0;
-                for (const ch of this.value.slice(this.starts[line], caret)) col += ch === '\t' ? 4 - col % 4 : 1;
+                const width = this.tabWidth || 4;
+                for (const ch of this.value.slice(this.starts[line], caret)) col += ch === '\t' ? width - col % width : 1;
                 setText(this.editor.querySelector('.editor-column-value'), String(col + 1));
                 this.position = caret;
             }
@@ -512,6 +535,14 @@
 
     function syncEditors() {
         initMenus();
+        for (const prefs of document.querySelectorAll('.editor-preferences')) {
+            const window = prefs.closest('.desktop-window');
+            if (!window || !prefs.textContent || window.editorPrefs === prefs.textContent) continue;
+            const options = JSON.parse(prefs.textContent);
+            window.dataset.editorTheme = options.theme;
+            window.classList.toggle('editor-no-crumbs', !options.breadcrumbs);
+            window.editorPrefs = prefs.textContent;
+        }
         for (const [host, view] of sheets) {
             if (!host.isConnected) {
                 cancelAnimationFrame(view.frame);
@@ -531,7 +562,13 @@
             }
             const prefs = editor.closest('.desktop-editor')?.querySelector('.editor-preferences')?.textContent;
             if (view && prefs && view.preferences !== prefs) {
-                const [size, numbers] = JSON.parse(prefs);
+                const {size,numbers,family,width,activeLine,autoIndent} = JSON.parse(prefs);
+                host.style.setProperty('--editor-family',family);
+                host.style.setProperty('--editor-tab-width',width);
+                host.classList.toggle('editor-no-line', !activeLine);
+                view.tabWidth = width;
+                view.position = -1;
+                view.autoIndent = autoIndent;
                 host.style.setProperty('--font-code', size + 'px');
                 host.style.setProperty('--editor-line-height', Math.round(size * 22 / 13) + 'px');
                 host.classList.toggle('hide-line-numbers', !numbers);
