@@ -71,7 +71,30 @@ def main():
             expect(app.file('readme.txt').locator('..')).to_have_class(re.compile('row-selected'))
             view.click()
             settings = files.locator('.file-actions-menu')
+            def check_sizes():
+                slider = settings.get_by_role('slider', name='File icon size')
+                slider.focus()
+                expect(slider).to_be_focused()
+                assert settings.evaluate('menu => menu.scrollWidth <= menu.clientWidth')
+                buttons = settings.locator('.file-size-presets button')
+                expect(buttons).to_have_count(4)
+                for button in buttons.all():
+                    expect(button).to_be_in_viewport(ratio=0.99)
+                    assert button.evaluate('b => b.scrollWidth <= b.clientWidth')
+                gaps = settings.locator('.file-view-sizes').evaluate('''group => {
+                    const rect = selector => group.querySelector(selector).getBoundingClientRect();
+                    const slider = rect('.icon-size-slider');
+                    const buttons = [...group.querySelectorAll('.file-size-presets button')]
+                        .map(button => button.getBoundingClientRect());
+                    return [slider.top - rect('.file-view-heading').bottom,
+                            rect('.icon-size-value').left - slider.right,
+                            buttons[0].top - slider.bottom,
+                            ...buttons.slice(1).map((button, i) => button.left - buttons[i].right)];
+                }''')
+                assert len(gaps) == 6 and min(gaps[:3]) >= 8 and min(gaps[3:]) >= 5, gaps
+
             expect(settings.get_by_role('button', name='Visible columns')).to_be_visible()
+            check_sizes()
             expect(settings.get_by_role('button', name='Icon grid')).to_have_count(0)
             page.keyboard.press('Escape')
             original = files.evaluate('el => el.style.width')
@@ -81,6 +104,7 @@ def main():
                 view.click()
                 expect(settings.get_by_role('button', name='Icon grid', exact=True)).to_be_visible()
                 expect(settings.get_by_role('button', name='Detailed list', exact=True)).to_be_visible()
+                check_sizes()
                 files.screenshot(path=out / 'compact.png')
                 page.keyboard.press('Escape')
             finally:

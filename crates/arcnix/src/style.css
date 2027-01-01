@@ -616,9 +616,19 @@ input.sapid-text-field:disabled { color: var(--muted); cursor: default; }
 .file-entry-icon.hidden-file-icon { opacity: .6; }
 :is(.files-pane, .files-inactive-preview).icons-view .file-entry-icon { width: var(--file-icon-size) !important; height: var(--file-icon-size) !important; }
 .file-view-heading { padding: 4px 8px; font-size: var(--font-small); color: var(--muted); }
-.file-view-sizes { padding-inline: 4px; }
-.file-size-presets { display: flex; gap: 3px; }
-.file-size-presets .menu-item { min-width: 0; flex: 1; padding: 4px 6px !important; text-align: center !important; white-space: nowrap; }
+.file-view-sizes { padding-inline: 8px; }
+.file-view-sizes > .file-view-heading { padding: 6px 0 0; }
+/* Leave room for the slider's 4px focus ring on every side. */
+.file-view-sizes .files-size-control { margin-block: 9px 12px; gap: 12px; }
+.file-view-sizes .icon-size-value { min-width: 5ch; text-align: end; }
+.file-size-presets {
+  display: flex; gap: 6px; margin-bottom: 5px;
+}
+.file-size-presets .menu-item {
+  flex: 1 1 0 !important; width: 0 !important; min-width: 0 !important;
+  padding: 4px !important; text-align: center !important;
+  white-space: nowrap; font-variant-numeric: tabular-nums;
+}
 .file-size-presets [aria-pressed=true], .file-view-choice[aria-pressed=true] { background: var(--accent-bg) !important; color: var(--accent) !important; }
 .file-view-choice[aria-pressed=true]::after { content: '✓' / ''; float: right; }
 .pane-menu :is(.file-open-trigger, .file-open-app) { display: flex; align-items: center; gap: 8px; }
