@@ -1412,6 +1412,7 @@ impl Ui {
                 if state.with(|s|s.transfer_attempts.is_empty()) {events.refresh(false);if state.with(|s|s.connected){events.refresh(true);}}
             }
             Update::Created{remote,name,directory}=>{
+                if remote && code_editor::explorer::completed(events,response.serial,None){return;}
                 events.log(match (remote,directory) {
                     (true,true)=>"远程目录已创建", (true,false)=>"远程文件已创建",
                     (false,true)=>"本地目录已创建", (false,false)=>"本地文件已创建",
@@ -1419,6 +1420,7 @@ impl Ui {
                 file_browser::refresh_changed_entry(events,remote,response.serial,file_browser::NewEntryFocus::Edit(name));
             }
             Update::Renamed{remote,name}=>{
+                if remote && code_editor::explorer::completed(events,response.serial,None){return;}
                 events.log(if remote {"远程文件已重命名"} else {"本地文件已重命名"});
                 file_browser::refresh_changed_entry(events,remote,response.serial,file_browser::NewEntryFocus::Select(name));
             }
@@ -1435,6 +1437,7 @@ impl Ui {
             Update::PermissionsAdminRequired(retry)=>file_properties::offer_admin(events,response.serial,retry),
             Update::TextFile(reply)=>code_editor::event(events,response.serial,reply),
             Update::Error(message)=>{
+                if code_editor::explorer::completed(events,response.serial,Some(&message)){return;}
                 if file_browser::mutation_failed(events,response.serial,&message) {return;}
                 let pending=state.with(|s|s.file_pending==Some(response.serial));
                 if pending {state.revise(|s|{s.file_pending=None;s.dialog_error=message.clone();});events.log(format!("操作失败：{message}"));}

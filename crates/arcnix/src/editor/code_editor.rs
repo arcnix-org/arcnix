@@ -7,7 +7,7 @@ use pulldown_cmark::{Event as MarkdownEvent, Options, Parser, Tag, TagEnd, html}
 use crate::*;
 
 #[path = "explorer.rs"]
-mod explorer;
+pub(crate) mod explorer;
 pub(crate) use explorer::enter;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,6 +46,7 @@ pub(crate) struct Tabs {
     next_id: u64,
     confirm_close: Option<CloseTarget>,
     hide_status: bool,
+    pub(crate) panel: bool,
     pub(crate) explorer: explorer::Tree,
 }
 
@@ -413,11 +414,12 @@ fn prune_empty(s: &mut State) {
 }
 
 pub(crate) fn disconnect(s: &mut SessionMut<'_>) {
-    if s.desktop_editor
-        .documents
-        .values()
-        .chain(s.remote_editor.iter())
-        .any(|e| e.pending.is_some())
+    if explorer::mutating(s.desktop_editor)
+        || s.desktop_editor
+            .documents
+            .values()
+            .chain(s.remote_editor.iter())
+            .any(|e| e.pending.is_some())
     {
         *s.file_pending = None;
     }
@@ -601,6 +603,9 @@ pub(crate) fn event(
                 }
             }
         }
+        let directory = (current && saved && success)
+            .then(|| desktop_file_picker::parent(&editor.path))
+            .flatten();
         if surface == Surface::Transfer && s.dialog != Some(Dialog::TextEditor) {
             s.remote_editor = None;
         } else if let Some(retry) = retry
@@ -609,10 +614,13 @@ pub(crate) fn event(
         {
             file_elevation::show(s, retry);
         }
-        Some((current && saved && success, opened))
+        Some((current && saved && success, opened, directory))
     });
-    if let Some((saved, opened)) = current {
+    if let Some((saved, opened, directory)) = current {
         if saved && ui.state.with(|s| s.connected) {
+            if let Some(directory) = directory {
+                explorer::refresh_container(ui, &directory, false);
+            }
             ui.refresh(true);
         }
         if let Some(path) = opened {
@@ -1000,7 +1008,11 @@ fn browse(ui: &Ui) {
         let id = s.desktop_editor.active?;
         desktop_file_picker::parent(&s.desktop_editor.documents.get(&id)?.path)
     });
-    desktop_file_picker::open(ui, desktop_file_picker::Purpose::TextEditor, start);
+    desktop_file_picker::open(
+        ui,
+        desktop_file_picker::Purpose::TextEditor,
+        start.or_else(|| explorer::root(ui)),
+    );
 }
 
 fn can_save_as(s: &State, surface: Surface) -> bool {
@@ -1025,7 +1037,11 @@ fn choose_destination(ui: &Ui, id: u64) {
     }) else {
         return;
     };
-    desktop_file_picker::open(ui, desktop_file_picker::Purpose::SaveText(id), start);
+    desktop_file_picker::open(
+        ui,
+        desktop_file_picker::Purpose::SaveText(id),
+        start.or_else(|| explorer::root(ui)),
+    );
     desktop_file_picker::set_save_name(ui, name);
 }
 
@@ -1070,6 +1086,7 @@ pub(crate) fn menubar(ui: Ui) -> impl Widget {
     let state = ui.state;
     let new = ui.clone();
     let open = ui.clone();
+    let folder = ui.clone();
     let save_ui = ui.clone();
     let save_as_ui = ui.clone();
     let reload = ui.clone();
@@ -1084,6 +1101,9 @@ pub(crate) fn menubar(ui: Ui) -> impl Widget {
                     .enabled(state.map(|s| available(s) && !s.demo_read_only())),
                 btn("Open file…", move || browse(&open))
                     .class("editor-open")
+                    .enabled(state.map(can_browse)),
+                btn("Open Folder…", move || explorer::choose_folder(&folder))
+                    .class("editor-folder")
                     .enabled(state.map(can_browse)),
                 btn("Save", move || {
                     if let Some(id) = state.with(|s| s.desktop_editor.active) {
@@ -1294,6 +1314,7 @@ fn close_confirmation(ui: Ui, window: u32) -> impl Widget {
 pub(crate) fn page(ui: Ui, window: u32) -> impl Widget {
     let state = ui.state;
     let open = ui.clone();
+    let doc_ui = ui.clone();
     col().class("desktop-editor editor-file-drop").fill((
         text()
             .class("editor-preferences hidden")
@@ -1304,6 +1325,7 @@ pub(crate) fn page(ui: Ui, window: u32) -> impl Widget {
         text()
             .class("editor-window-id hidden")
             .content(window.to_string()),
+        explorer::bridge(ui.clone(), window),
         explorer::rail(ui.clone()),
         explorer::sidebar(ui.clone(), window),
         col().class("editor-main").fill((
@@ -1316,11 +1338,16 @@ pub(crate) fn page(ui: Ui, window: u32) -> impl Widget {
                 move || {
                     let open = open.clone();
                     let new = open.clone();
+                    let folder = open.clone();
                     col().class("editor-empty").fill((
                         icons::glyph(Icon::Code),
                         text()
                             .class("editor-welcome")
                             .content(i18n::desktop::bind("Code Editor")),
+                        i18n::desktop::text_action("Open Folder…", Icon::Folder)
+                            .class("editor-open-folder")
+                            .enabled(state.map(can_browse))
+                            .on_press(move || explorer::choose_folder(&folder)),
                         i18n::desktop::text_action("New document", Icon::Plus)
                             .enabled(state.map(|s| available(s) && !s.demo_read_only()))
                             .on_press(move || new_document(&new)),
@@ -1343,7 +1370,8 @@ pub(crate) fn page(ui: Ui, window: u32) -> impl Widget {
                     .collect::<Vec<_>>()
             }))
             .key(|id| *id)
-            .children(move |item| body(ui.clone(), Surface::Desktop(item.value.get()))),
+            .children(move |item| body(doc_ui.clone(), Surface::Desktop(item.value.get()))),
+            terminal::editor_panel(ui, window),
         )),
     ))
 }

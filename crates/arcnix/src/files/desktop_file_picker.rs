@@ -13,6 +13,7 @@ pub(crate) enum Purpose {
     Pdf,
     Office,
     TextEditor,
+    EditorFolder,
     SaveText(u64),
     SaveOffice(u64),
 }
@@ -28,6 +29,7 @@ struct Formats {
 impl Purpose {
     fn title(self) -> &'static str {
         match self {
+            Self::EditorFolder => "Open Folder…",
             Self::Video => "Open video",
             Self::Image => "Open image",
             Self::Wallpaper => "Add Wallpaper",
@@ -40,6 +42,12 @@ impl Purpose {
 
     fn formats(self) -> Formats {
         match self {
+            Self::EditorFolder => Formats {
+                label: "Folders",
+                empty: "No subfolders",
+                includes: |_| false,
+                extensions: Vec::new,
+            },
             Self::Office | Self::SaveOffice(_) => Formats {
                 label: "Office documents",
                 empty: "No Office documents in this folder.",
@@ -143,6 +151,7 @@ fn confirm(ui: &Ui, path: &str) {
         Purpose::Pdf => pdf_reader::open,
         Purpose::Office => office_reader::open,
         Purpose::TextEditor => code_editor::open,
+        Purpose::EditorFolder => code_editor::explorer::open_folder,
     };
     ui.close_dialog();
     if !ui
@@ -196,6 +205,11 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
                                         }
                                     }),
                             )),
+                        ),
+                        Purpose::EditorFolder => fragment(
+                            text()
+                                .class("subtle")
+                                .content(i18n::bind("Open the current folder")),
                         ),
                         _ => fragment(format_filter(state, formats)),
                     },
@@ -273,6 +287,14 @@ fn save_path(s: &State) -> Option<String> {
 }
 
 fn chosen_path(s: &State) -> Option<String> {
+    if current(s) == Some(Purpose::EditorFolder) {
+        let d = s.desktop_file_picker.as_ref()?;
+        return (d.collection.is_none()
+            && d.request.is_none()
+            && d.error.is_empty()
+            && !d.path.is_empty())
+        .then(|| d.path.clone());
+    }
     if matches!(
         current(s),
         Some(Purpose::SaveText(_) | Purpose::SaveOffice(_))
@@ -742,6 +764,7 @@ fn listing(ui: Ui, formats: Formats) -> impl Widget {
                 d.entries
                     .iter()
                     .filter(|entry| s.config.settings.show_hidden_files || !entry.is_hidden())
+                    .filter(|entry| current(s) != Some(Purpose::EditorFolder) || entry.is_dir)
                     .filter(|entry| d.filter.includes(entry, formats))
                     .cloned()
                     .collect()

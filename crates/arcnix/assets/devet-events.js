@@ -6,6 +6,7 @@
         [primary + 'F', '.editor-edit-find'],
         [primary + 'N', '.editor-new'],
         [primary + 'O', '.editor-open'],
+        [primary + 'Shift+O', '.editor-folder'],
         [primary + 'S', '.remote-editor-save'],
         [primary + 'Shift+S', '.editor-save-as'],
         ['F5', '.editor-reload'],
@@ -17,6 +18,123 @@
         [primary + 'A', '.editor-edit-selectAll'],
     ]);
 
+    function explorerMenu(target, x, y, action) {
+        const editor = target.closest('.desktop-editor');
+        const row = target.closest('.explorer-row');
+        const [epoch, root, writable, canDelete, shell] =
+            JSON.parse(editor.querySelector('.explorer-capabilities').textContent);
+        const path = row?.querySelector('.explorer-path').textContent ?? root;
+        if (!root) return;
+        const label = id => editor.querySelector('.explorer-label-' + id).textContent;
+        function send(id, name = '') {
+            if (!editor.isConnected) return;
+            const bridge = editor.querySelector('.explorer-command');
+            bridge.value = JSON.stringify([epoch, root, path, id, name]);
+            bridge.dispatchEvent(new Event('input', {bubbles:true}));
+        }
+        function run(id) {
+            if (id === 'copy') {
+                navigator.clipboard.writeText(path).catch(() => {});
+                return;
+            }
+            if (!['file', 'mkdir', 'rename'].includes(id)) return send(id);
+            const dialog = document.createElement('dialog');
+            dialog.className = 'explorer-prompt';
+            dialog.setAttribute('aria-label', label(id));
+            const form = document.createElement('form');
+            const title = document.createElement('strong');
+            title.textContent = label(id);
+            const location = document.createElement('div');
+            location.textContent = path;
+            const input = document.createElement('input');
+            input.setAttribute('aria-label', label(id));
+            input.required = true;
+            input.autocomplete = 'off';
+            input.spellcheck = false;
+            if (id === 'rename') input.value = row.querySelector('.explorer-name').textContent;
+            const ok = document.createElement('button');
+            ok.textContent = label('ok');
+            ok.className = 'button primary';
+            const cancel = document.createElement('button');
+            cancel.textContent = label('cancel');
+            cancel.className = 'button';
+            cancel.type = 'button';
+            cancel.onclick = () => dialog.close();
+            form.append(title, location, input, cancel, ok);
+            form.onsubmit = event => {
+                event.preventDefault();
+                dialog.close();
+                send(id, input.value);
+            };
+            dialog.addEventListener('close', () => dialog.remove(), {once:true});
+            dialog.append(form);
+            editor.append(dialog);
+            dialog.showModal();
+            input.focus();
+            input.select();
+        }
+        const items = [];
+        if (writable) items.push('file','mkdir');
+        if (row?.classList.contains('directory')) items.push('folder');
+        if (shell) items.push('shell');
+        items.push('copy');
+        if (row && writable) {
+            items.push('rename');
+            if (canDelete) items.push('delete');
+        }
+        if (action) {
+            if (items.includes(action)) run(action);
+            return;
+        }
+        const menu = document.createElement('div');
+        menu.className = 'explorer-context';
+        menu.popover = 'auto';
+        menu.setAttribute('role', 'menu');
+        for (const id of items) {
+            const button = document.createElement('button');
+            button.dataset.action = id;
+            button.textContent = label(id);
+            button.setAttribute('role','menuitem');
+            button.onclick = () => { menu.hidePopover(); run(id); };
+            menu.append(button);
+        }
+        menu.addEventListener('toggle', e => { if (e.newState === 'closed') menu.remove(); });
+        menu.onkeydown = e => {
+            if (!['ArrowUp','ArrowDown'].includes(e.key)) return;
+            e.preventDefault();
+            const pos = [...menu.children].indexOf(e.target);
+            menu.children[(pos + (e.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length].focus();
+        };
+        editor.append(menu);
+        menu.showPopover();
+        menu.style.left = Math.max(4, Math.min(x, innerWidth - menu.offsetWidth - 6)) + 'px';
+        menu.style.top = Math.max(4, Math.min(y, innerHeight - menu.offsetHeight - 6)) + 'px';
+        menu.firstChild.focus({preventScroll:true});
+    }
+    document.addEventListener('contextmenu', e => {
+        const target = e.target.closest?.('.explorer-tree,.explorer-root,.explorer-row');
+        if (!target) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        explorerMenu(target, e.clientX, e.clientY);
+    },true);
+    document.addEventListener('keydown', e => {
+        const row = e.target.closest?.('.explorer-row');
+        if (!row || e.isComposing || e.repeat || !['Delete','F2'].includes(e.key)) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        explorerMenu(row, 0, 0, e.key === 'Delete' ? 'delete' : 'rename');
+    }, true);
+    document.addEventListener('pointerdown', e => {
+        const header = e.target.closest?.('.editor-terminal > .terminal-controls');
+        if (!header || e.button !== 0 || e.clientY > header.getBoundingClientRect().top + 6) return;
+        e.preventDefault();
+        const host = header.parentElement.parentElement;
+        const bottom = host.getBoundingClientRect().bottom;
+        header.setPointerCapture(e.pointerId);
+        header.onpointermove = ev => host.style.height = (bottom - ev.clientY) + 'px';
+        header.onlostpointercapture = () => { header.onpointermove = null; };
+    });
     function showMenu(trigger) {
         const popup = trigger.nextElementSibling;
         popup.setAttribute('aria-label', trigger.textContent);
@@ -102,6 +220,15 @@
     document.addEventListener('keydown', event => {
         if (event.isComposing || event.target.closest?.('[inert]')) return;
         const input = event.target;
+        if (input.closest?.('.explorer-prompt, .explorer-context')) return;
+        const workspace = input.closest?.('.desktop-window.app-editor');
+        if (workspace && event.ctrlKey && !event.altKey && !event.shiftKey && event.code === 'Backquote') {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            workspace.querySelector('.editor-terminal-toggle')?.click();
+            return;
+        }
+        if (input.closest?.('.editor-terminal')) return;
         if (input.matches?.('textarea.remote-editor-content') && (mac ? event.metaKey : event.ctrlKey) && !event.altKey) {
             const view = sheets.get(input.closest('.editor-sheet'));
             const key = event.key.toLowerCase();

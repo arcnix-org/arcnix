@@ -234,7 +234,9 @@ pub(crate) fn visible(s: &State) -> bool {
             && s.navigation == navigation::Page::Servers
             && s.wsl.terminal_visible();
     }
-    navigation::workspace_visible(s) && s.workspace_page.base() == WorkspacePage::Terminal
+    navigation::workspace_visible(s)
+        && (s.workspace_page.base() == WorkspacePage::Terminal
+            || (s.workspace_page.base() == WorkspacePage::Editor && docked(s)))
 }
 
 pub(crate) fn session_status(s: &State, id: u64) -> Option<Status> {
@@ -744,6 +746,9 @@ impl Ui {
             } else {
                 terminal.background.retain(|session| session.id != id);
             }
+            if terminal.session_count() == 0 {
+                s.desktop_editor.panel = false;
+            }
         });
         self.send(Action::Terminal(TerminalAction::Close { id }));
     }
@@ -914,7 +919,7 @@ impl Ui {
             if menu.identity != identity
                 || menu.epoch != s.epoch
                 || !navigation::workspace_visible(s)
-                || s.workspace_page.base() != WorkspacePage::Terminal
+                || !visible(s)
                 || s.dialog.is_some()
             {
                 return None;
@@ -1435,6 +1440,58 @@ pub(crate) fn header(ui: Ui, window: u32) -> impl Widget {
             .fill(icons::glyph(Icon::More)),
     ))
 }
+// Move the existing Glitty surface between hosts. Only one bridge may write to
+// a session, including during tab switches and desktop window transitions.
+fn docked(s: &State) -> bool {
+    s.desktop_editor.panel
+        && (s.workspace_page.base() == WorkspacePage::Editor
+            || (server_desktop::visible(s)
+                && s.workbench
+                    .window_visible(window_tabs::current(s, WorkspacePage::Editor))
+                && !s
+                    .workbench
+                    .window_visible(window_tabs::current(s, WorkspacePage::Terminal))))
+        && s.terminal_available()
+        && s.terminal.id != 0
+}
+
+pub(crate) fn editor_panel(ui: Ui, window: u32) -> impl Widget {
+    let state = ui.state;
+    let groups = state.map(move |s| {
+        (docked(s) && s.desktop_editor.groups.current == window)
+            .then_some(s.terminal.groups.current)
+            .into_iter()
+            .collect::<Vec<_>>()
+    });
+    col()
+        .class("editor-terminal-host")
+        .fill(each(groups).key(|id| *id).children(move |item| {
+            let group = item.value.get();
+            col().class("editor-terminal").fill((
+                row().class("terminal-controls").fill((
+                    text()
+                        .class("editor-panel-title")
+                        .content(i18n::bind("Terminal")),
+                    tabs(ui.clone(), group),
+                    close_action("Hide panel")
+                        .class("icon-button editor-panel-hide")
+                        .on_press(move || state.revise(|s| s.desktop_editor.panel = false)),
+                )),
+                page(ui.clone(), group),
+            ))
+        }))
+}
+
+pub(crate) fn open_editor_shell(ui: &Ui, path: String) {
+    if !directory_supported(&path) || !ui.state.with(State::terminal_available) {
+        return;
+    }
+    let shell = ui.state.with(|s| new_tab_shell(s, None));
+    ui.terminal_open(100, 15, Some(path), shell, true);
+    ui.state.revise(|s| s.desktop_editor.panel = true);
+    ui.terminal_ui_command(ui.state.with(|s| s.terminal.id), "focus");
+}
+
 /// What `terminal.js` gets of the shown terminal. The sessions' threads get the colours in it with
 /// it, so both answer programs with the same ones.
 fn page_state(s: &State) -> String {
@@ -1491,7 +1548,7 @@ pub(crate) fn window_page(ui: Ui, window: u32) -> impl Widget {
         let live = live.clone();
         let ui = ui.clone();
         when(
-            state.map(move |s| s.terminal.groups.current == window),
+            state.map(move |s| s.terminal.groups.current == window && !docked(s)),
             move || page(live.clone(), window),
         )
         .otherwise(move || {
@@ -1578,6 +1635,7 @@ fn page(ui: Ui, window: u32) -> impl Widget {
     col()
         .class(state.map(|s| {
             if s.local_wsl_selected()
+                || docked(s)
                 || server_desktop::visible(s)
                     && s.workbench
                         .window_visible(window_tabs::current(s, WorkspacePage::Terminal))
