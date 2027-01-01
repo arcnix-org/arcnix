@@ -2424,6 +2424,7 @@ Podman 无需后台守护进程即可运行 OCI 容器，也可以以普通用�
 刷新桌面	Refresh desktop
 打开桌面文件夹	Open Desktop folder
 程序坞设置	Dock settings
+菜单	Menu
 关闭菜单	Close menu
 程序坞图标大小	Dock icon size
 程序坞样式	Dock style

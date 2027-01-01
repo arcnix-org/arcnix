@@ -2,7 +2,7 @@
 //! physical child-window region. Parked sessions keep their child views hidden.
 use std::task::{Wake, Waker};
 
-use WorkspacePage::{Files, Monitor, PgAdmin};
+use WorkspacePage::{Files, Monitor, PgAdmin, Settings};
 use glory::apace::shell::{Shell, WindowApp, WindowAttributes};
 use glory::style::Length::Px;
 use glory::style::Style;
@@ -12,7 +12,8 @@ use wingy::window::Window;
 
 use super::*;
 
-const APPS: [WorkspacePage; 3] = [Files(0), Monitor, PgAdmin];
+const APPS: [WorkspacePage; 4] = [Files(0), Monitor, PgAdmin, Settings];
+type Frames = [Rect; APPS.len()];
 const SIDEBAR: f64 = 208.;
 const DOCK: f64 = 76.;
 const TITLE: f64 = 44.;
@@ -21,7 +22,7 @@ const MENU: Rect = Rect {
     x: SIDEBAR + 16.,
     y: 20.,
     w: 256.,
-    h: 212.,
+    h: 256.,
 };
 
 pub(super) fn window() -> std::result::Result<WindowApp, Box<dyn std::error::Error>> {
@@ -88,7 +89,7 @@ impl Rect {
 struct Layout {
     area: Rect,
     scale: f64,
-    frames: [Rect; 3],
+    frames: Frames,
     menu: bool,
 }
 impl Layout {
@@ -120,6 +121,12 @@ impl Layout {
                     y: 90.,
                     w: 820.,
                     h: 550.,
+                },
+                Rect {
+                    x: 400.,
+                    y: 104.,
+                    w: 560.,
+                    h: 534.,
                 },
             ],
         }
@@ -189,7 +196,8 @@ struct Desktop {
     drag: Option<Drag>,
     epoch: Option<u64>,
     hosts: HashMap<u64, pgadmin_native::Host>,
-    parked: HashMap<u64, [Rect; 3]>,
+    parked: HashMap<u64, Frames>,
+    theme_initialized: bool,
     wake: Waker,
 }
 
@@ -245,6 +253,18 @@ impl Desktop {
             .poll(&window);
     }
     fn event(&mut self, window: &dyn Window, event: &WindowEvent) {
+        let theme = match event {
+            WindowEvent::ThemeChanged(theme) => Some(*theme),
+            _ if !self.theme_initialized => window.theme(),
+            _ => None,
+        };
+        self.theme_initialized = true;
+        if let Some(theme) = theme {
+            let dark = theme == wingy::window::Theme::Dark;
+            if self.ui.state.with(|s| s.system_dark != dark) {
+                self.ui.state.revise(|s| s.system_dark = dark);
+            }
+        }
         let scale = window.scale_factor();
         let size = window.surface_size().to_logical::<f64>(scale);
         let area = Rect {
@@ -370,6 +390,7 @@ pub(super) fn run(
         epoch: None,
         hosts: HashMap::new(),
         parked: HashMap::new(),
+        theme_initialized: false,
         wake: Waker::from(Arc::new(Signal(tx))),
     };
     window.on_window_event(move |window, event| desktop.event(window, event));
@@ -420,100 +441,110 @@ fn screen(ui: Ui, layout: Cage<Layout>) -> impl Widget {
     });
     let dock = ui.clone();
     let windows = ui.clone();
-    col().class("native").fill((
-        glory::ui::image()
-            .class("wallpaper")
-            .source("asset://app/tide-dark.webp")
-            .decorative(),
-        col().class("rail").fill((
-            text().class("brand").content("Arcnix"),
-            action("This computer", move || {
-                local.enter_local_desktop(local_desktop::Target::Native)
-            }),
-            row().class("rail-row").fill((
-                text().class("title").content(i18n::bind("服务器")),
-                action("添加服务器", move || servers::new_server(&add)),
-            )),
-            row().class("rail-row").fill((
-                text().class("section").content(i18n::bind("搜索")),
-                servers::search_input(state),
-            )),
-            when(
-                state.map(|s| visible_profiles(&s.config, &s.search).next().is_none()),
-                || {
-                    text()
-                        .class("section")
-                        .content(i18n::bind("未找到匹配的服务器或分组"))
-                },
-            ),
-            col()
-                .class("servers")
-                .fill(each(sessions).key(|p| p.0.clone()).children(move |item| {
-                    let value = item.value;
-                    let ui = connect.clone();
-                    let edit = ui.clone();
-                    row().class("rail-row").fill((
-                        button()
-                            .class(
-                                value.map(|p| {
-                                    if p.2 { "profile online" } else { "profile" }.to_owned()
-                                }),
-                            )
-                            .label(value.map(|p| p.1.clone()))
-                            .on(activate, move |_| {
-                                if ui.activate_server(value.get().0) {
-                                    ui.open_workbench(server_desktop::Tab::Desktop);
-                                }
-                            }),
-                        action("编辑", move || {
-                            servers::edit_server(&edit, &value.get().0)
-                        }),
-                    ))
-                })),
-            text()
-                .class("notice")
-                .content(state.map(|s| s.notice.clone())),
-            when(state.map(|s| s.connected || s.connecting), move || {
-                let ui = disconnect.clone();
-                action("断开连接", move || ui.disconnect())
-            }),
-        )),
-        when(state.map(server_desktop::visible), move || {
-            let ui = windows.clone();
-            let launch = dock.clone();
-            let menu = dock.clone();
-            fragment((
-                frame(ui.clone(), layout, 0, files(ui.clone())),
-                frame(ui.clone(), layout, 1, monitor(ui.clone())),
-                frame(ui.clone(), layout, 2, pgadmin_ui::page(ui)),
-                when(layout.map(|l| l.menu), move || {
-                    let ui = menu.clone();
-                    col().class("app-menu").style(MENU.style()).fill((
-                        text()
-                            .class("title")
-                            .content(state.map(server_desktop::selected_name)),
-                        menu_item(ui.clone(), layout, 0),
-                        menu_item(ui.clone(), layout, 1),
-                        menu_item(ui, layout, 2),
-                    ))
+    col()
+        .class(state.map(|s| {
+            if s.config.settings.theme.is_dark(s.system_dark) {
+                "native dark"
+            } else {
+                "native"
+            }
+            .to_owned()
+        }))
+        .fill((
+            glory::ui::image()
+                .class("wallpaper")
+                .source("asset://app/tide-dark.webp")
+                .decorative(),
+            col().class("rail").fill((
+                text().class("brand").content("Arcnix"),
+                action("This computer", move || {
+                    local.enter_local_desktop(local_desktop::Target::Native)
                 }),
-                row().class("dock").fill((
-                    action("Menu", move || layout.revise(|l| l.menu = !l.menu)),
-                    launcher(launch.clone(), layout, 0),
-                    launcher(launch.clone(), layout, 1),
-                    launcher(launch, layout, 2),
+                row().class("rail-row").fill((
+                    text().class("title").content(i18n::bind("服务器")),
+                    action("添加服务器", move || servers::new_server(&add)),
                 )),
-            ))
-        })
-        .otherwise(|| {
-            col().class("welcome").fill((
-                text().class("heading").content("Arcnix Desktop"),
-                text().content(i18n::bind("选择服务器，或在本机体验 Arcnix 桌面。")),
-            ))
-        }),
-        servers::dialogs(ui.clone()),
-        fingerprint_dialog(ui),
-    ))
+                row().class("rail-row").fill((
+                    text().class("section").content(i18n::bind("搜索")),
+                    servers::search_input(state),
+                )),
+                when(
+                    state.map(|s| visible_profiles(&s.config, &s.search).next().is_none()),
+                    || {
+                        text()
+                            .class("section")
+                            .content(i18n::bind("未找到匹配的服务器或分组"))
+                    },
+                ),
+                col()
+                    .class("servers")
+                    .fill(each(sessions).key(|p| p.0.clone()).children(move |item| {
+                        let value = item.value;
+                        let ui = connect.clone();
+                        let edit = ui.clone();
+                        row().class("rail-row").fill((
+                            button()
+                                .class(value.map(|p| {
+                                    if p.2 { "profile online" } else { "profile" }.to_owned()
+                                }))
+                                .label(value.map(|p| p.1.clone()))
+                                .on(activate, move |_| {
+                                    if ui.activate_server(value.get().0) {
+                                        ui.open_workbench(server_desktop::Tab::Desktop);
+                                    }
+                                }),
+                            action("编辑", move || {
+                                servers::edit_server(&edit, &value.get().0)
+                            }),
+                        ))
+                    })),
+                text()
+                    .class("notice")
+                    .content(state.map(|s| s.notice.clone())),
+                when(state.map(|s| s.connected || s.connecting), move || {
+                    let ui = disconnect.clone();
+                    action("断开连接", move || ui.disconnect())
+                }),
+            )),
+            when(state.map(server_desktop::visible), move || {
+                let ui = windows.clone();
+                let launch = dock.clone();
+                let menu = dock.clone();
+                fragment((
+                    frame(ui.clone(), layout, 0, files(ui.clone())),
+                    frame(ui.clone(), layout, 1, monitor(ui.clone())),
+                    frame(ui.clone(), layout, 2, pgadmin_ui::page(ui.clone())),
+                    frame(ui.clone(), layout, 3, preferences(ui)),
+                    when(layout.map(|l| l.menu), move || {
+                        let ui = menu.clone();
+                        col().class("app-menu").style(MENU.style()).fill((
+                            text()
+                                .class("title")
+                                .content(state.map(server_desktop::selected_name)),
+                            menu_item(ui.clone(), layout, 0),
+                            menu_item(ui.clone(), layout, 1),
+                            menu_item(ui.clone(), layout, 2),
+                            menu_item(ui, layout, 3),
+                        ))
+                    }),
+                    row().class("dock").fill((
+                        action("Menu", move || layout.revise(|l| l.menu = !l.menu)),
+                        launcher(launch.clone(), layout, 0),
+                        launcher(launch.clone(), layout, 1),
+                        launcher(launch.clone(), layout, 2),
+                        launcher(launch, layout, 3),
+                    )),
+                ))
+            })
+            .otherwise(|| {
+                col().class("welcome").fill((
+                    text().class("heading").content("Arcnix Desktop"),
+                    text().content(i18n::bind("选择服务器，或在本机体验 Arcnix 桌面。")),
+                ))
+            }),
+            servers::dialogs(ui.clone()),
+            fingerprint_dialog(ui),
+        ))
 }
 
 fn menu_item(ui: Ui, layout: Cage<Layout>, i: usize) -> impl Widget {
@@ -580,23 +611,119 @@ fn frame(ui: Ui, layout: Cage<Layout>, i: usize, content: impl Widget + 'static)
         ))
 }
 
+fn preference<T: Copy + PartialEq + 'static, L: Into<String>, const N: usize>(
+    ui: &Ui,
+    label: &'static str,
+    choices: [(T, L); N],
+    current: fn(&AppSettings) -> T,
+    apply: fn(&Ui, T),
+) -> impl Widget + use<T, L, N> {
+    let buttons = choices
+        .into_iter()
+        .map(|(value, name)| {
+            let ui = ui.clone();
+            button()
+                .class(ui.state.map(move |s| {
+                    if current(&s.config.settings) == value {
+                        "chosen"
+                    } else {
+                        "option"
+                    }
+                    .to_owned()
+                }))
+                .label(i18n::bind(name.into()))
+                .on(activate, move |_| {
+                    if ui.state.with(|s| current(&s.config.settings) != value) {
+                        apply(&ui, value);
+                    }
+                })
+        })
+        .collect::<Vec<_>>();
+    col().class("preference").fill((
+        text().class("caption").content(i18n::bind(label)),
+        row().class("options").fill(buttons),
+    ))
+}
+
+fn preferences(ui: Ui) -> impl Widget {
+    col().class("preferences").fill((
+        text()
+            .class("pref-heading")
+            .content(i18n::bind("Application settings")),
+        preference(
+            &ui,
+            "Language",
+            [
+                (None, "Follow system"),
+                (Some(Language::English), "English"),
+                (Some(Language::SimplifiedChinese), "简体中文"),
+            ],
+            |s| s.language,
+            Ui::change_language,
+        ),
+        preference(
+            &ui,
+            "Theme",
+            [
+                (Theme::System, "Follow system"),
+                (Theme::Light, "Light"),
+                (Theme::Dark, "Dark"),
+            ],
+            |s| s.theme,
+            Ui::change_theme,
+        ),
+        preference(
+            &ui,
+            "Show hidden files",
+            [(false, "Off"), (true, "On")],
+            |s| s.show_hidden_files,
+            Ui::change_hidden_files,
+        ),
+        preference(
+            &ui,
+            "Resource refresh interval",
+            AppSettings::RESOURCE_INTERVALS.map(|n| (n, format!("Every {n} seconds"))),
+            |s| s.resource_interval_seconds,
+            Ui::change_resource_interval,
+        ),
+        text().class("count").content(i18n::bind(
+            "Default resource refresh interval for server desktops.",
+        )),
+        text()
+            .class("form-error")
+            .content(ui.state.map(|s| s.settings.error.clone())),
+    ))
+}
+
+fn visible_files(entries: &[FileEntry], show_hidden: bool) -> impl Iterator<Item = &FileEntry> {
+    entries
+        .iter()
+        .filter(move |entry| show_hidden || !entry.is_hidden())
+}
+
 fn files(ui: Ui) -> impl Widget {
     widget(move |scope| {
         let ui = ui.clone();
         let offset = scope.cage(0usize);
         const PAGE: usize = 100;
         let state = ui.state;
-        let start = scope.bond(move || {
-            state.with(|s| {
-                offset
-                    .get()
-                    .min(s.remote.len().saturating_sub(1) / PAGE * PAGE)
+        let total = state
+            .map(|s| {
+                if s.config.settings.show_hidden_files {
+                    s.remote.len()
+                } else {
+                    visible_files(&s.remote, false).count()
+                }
             })
+            .with_partial_eq();
+        let start = scope.bond(move || {
+            offset
+                .get()
+                .min(total.get().saturating_sub(1) / PAGE * PAGE)
         });
         let entries = scope.bond(move || {
             state.with(|s| {
-                s.remote
-                    .iter()
+                visible_files(&s.remote, s.config.settings.show_hidden_files)
                     .skip(start.get())
                     .take(PAGE)
                     .cloned()
@@ -604,16 +731,14 @@ fn files(ui: Ui) -> impl Widget {
             })
         });
         let count = scope.bond(move || {
-            state.with(|s| {
-                let first = start.get();
-                let len = s.remote.len();
-                format!(
-                    "{}–{} / {}",
-                    (first + 1).min(len),
-                    (first + PAGE).min(len),
-                    len
-                )
-            })
+            let first = start.get();
+            let len = total.get();
+            format!(
+                "{}–{} / {}",
+                (first + 1).min(len),
+                (first + PAGE).min(len),
+                len
+            )
         });
 
         let up = ui.clone();
@@ -671,7 +796,7 @@ fn files(ui: Ui) -> impl Widget {
                     text().content(count),
                     action("›", move || {
                         let next = start.get() + PAGE;
-                        if state.with(|s| next < s.remote.len()) {
+                        if next < total.get() {
                             offset.revise(|o| *o = next);
                         }
                     }),
@@ -777,6 +902,49 @@ mod tests {
         assert_eq!(hosts("  WEST db primary "), ["db.example"]);
         assert!(hosts("west web").is_empty());
         assert_eq!(hosts("  "), ["db.example", "web.example"]);
+    }
+
+    #[test]
+    fn file_visibility_filters_before_paging_on_both_platforms() {
+        let files = (0..103)
+            .map(|n| FileEntry {
+                name: if n == 0 {
+                    ".config".into()
+                } else {
+                    format!("file{n}")
+                },
+                hidden_attribute: n == 95,
+                path: n.to_string(),
+                is_dir: true,
+                is_symlink: false,
+                size: 0,
+                modified: None,
+                permissions: None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(visible_files(&files, true).count(), 103);
+        assert_eq!(visible_files(&files, false).count(), 101);
+        assert_eq!(
+            visible_files(&files, false).nth(100).unwrap().name,
+            "file102"
+        );
+    }
+
+    #[test]
+    fn settings_occlude_html_only_while_in_front() {
+        let layout = Layout::new();
+        let front = layout.viewport(1, &[PgAdmin, Settings]).unwrap();
+        assert_eq!(
+            front.clip,
+            vec![layout.rect(index(&Settings).unwrap()).pixels(1.)]
+        );
+        assert!(
+            layout
+                .viewport(1, &[Settings, PgAdmin])
+                .unwrap()
+                .clip
+                .is_empty()
+        );
     }
 
     #[test]

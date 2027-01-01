@@ -60,3 +60,21 @@ button:hover,button:focus {background:#c5e4ee;}
 .host-port .field:last-child {flex:0 0 92px;}
 .modal-header,.modal-footer,.field {flex-shrink:0;}
 .volumes {display:flex; flex-direction:column; gap:6px;}
+.layer-3 {z-index:4;}
+.preferences,.preference,.options {display:flex; flex-direction:column; flex-shrink:0;}
+.preferences {padding:16px 20px; gap:14px;}
+.pref-heading {font-size:20px; font-weight:600;}
+.preference {gap:6px;}
+.caption {font-weight:600;}
+.options {flex-direction:row; flex-wrap:wrap; gap:5px;}
+.options button {padding:7px 10px;}
+.options .chosen:hover,.options .chosen {background:#12665e; color:white;}
+.dark .frame,.dark .app-menu,.dark .modal-card {background:#142535; color:#e3f0f5;}
+.dark .bar {background:#24384c;}
+.dark .selected .bar {background:#185457;}
+.dark .frame button,.dark .app-menu button,.dark .modal-card button,.dark .modal-card input {background:#294156; color:#edf6fa;}
+.dark .frame button:hover,.dark .app-menu button:hover,.dark .modal-card button:hover {background:#385c73;}
+.dark .options .chosen:hover,.dark .options .chosen,.dark .dock .running {background:#97e5d9; color:#103036;}
+.dark .stat {background:#173f48; color:#b5f0e8;}
+.dark .count {color:#adcad9;}
+.dark .form-error {color:#ffabab;}
