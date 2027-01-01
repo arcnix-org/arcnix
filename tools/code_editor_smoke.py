@@ -9,6 +9,9 @@ def main():
     with Peer(out / 'peer') as peer:
         source = peer.root / 'example.rs'
         source.write_bytes(b'\xef\xbb\xbf// original\r\nfn main() {}\r\n')
+        folder = peer.root / 'src'
+        folder.mkdir()
+        (folder / 'lib.rs').write_text('pub fn hello() {}')
         config = peer.config([peer.profile('Devet')], out)
         config['config']['settings']['file_associations'] = {'rs': {'default': 'text_editor'}}
         with Desktop(out / 'desktop', config) as app:
@@ -38,7 +41,25 @@ def main():
             area.press('Control+s')
             eventually(lambda: source.read_bytes().endswith('\r\n// 中文 🦀'.encode()))
             assert source.read_bytes().startswith(b'\xef\xbb\xbf// original\r\n')
+            tree = page.locator('.app-editor.active .explorer-tree')
+            tree.get_by_role('button', name='src', exact=True).click()
+            tree.get_by_role('button', name='lib.rs', exact=True).click()
+            expect(area).to_have_value('pub fn hello() {}')
+            expect(tree.locator('.current')).to_contain_text('lib.rs')
+            expect(page.locator('.editor-tab-item')).to_have_count(2)
             app.screenshot('devet.png')
+            page.locator('.explorer-search').click()
+            page.locator('.explorer-filter').fill('lib')
+            expect(tree.locator('.explorer-row')).to_have_count(1)
+            page.locator('.explorer-toggle').click()
+            tree.get_by_role('button', name='example.rs', exact=True).click()
+            expect(area).to_have_value('// original\nfn main() {}\n// 中文 🦀')
+            tree.get_by_role('button', name='src', exact=True).click()
+            expect(tree.get_by_role('button', name='lib.rs', exact=True)).to_have_count(0)
+            page.locator('.explorer-toggle').click()
+            expect(tree).to_be_hidden()
+            page.locator('.explorer-toggle').click()
+            expect(tree).to_be_visible()
             assert not errors, errors
 
 

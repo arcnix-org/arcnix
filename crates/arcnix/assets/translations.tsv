@@ -4883,3 +4883,5 @@ Arcnix 无法在此安装缺少的程序：已发布的软件包需要更新的�
 Arcnix 尚未运行这些程序。“检查版本”会将它们各运行一次，且只使用 --version。	Arcnix has not run these programs. Check versions runs each of them once, with --version only.
 检查版本	Check versions
 查找	Find
+文件资源管理器	Explorer
+筛选已展开目录	Filter expanded folders

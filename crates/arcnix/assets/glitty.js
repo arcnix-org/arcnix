@@ -189,7 +189,12 @@ function glittyView(wrapper, options, scroll) {
         return true;
     }
     rows.addEventListener('mousedown', e => { if (e.button===0) clearSelection(); focus(); mouse(e,e.button); });
-    rows.addEventListener('mouseup', e => mouse(e,e.button,true));
+    // Chromium's default mousedown action can focus the desktop canvas.
+    // Restore input after selection, without suppressing native drag selection.
+    rows.addEventListener('mouseup', e => {
+        mouse(e,e.button,true);
+        if (e.button === 0 && !selected()) focus();
+    });
     rows.addEventListener('mousemove', e => {
         if (frame.motion || (frame.drag && e.buttons)) {
             mouse(e, 32 + (e.buttons & 1 ? 0 : e.buttons & 4 ? 1 : 3));

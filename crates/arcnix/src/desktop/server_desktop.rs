@@ -725,6 +725,7 @@ impl Ui {
         self.observability_enter();
         self.app_center_enter();
         self.files_enter();
+        code_editor::enter(self);
         if self.state.with(|s| {
             visible(s)
                 && s.workspace_page.is_files()

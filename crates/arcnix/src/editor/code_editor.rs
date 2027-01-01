@@ -6,6 +6,10 @@ use pulldown_cmark::{Event as MarkdownEvent, Options, Parser, Tag, TagEnd, html}
 
 use crate::*;
 
+#[path = "explorer.rs"]
+mod explorer;
+pub(crate) use explorer::enter;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Surface {
     Desktop(u64),
@@ -42,6 +46,7 @@ pub(crate) struct Tabs {
     next_id: u64,
     confirm_close: Option<CloseTarget>,
     hide_status: bool,
+    pub(crate) explorer: explorer::Tree,
 }
 
 impl Tabs {
@@ -1299,34 +1304,47 @@ pub(crate) fn page(ui: Ui, window: u32) -> impl Widget {
         text()
             .class("editor-window-id hidden")
             .content(window.to_string()),
-        row().class("editor-tabbar").fill((
-            file_tabs(ui.clone(), window),
-            server_desktop::tab_overflow(),
+        explorer::rail(ui.clone()),
+        explorer::sidebar(ui.clone(), window),
+        col().class("editor-main").fill((
+            row().class("editor-tabbar").fill((
+                file_tabs(ui.clone(), window),
+                server_desktop::tab_overflow(),
+            )),
+            when(
+                state.map(move |s| s.desktop_editor.groups.selected(window).is_none()),
+                move || {
+                    let open = open.clone();
+                    let new = open.clone();
+                    col().class("editor-empty").fill((
+                        icons::glyph(Icon::Code),
+                        text()
+                            .class("editor-welcome")
+                            .content(i18n::desktop::bind("Code Editor")),
+                        i18n::desktop::text_action("New document", Icon::Plus)
+                            .enabled(state.map(|s| available(s) && !s.demo_read_only()))
+                            .on_press(move || new_document(&new)),
+                        i18n::desktop::text_action("Open file…", Icon::Folder)
+                            .enabled(state.map(can_browse))
+                            .on_press(move || browse(&open)),
+                        text()
+                            .class("subtle")
+                            .content(i18n::desktop::bind("Drop files here")),
+                    ))
+                },
+            ),
+            explorer::breadcrumbs(ui.clone(), window),
+            close_confirmation(ui.clone(), window),
+            each(state.map(move |s| {
+                s.desktop_editor
+                    .groups
+                    .selected(window)
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            }))
+            .key(|id| *id)
+            .children(move |item| body(ui.clone(), Surface::Desktop(item.value.get()))),
         )),
-        when(
-            state.map(move |s| s.desktop_editor.groups.selected(window).is_none()),
-            move || {
-                let open = open.clone();
-                col().class("editor-empty").fill((
-                    i18n::desktop::text_action("Open file…", Icon::Folder)
-                        .enabled(state.map(can_browse))
-                        .on_press(move || browse(&open)),
-                    text()
-                        .class("subtle")
-                        .content(i18n::desktop::bind("Drop files here")),
-                ))
-            },
-        ),
-        close_confirmation(ui.clone(), window),
-        each(state.map(move |s| {
-            s.desktop_editor
-                .groups
-                .selected(window)
-                .into_iter()
-                .collect::<Vec<_>>()
-        }))
-        .key(|id| *id)
-        .children(move |item| body(ui.clone(), Surface::Desktop(item.value.get()))),
     ))
 }
 

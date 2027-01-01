@@ -104,6 +104,13 @@ def main():
                 expect(menu).not_to_be_visible()
 
             running()
+            expect(keyboard).to_be_focused()
+            reader.click()
+            expect(keyboard).to_be_focused()
+            page.keyboard.type('echo clicked-input')
+            page.keyboard.press('Enter')
+            eventually(lambda: exact_lines('clicked-input') == 1)
+            checks.append('Clicking the terminal preserves keyboard input without manual focus')
             expect(surface.locator('.glitty-track')).to_be_hidden()
             # The renderer mounts the menu before the next animation frame can place it.
             page.evaluate('''() => {
