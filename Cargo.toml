@@ -62,8 +62,7 @@ similar = "3.2.1"
 ssh2 = { git = "https://github.com/glory-rs/ssh2-rs.git", branch = "master" }
 syntra-doc-engine = { git = "https://github.com/taidge/syntra", branch = "main" }
 syntra-export = { git = "https://github.com/taidge/syntra", branch = "main" }
-# Only the DOCX model/DOM adapter is public at this revision. Glory owns the controls.
-syntra-office-ui = { git = "https://github.com/taidge/syntra", rev = "84ac415640cf8bc336dec07f8103e46ec1e5d3e6" }
+syntra-print = { git = "https://github.com/taidge/syntra", branch = "main", features = ["writer-editor"] }
 syntra-pdf-core = { git = "https://github.com/taidge/syntra", branch = "main" }
 syntra-pdf-ui = { git = "https://github.com/taidge/syntra", branch = "main" }
 tao = "0.38"
@@ -88,3 +87,10 @@ opt-level = 2
 # Version checks hash up to 64 MiB on every editable document open.
 [profile.dev.package."sha2:0.10.9"]
 opt-level = 3
+
+# Share the same render types as Syntra until Glory publishes RichWindow.
+[patch.crates-io]
+glory-href = { git = "https://github.com/glory-rs/glory", rev = "4803e99456b1a37d1425521e12af8aa3e274c6dc" }
+glory-render = { git = "https://github.com/glory-rs/glory", rev = "4803e99456b1a37d1425521e12af8aa3e274c6dc" }
+glory-runtime-types = { git = "https://github.com/glory-rs/glory", rev = "4803e99456b1a37d1425521e12af8aa3e274c6dc" }
+glory-style = { git = "https://github.com/glory-rs/glory", rev = "4803e99456b1a37d1425521e12af8aa3e274c6dc" }

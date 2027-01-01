@@ -2,7 +2,7 @@
 <html><head><meta charset="utf-8"><title>Word</title>
 <style>
 *{box-sizing:border-box}html,body{height:100%;margin:0}body{display:flex;flex-direction:column;background:#e8eaee;color:#20242a;font:14px system-ui,sans-serif}
-main{overflow:auto;padding:12px;flex:1;min-height:0}.writer-page{background:white;color:#15191c;box-shadow:0 1px 5px #0003;margin:auto;width:min(100%,var(--writer-page-width,210mm));min-height:95%;padding:clamp(16px,5vw,64px);font:11pt Arial,'Microsoft YaHei',sans-serif}
+.writer-window{outline:none;white-space:pre-wrap}#body main{padding:0;overflow:visible}.writer-page{background:white;color:#15191c;box-shadow:0 1px 5px #0003;margin:auto;width:min(100%,var(--writer-page-width,210mm));min-height:95%;padding:clamp(16px,5vw,64px);font:11pt Arial,'Microsoft YaHei',sans-serif}
 @media screen {
   .writer-page {
     width: var(--writer-page-width, 210mm);
@@ -11,7 +11,7 @@ main{overflow:auto;padding:12px;flex:1;min-height:0}.writer-page{background:whit
              var(--writer-margin-bottom, 25.4mm) var(--writer-margin-left, 25.4mm);
   }
 }
-#body{min-height:50vh;outline:none;overflow-wrap:anywhere;white-space:pre-wrap}.writer-page img{max-width:100%;height:auto}.writer-page table{border-collapse:collapse;max-width:100%}.writer-page td{border:1px solid #9ca3af;padding:4px}.writer-page .writer-page-break{border-top:1px dashed #bac2cb;margin:14px 0}
+#body{min-height:50vh;outline:none;overflow-wrap:anywhere}.writer-page img{max-width:100%;height:auto}.writer-page table{border-collapse:collapse;max-width:100%}.writer-page td{border:1px solid #9ca3af;padding:4px}.writer-page .writer-page-break{border-top:1px dashed #bac2cb;margin:14px 0}
 #message:not(:empty){padding:3px 12px;color:#475970;font-size:12px}
 </style></head>
 <body><script type="module" src="./office-editor.js"></script></body></html>

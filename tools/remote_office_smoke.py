@@ -36,7 +36,7 @@ def main():
 
         def edit(app, host, extra):
             content(app, '.reader-paper').get_by_role('button', name='Edit Word document').click()
-            editor = content(app, '#body[contenteditable="true"]')
+            editor = content(app, '#body .writer-window[contenteditable="true"]')
             save = editor.get_by_role('button', name='Save to server')
             expect(save).to_be_disabled()
             line = editor.locator('.writer-surface-run').filter(has_text='Offline document preview').first

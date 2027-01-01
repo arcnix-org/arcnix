@@ -955,7 +955,7 @@ impl Reader {
     }
 }
 
-pub(crate) fn edit_message(ui: &Ui, id: u64, web: &wry::WebView, message: &str) {
+pub(crate) fn edit_message(ui: &Ui, id: u64, message: &str) {
     if !ui.state.with(|s| {
         s.local_desktop == Some(local_desktop::Target::Native)
             || s.office
@@ -992,40 +992,6 @@ pub(crate) fn edit_message(ui: &Ui, id: u64, web: &wry::WebView, message: &str) 
             doc.dirty = false;
             doc.error.clear();
         }),
-        _ => {
-            let model = if let Some(model) = message.strip_prefix("model\n") {
-                Arc::from(model)
-            } else if let Some((revision, text)) = message
-                .strip_prefix("plain\n")
-                .and_then(|s| s.split_once('\n'))
-            {
-                let Ok(revision) = revision.parse::<u64>() else {
-                    return;
-                };
-                let Some(previous) = ui.state.with(|s| s.office.files.get(&id)?.draft.clone())
-                else {
-                    return;
-                };
-                let Ok(base) = serde_json::from_str(&previous) else {
-                    return;
-                };
-                let model =
-                    syntra_doc_engine::writer::writer_content_with_text(&base, text).to_string();
-                let literal = serde_json::to_string(&model).expect("serializing a string");
-                let _ =
-                    web.evaluate_script(&format!("window.officeRestore?.({revision},{literal})"));
-                Arc::from(model)
-            } else {
-                return;
-            };
-            ui.state.revise(|s| {
-                let Some(doc) = s.office.files.get_mut(&id) else {
-                    return;
-                };
-                doc.draft = Some(model);
-                doc.dirty = true;
-                doc.error.clear();
-            });
-        }
+        _ => {}
     }
 }

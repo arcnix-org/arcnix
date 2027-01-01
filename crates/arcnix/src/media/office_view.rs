@@ -52,12 +52,17 @@ fn resource(
                 "text/javascript",
                 Cow::Borrowed(include_bytes!("../../assets/office-editor.js")),
             ),
-            ("GET", "/writer-surface.js", Some(_)) => (
-                "text/javascript",
-                Cow::Borrowed(syntra_office_ui::WRITER_SURFACE_JS),
-            ),
-            ("GET", "/model.json", Some(model)) => {
-                ("application/json", Cow::Owned(model.as_bytes().to_vec()))
+            ("GET", "/writer.html", Some(model)) => {
+                match syntra_print::writer_editor::render(model) {
+                    Ok(page) => (
+                        "text/html; charset=utf-8",
+                        Cow::Owned(page.html.into_bytes()),
+                    ),
+                    Err(error) => {
+                        response = response.status(422);
+                        ("text/plain; charset=utf-8", Cow::Owned(error.into_bytes()))
+                    }
+                }
             }
             _ => {
                 response = response.status(404);
@@ -119,7 +124,8 @@ struct View {
     #[cfg(target_os = "macos")]
     surface: crate::mac_surface::Surface,
     document: Arc<Document>,
-    editing: bool,
+    writer_base: Option<Arc<str>>,
+    valid: bool,
     messages: mpsc::Receiver<String>,
     bounds: Option<Viewport>,
 }
@@ -136,6 +142,7 @@ impl View {
     ) -> Result<Self> {
         let source = document.clone();
         let (send, messages) = mpsc::channel();
+        let writer_base = draft.clone();
         let editing = draft.is_some();
         let limit = syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES;
         let (chinese, dirty, remote, editable) = ui.state.with(|s| {
@@ -222,7 +229,8 @@ impl View {
             surface,
             document,
             messages,
-            editing,
+            writer_base,
+            valid: true,
             bounds: None,
         })
     }
@@ -323,7 +331,7 @@ impl Host {
         let theme = ui.state.with(OfficeTheme::current);
         for (id, page, document, draft, bounds) in documents {
             if self.views.get(&id).is_none_or(|v| {
-                !Arc::ptr_eq(&v.document, &document) || v.editing != draft.is_some()
+                !Arc::ptr_eq(&v.document, &document) || v.writer_base.is_some() != draft.is_some()
             }) {
                 self.views.remove(&id);
                 if bounds.is_none() {
@@ -351,10 +359,8 @@ impl Host {
                     office_reader::browse(ui);
                 } else if bounds.is_some() && message == "edit" {
                     office_reader::begin_edit(ui, id);
-                } else if view.editing
-                    && (bounds.is_some()
-                        || message.starts_with("model\n")
-                        || message.starts_with("plain\n"))
+                } else if let Some(base) = view.writer_base.as_deref()
+                    && (bounds.is_some() || message.starts_with("patch\n") || message == "dirty")
                     && ui.state.with(|s| {
                         s.office
                             .files
@@ -362,7 +368,25 @@ impl Host {
                             .is_some_and(|d| d.draft.is_some() && !d.is_saving())
                     })
                 {
-                    office_reader::edit_message(ui, id, &view.web, &message);
+                    if let Some(data) = message.strip_prefix("patch\n") {
+                        let result = syntra_print::writer_editor::apply(base, data);
+                        view.valid = result.is_ok();
+                        let error = serde_json::to_string(&result.as_ref().err()).unwrap();
+                        let _ = view
+                            .web
+                            .evaluate_script(&format!("window.officeApplied?.({error})"));
+                        ui.state.revise(|s| {
+                            if let Some(doc) = s.office.files.get_mut(&id) {
+                                doc.dirty = true;
+                                if let Ok(model) = result {
+                                    doc.draft = Some(Arc::from(model));
+                                    doc.error.clear();
+                                }
+                            }
+                        });
+                    } else if view.valid || matches!(message.as_str(), "discard" | "dirty") {
+                        office_reader::edit_message(ui, id, &message);
+                    }
                 }
             }
             if bounds != view.bounds {
