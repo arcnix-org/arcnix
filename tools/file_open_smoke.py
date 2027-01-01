@@ -32,8 +32,9 @@ def main():
         (peer.root / 'report.reportdoc').write_text('<h1>Custom report</h1>')
         config = peer.config([peer.profile('File associations')], out,
                              file_associations={'legacyopen': {'default': 'code'}})
-        with Desktop(out / 'desktop', config,
-                     extra_env={'WEBVIEW2_USER_DATA_FOLDER': ''}) as app:
+        # Use the fixture's unique WebView2 folder so the preview and shell
+        # are discoverable on the same test-only debugging endpoint.
+        with Desktop(out / 'desktop', config) as app:
             page = app.page
             app.connect()
             chooser = page.get_by_role('dialog', name='Open with', exact=True)
