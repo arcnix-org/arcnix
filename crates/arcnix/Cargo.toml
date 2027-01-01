@@ -58,8 +58,9 @@ devet-git.workspace = true
 devet-explorer.workspace = true
 portable-pty.workspace = true
 flate2.workspace = true
-hayro.workspace = true
 syntra-export.workspace = true
+syntra-pdf-core.workspace = true
+syntra-pdf-ui.workspace = true
 syntra-doc-engine.workspace = true
 tempfile.workspace = true
 pulldown-cmark = { workspace = true, features = ["html"] }

@@ -2913,6 +2913,7 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
                     include_str!("../assets/browser-viewport.js"),
                     include_str!("../assets/video-player.js"),
                     include_str!("../assets/image-viewer.js"),
+                    syntra_pdf_ui::TEXT_LAYOUT,
                     include_str!("../assets/pdf-reader.js"),
                     include_str!("../assets/devet-events.js"),
                     include_str!("../assets/workspace-search.js"),
@@ -2929,12 +2930,13 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
             height: 980.,
             css: format!(
                 // Not `@scope`: WKWebView on macOS 13 is WebKit 16, which drops the whole block.
-                "@layer sapid-settings {{ {} }}\n{}\n{}\n{}\n{}",
+                "@layer sapid-settings {{ {} }}\n{}\n{}\n{}\n{}\n{}",
                 scoped_css::scope(
                     sapid::STRUCTURAL_CSS,
                     ".settings-segment-field, .settings-select-field"
                 ),
                 APP_CSS,
+                syntra_pdf_ui::TEXT_CSS,
                 icons::css(),
                 folder_icons::css(),
                 desktop_customization_ui::customization_css(),

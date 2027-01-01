@@ -134,7 +134,6 @@ dependencies = [
  "glitty-core",
  "glory",
  "gtk",
- "hayro",
  "kartis",
  "keyring",
  "keyring-core",
@@ -153,6 +152,8 @@ dependencies = [
  "ssh2",
  "syntra-doc-engine",
  "syntra-export",
+ "syntra-pdf-core",
+ "syntra-pdf-ui",
  "tao",
  "tempfile",
  "time",
@@ -918,7 +919,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1099,7 +1100,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1259,7 +1260,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1710,7 +1711,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps 9.0.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3728,7 +3729,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4011,7 +4012,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4597,7 +4598,7 @@ dependencies = [
 [[package]]
 name = "syntra-core"
 version = "0.1.0"
-source = "git+https://github.com/taidge/syntra?branch=main#941848ac8d5d8d10faa23deb0358530fcd89b33b"
+source = "git+https://github.com/taidge/syntra?branch=main#a9d0f211838f361038081d7fca2dae5639f2c887"
 dependencies = [
  "chrono",
  "serde",
@@ -4608,7 +4609,7 @@ dependencies = [
 [[package]]
 name = "syntra-doc-engine"
 version = "0.1.0"
-source = "git+https://github.com/taidge/syntra?branch=main#941848ac8d5d8d10faa23deb0358530fcd89b33b"
+source = "git+https://github.com/taidge/syntra?branch=main#a9d0f211838f361038081d7fca2dae5639f2c887"
 dependencies = [
  "chrono",
  "intl",
@@ -4622,7 +4623,7 @@ dependencies = [
 [[package]]
 name = "syntra-export"
 version = "0.1.0"
-source = "git+https://github.com/taidge/syntra?branch=main#941848ac8d5d8d10faa23deb0358530fcd89b33b"
+source = "git+https://github.com/taidge/syntra?branch=main#a9d0f211838f361038081d7fca2dae5639f2c887"
 dependencies = [
  "base64 0.22.1",
  "calamine",
@@ -4644,9 +4645,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "syntra-pdf-core"
+version = "0.1.0"
+source = "git+https://github.com/taidge/syntra?branch=main#a9d0f211838f361038081d7fca2dae5639f2c887"
+dependencies = [
+ "anyhow",
+ "getrandom 0.4.3",
+ "hayro",
+ "lopdf",
+ "serde",
+ "serde_json",
+ "ttf-parser",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "syntra-pdf-ui"
+version = "0.1.0"
+source = "git+https://github.com/taidge/syntra?branch=main#a9d0f211838f361038081d7fca2dae5639f2c887"
+dependencies = [
+ "glory",
+ "serde",
+ "syntra-pdf-core",
+]
+
+[[package]]
 name = "syntra-print"
 version = "0.1.0"
-source = "git+https://github.com/taidge/syntra?branch=main#941848ac8d5d8d10faa23deb0358530fcd89b33b"
+source = "git+https://github.com/taidge/syntra?branch=main#a9d0f211838f361038081d7fca2dae5639f2c887"
 dependencies = [
  "base64 0.22.1",
  "image",
@@ -4761,7 +4787,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5062,6 +5088,12 @@ name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
+
+[[package]]
+name = "ttf-parser"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
 name = "typed-path"
@@ -5503,7 +5535,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
