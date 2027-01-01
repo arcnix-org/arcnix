@@ -44,6 +44,7 @@ objc2-core-graphics = { version = "0.3", default-features = false }
 objc2-foundation = { version = "0.3", default-features = false }
 objc2-quartz-core = { version = "0.3", default-features = false }
 openssl-sys = "0.9"
+phosphor-svgs = "0.5.0"
 png = "0.18.1"
 percent-encoding = "2"
 portable-pty = "0.9"
@@ -61,6 +62,8 @@ similar = "3.2.1"
 ssh2 = { git = "https://github.com/glory-rs/ssh2-rs.git", branch = "master" }
 syntra-doc-engine = { git = "https://github.com/taidge/syntra", branch = "main" }
 syntra-export = { git = "https://github.com/taidge/syntra", branch = "main" }
+# Only the DOCX model/DOM adapter is public at this revision. Glory owns the controls.
+syntra-office-ui = { git = "https://github.com/taidge/syntra", rev = "84ac415640cf8bc336dec07f8103e46ec1e5d3e6" }
 syntra-pdf-core = { git = "https://github.com/taidge/syntra", branch = "main" }
 syntra-pdf-ui = { git = "https://github.com/taidge/syntra", branch = "main" }
 tao = "0.38"

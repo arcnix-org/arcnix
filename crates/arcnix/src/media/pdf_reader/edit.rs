@@ -31,7 +31,7 @@ pub enum Change {
     Move(usize),
     Delete,
     Highlight([f64; 4]),
-    Text([f64; 2], String),
+    Text([f64; 2], String, f32, [f32; 3]),
 }
 pub struct Changed {
     pub(super) snapshot: Snapshot,
@@ -104,7 +104,7 @@ impl History {
                             height: (b.y - a.y).abs() as f32,
                         }
                     }
-                    Change::Text([x, y], text) => {
+                    Change::Text([x, y], text, size, color) => {
                         let p = point(*x, *y);
                         font = if text.is_ascii() {
                             include_bytes!("../../../assets/pdf-fonts/syntra-compact.ttf")
@@ -114,8 +114,8 @@ impl History {
                         Edit::Text {
                             x: p.x as f32,
                             y: p.y as f32,
-                            size: 14.,
-                            color: [0.1, 0.15, 0.22],
+                            size: *size,
+                            color: *color,
                             text: text.clone(),
                         }
                     }
@@ -187,14 +187,6 @@ impl History {
     }
 }
 
-#[derive(Default, Clone, Copy, PartialEq)]
-pub(super) enum Tool {
-    #[default]
-    Select,
-    Highlight,
-    Text,
-}
-
 fn editable(s: &State, window: u32) -> bool {
     let doc = s.office.selected(window);
     !doc.pdf.protected
@@ -206,7 +198,7 @@ fn change(ui: &Ui, window: u32, make: impl FnOnce(&Document) -> Option<Change>) 
             return;
         }
         let doc = s.office.selected_mut(window);
-        if doc.is_saving() || !doc.pdf.ready() || !doc.pdf.editing {
+        if doc.is_saving() || !doc.pdf.ready() {
             return;
         }
         let r = &mut doc.pdf;
@@ -218,194 +210,124 @@ fn change(ui: &Ui, window: u32, make: impl FnOnce(&Document) -> Option<Change>) 
     })
 }
 
-pub(super) fn toggle(ui: Ui, window: u32) -> impl Widget {
+#[derive(serde::Deserialize)]
+struct Request {
+    id: String,
+    page: usize,
+    action: String,
+    coords: Option<[f64; 4]>,
+    text: Option<String>,
+    size: Option<f32>,
+    color: Option<[f32; 3]>,
+}
+impl Request {
+    fn operation(self, r: &Document) -> Option<Change> {
+        let coords = self
+            .coords
+            .filter(|a| a.iter().all(|n| (0.0..=1.0).contains(n)));
+        Some(match self.action.as_str() {
+            "undo" if r.undo => Change::Undo,
+            "redo" if r.redo => Change::Redo,
+            "left" => Change::Rotate(-90),
+            "right" => Change::Rotate(90),
+            "earlier" if r.page > 1 => Change::Move(r.page - 2),
+            "later" if r.page < r.total => Change::Move(r.page),
+            "delete" if r.total > 1 => Change::Delete,
+            "highlight" => Change::Highlight(coords?),
+            "text" => {
+                let [x, y, ..] = coords?;
+                let text = self.text?;
+                let size = self.size?;
+                let color = self.color?;
+                if text.trim().is_empty()
+                    || text.len() > 65536
+                    || !(6.0..=96.).contains(&size)
+                    || !color.iter().all(|v| (0.0..=1.0).contains(v))
+                {
+                    return None;
+                }
+                Change::Text([x, y], text, size, color)
+            }
+            _ => return None,
+        })
+    }
+}
+
+pub(super) fn commands(ui: Ui, window: u32) -> impl Widget {
+    let state = ui.state;
+    let dispatch = move |e: Event| {
+        let Event::ValueChanged { value, .. } = e else {
+            return;
+        };
+        if value.len() > 262144 {
+            return;
+        }
+        let Ok(req) = serde_json::from_str::<Request>(&value) else {
+            return;
+        };
+        if !state.with(|s| {
+            let r = &s.office.selected(window).pdf;
+            r.serial.is_some()
+                && r.serial == req.id.parse().ok()
+                && r.page == req.page
+                && s.dialog.is_none()
+        }) {
+            return;
+        }
+        match req.action.as_str() {
+            "open" => office_reader::browse(&ui),
+            "save" | "save_as" if state.with(|s| editable(s, window)) => {
+                office_reader::save_pdf(&ui, window, req.action == "save_as")
+            }
+            _ => change(&ui, window, |r| req.operation(r)),
+        }
+    };
+    fragment((
+        col().class("pdf-command-host").fill(crate::media::office_controls::command_bar(
+            crate::media::office_controls::Mode::Pdf,
+            state.with(|s| desktop_system_settings::language(s) == arcnix_core::config::model::Language::SimplifiedChinese),
+        )),
+        text().class("hidden pdf-state").content(state.map(move |s| {
+            let doc = s.office.selected(window);
+            let r = &doc.pdf;
+            serde_json::json!({
+                "id": r.serial.unwrap_or_default().to_string(),
+                "page": r.page, "total": r.total,
+                "zh": desktop_system_settings::language(s) == arcnix_core::config::model::Language::SimplifiedChinese,
+                "editable": editable(s, window) && r.total > 0,
+                "ready": r.ready() && !doc.is_saving(),
+                "loaded": r.rendered.is_some() && !r.busy,
+                "undo": r.undo, "redo": r.redo, "dirty": doc.dirty,
+            }).to_string()
+        })),
+        input().class("hidden pdf-action").on(value_changed,dispatch)
+    ))
+}
+
+pub(super) fn status(ui: Ui, window: u32) -> impl Widget {
     let state = ui.state;
     when(
-        state.map(move |s| editable(s, window) && s.office.selected(window).pdf.total > 0),
+        state.map(move |s| {
+            let d = s.office.selected(window);
+            !d.error.is_empty()
+                || d.pdf.changing
+                || (!d.pdf.error.is_empty() && d.pdf.rendered.is_some())
+        }),
         move || {
-            sapid::button()
-                .class("button pdf-edit")
-                .label(i18n::bind("Edit PDF"))
-                .pressed(state.map(move |s| s.office.selected(window).pdf.editing))
-                .on_press(move || {
-                    state.revise(|s| {
-                        let r = &mut s.office.selected_mut(window).pdf;
-                        r.editing = !r.editing;
-                        r.tool = Tool::Select;
-                    })
-                })
+            text()
+                .class("office-message")
+                .content(i18n::bind(state.map(move |s| {
+                    let d = s.office.selected(window);
+                    if d.pdf.changing {
+                        "Editing PDF…".into()
+                    } else if !d.pdf.error.is_empty() {
+                        d.pdf.error.clone()
+                    } else {
+                        d.error.clone()
+                    }
+                })))
         },
     )
-}
-pub(super) fn toolbar(ui: Ui, window: u32) -> impl Widget {
-    let state = ui.state;
-    let edit_ui = ui.clone();
-    fragment((
-        when(
-            state.map(move |s| s.office.selected(window).pdf.editing),
-            move || {
-                let ui = edit_ui.clone();
-                let action = |name: &'static str,
-                              class: &'static str,
-                              enabled: fn(&Document) -> bool,
-                              op: fn(&Document) -> Change| {
-                    let ui = ui.clone();
-                    sapid::button()
-                        .class(class)
-                        .label(i18n::bind(name))
-                        .enabled(state.map(move |s| {
-                            let d = s.office.selected(window);
-                            !d.is_saving() && d.pdf.ready() && enabled(&d.pdf)
-                        }))
-                        .on_press(move || change(&ui, window, |r| enabled(r).then(|| op(r))))
-                };
-                let tool = |name: &'static str, class: &'static str, mode: Tool| {
-                    sapid::button()
-                        .class(class)
-                        .label(i18n::bind(name))
-                        .pressed(state.map(move |s| s.office.selected(window).pdf.tool == mode))
-                        .on_press(move || {
-                            state.revise(|s| {
-                                let r = &mut s.office.selected_mut(window).pdf;
-                                r.tool = if r.tool == mode { Tool::Select } else { mode };
-                            })
-                        })
-                };
-                let save = ui.clone();
-                let copy = ui.clone();
-                let can_save = state.map(move |s| {
-                    let d = s.office.selected(window);
-                    d.pdf.ready() && !d.is_saving() && d.dirty
-                });
-                col().class("pdf-edit-bar").fill((
-                    row().class("pdf-edit-actions").fill((
-                        action("Undo", "button pdf-undo", |r| r.undo, |_| Change::Undo),
-                        action("Redo", "button pdf-redo", |r| r.redo, |_| Change::Redo),
-                        action(
-                            "Rotate left",
-                            "button pdf-left",
-                            |_| true,
-                            |_| Change::Rotate(-90),
-                        ),
-                        action(
-                            "Rotate right",
-                            "button pdf-right",
-                            |_| true,
-                            |_| Change::Rotate(90),
-                        ),
-                        action(
-                            "Move earlier",
-                            "button pdf-earlier",
-                            |r| r.page > 1,
-                            |r| Change::Move(r.page - 2),
-                        ),
-                        action(
-                            "Move later",
-                            "button pdf-later",
-                            |r| r.page < r.total,
-                            |r| Change::Move(r.page),
-                        ),
-                        action(
-                            "Delete page",
-                            "button pdf-delete",
-                            |r| r.total > 1,
-                            |_| Change::Delete,
-                        ),
-                        tool("Highlight", "button pdf-highlight", Tool::Highlight),
-                        tool("Add text", "button pdf-text", Tool::Text),
-                        sapid::button()
-                            .class("button primary pdf-save")
-                            .label(i18n::bind("Save"))
-                            .enabled(can_save)
-                            .on_press(move || office_reader::save_pdf(&save, window, false)),
-                        sapid::button()
-                            .class("button pdf-copy")
-                            .label(i18n::bind("Save as…"))
-                            .enabled(state.map(move |s| {
-                                let d = s.office.selected(window);
-                                d.pdf.ready() && !d.is_saving()
-                            }))
-                            .on_press(move || office_reader::save_pdf(&copy, window, true)),
-                    )),
-                    when(
-                        state.map(move |s| s.office.selected(window).pdf.tool == Tool::Text),
-                        move || {
-                            row().class("pdf-note").fill((
-                                input()
-                                    .class("pdf-note-text")
-                                    .name(i18n::bind("Annotation text"))
-                                    .value(
-                                        state.map(move |s| {
-                                            s.office.selected(window).pdf.note.clone()
-                                        }),
-                                    )
-                                    .on(value_changed, move |e| {
-                                        if let Event::ValueChanged { value, .. } = e {
-                                            state.revise(|s| {
-                                                s.office.selected_mut(window).pdf.note = value
-                                            })
-                                        }
-                                    }),
-                                text().content(i18n::bind("Click the page to place text.")),
-                            ))
-                        },
-                    ),
-                    when(
-                        state.map(move |s| s.office.selected(window).pdf.tool == Tool::Highlight),
-                        || {
-                            text()
-                                .class("pdf-note")
-                                .content(i18n::bind("Drag on the page to highlight."))
-                        },
-                    ),
-                    input()
-                        .class("hidden pdf-placement")
-                        .on(value_changed, move |e| {
-                            if let Event::ValueChanged { value, .. } = e
-                                && let Ok((id, page, coords)) =
-                                    serde_json::from_str::<(String, usize, [f64; 4])>(&value)
-                                && coords.iter().all(|v| (0.0..=1.0).contains(v))
-                            {
-                                change(&ui, window, |r| {
-                                    if r.serial != id.parse().ok() || page != r.page {
-                                        return None;
-                                    }
-                                    match r.tool {
-                                        Tool::Highlight => Some(Change::Highlight(coords)),
-                                        Tool::Text if !r.note.trim().is_empty() => Some(
-                                            Change::Text([coords[0], coords[1]], r.note.clone()),
-                                        ),
-                                        _ => None,
-                                    }
-                                });
-                            }
-                        }),
-                ))
-            },
-        ),
-        when(
-            state.map(move |s| {
-                let d = s.office.selected(window);
-                !d.error.is_empty()
-                    || d.pdf.changing
-                    || (!d.pdf.error.is_empty() && d.pdf.rendered.is_some())
-            }),
-            move || {
-                text()
-                    .class("office-message")
-                    .content(i18n::bind(state.map(move |s| {
-                        let d = s.office.selected(window);
-                        if d.pdf.changing {
-                            "Editing PDF…".into()
-                        } else if !d.pdf.error.is_empty() {
-                            d.pdf.error.clone()
-                        } else {
-                            d.error.clone()
-                        }
-                    })))
-            },
-        ),
-    ))
 }
 
 #[cfg(test)]

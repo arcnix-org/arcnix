@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use base64::Engine as _;
@@ -7,25 +6,27 @@ use base64::engine::general_purpose::STANDARD;
 pub(crate) struct Icon {
     pub id: &'static str,
     source: &'static str,
+    shapes: [&'static str; 2],
     pub label: &'static str,
     keywords: &'static str,
 }
 
-impl Icon {
-    const fn new(
-        id: &'static str,
-        source: &'static str,
-        label: &'static str,
-        keywords: &'static str,
-    ) -> Self {
-        Self {
-            id,
-            source,
-            label,
-            keywords,
+macro_rules! icon {
+    ($id:literal, $source:literal, $shape:ident, $label:literal, $keywords:literal) => {
+        Icon {
+            id: $id,
+            source: $source,
+            shapes: [
+                phosphor_svgs::style::regular::$shape,
+                phosphor_svgs::style::fill::$shape,
+            ],
+            label: $label,
+            keywords: $keywords,
         }
-    }
+    };
+}
 
+impl Icon {
     pub fn matches(&self, query: &str) -> bool {
         let label = self.label.to_ascii_lowercase();
         query.split_whitespace().all(|term| {
@@ -56,75 +57,75 @@ pub(crate) const GROUPS: &[Group] = &[
         label: "Files & work",
         colors: ["#ffdd83", "#f0ad44", "#ae6529"],
         icons: &[
-            Icon::new("projects", "puzzle-piece", "Projects", "puzzle 项目 拼图"),
-            Icon::new("work", "briefcase", "Work", "office business 工作 办公 公文包"),
-            Icon::new("documents", "file-text", "Documents", "files text 文档 文件 文本"),
-            Icon::new("notes", "note-pencil", "Notes", "writing pencil 笔记 备忘 写作"),
-            Icon::new("books", "books", "Books", "library reading 图书 阅读 书籍"),
-            Icon::new("calendar", "calendar", "Calendar", "schedule date 日历 日期 行程"),
-            Icon::new("tasks", "list-checks", "Task list", "tasks todo checklist 任务 待办 清单"),
-            Icon::new("favorites", "star", "Favorites", "bookmark rating 收藏 星标 星星"),
-            Icon::new("shared", "users-three", "Shared", "people team collaboration 共享 分享 用户 团队 人员"),
-            Icon::new("mail", "envelope", "Mail", "email inbox 邮件 信封 邮箱"),
+            icon!("projects", "puzzle-piece", PUZZLE_PIECE, "Projects", "puzzle 项目 拼图"),
+            icon!("work", "briefcase", BRIEFCASE, "Work", "office business 工作 办公 公文包"),
+            icon!("documents", "file-text", FILE_TEXT, "Documents", "files text 文档 文件 文本"),
+            icon!("notes", "note-pencil", NOTE_PENCIL, "Notes", "writing pencil 笔记 备忘 写作"),
+            icon!("books", "books", BOOKS, "Books", "library reading 图书 阅读 书籍"),
+            icon!("calendar", "calendar", CALENDAR, "Calendar", "schedule date 日历 日期 行程"),
+            icon!("tasks", "list-checks", LIST_CHECKS, "Task list", "tasks todo checklist 任务 待办 清单"),
+            icon!("favorites", "star", STAR, "Favorites", "bookmark rating 收藏 星标 星星"),
+            icon!("shared", "users-three", USERS_THREE, "Shared", "people team collaboration 共享 分享 用户 团队 人员"),
+            icon!("mail", "envelope", ENVELOPE, "Mail", "email inbox 邮件 信封 邮箱"),
         ],
     },
     Group {
         label: "Media & design",
         colors: ["#fcb7ef", "#c979dd", "#844da8"],
         icons: &[
-            Icon::new("photos", "camera", "Photos", "images pictures album 照片 摄影 相机 相册 图片"),
-            Icon::new("images", "image", "Images", "picture landscape wallpaper 图片 图像 壁纸"),
-            Icon::new("music", "music-notes", "Music", "audio songs 音乐 歌曲 音频 音符"),
-            Icon::new("videos", "film-slate", "Videos", "movie cinema 视频 电影 影片"),
-            Icon::new("headphones", "headphones", "Headphones", "audio podcast 耳机 播客 音频"),
-            Icon::new("design", "palette", "Design", "art paint 创作 设计 绘画 调色板"),
-            Icon::new("presentation", "presentation-chart", "Presentation", "slides chart 演示 幻灯片 图表"),
-            Icon::new("games", "game-controller", "Games", "controller 游戏 手柄"),
+            icon!("photos", "camera", CAMERA, "Photos", "images pictures album 照片 摄影 相机 相册 图片"),
+            icon!("images", "image", IMAGE, "Images", "picture landscape wallpaper 图片 图像 壁纸"),
+            icon!("music", "music-notes", MUSIC_NOTES, "Music", "audio songs 音乐 歌曲 音频 音符"),
+            icon!("videos", "film-slate", FILM_SLATE, "Videos", "movie cinema 视频 电影 影片"),
+            icon!("headphones", "headphones", HEADPHONES, "Headphones", "audio podcast 耳机 播客 音频"),
+            icon!("design", "palette", PALETTE, "Design", "art paint 创作 设计 绘画 调色板"),
+            icon!("presentation", "presentation-chart", PRESENTATION_CHART, "Presentation", "slides chart 演示 幻灯片 图表"),
+            icon!("games", "game-controller", GAME_CONTROLLER, "Games", "controller 游戏 手柄"),
         ],
     },
     Group {
         label: "Storage & transfers",
         colors: ["#87e7ff", "#429fd5", "#3165ba"],
         icons: &[
-            Icon::new("archive", "archive", "Archive", "zip compressed 归档 压缩 存档"),
-            Icon::new("downloads", "download-simple", "Download", "downloads receive 下载 接收"),
-            Icon::new("uploads", "upload-simple", "Upload", "uploads send 上传 发送"),
-            Icon::new("cloud", "cloud", "Cloud", "sync cloud storage 云 云端 云盘 同步"),
-            Icon::new("backups", "floppy-disk", "Backups", "restore save 备份 恢复 软盘"),
-            Icon::new("data", "database", "Data", "sql database 数据 数据库"),
-            Icon::new("drive", "hard-drive", "Drive", "disk storage 磁盘 硬盘 存储"),
-            Icon::new("package", "package", "Package", "box bundle 包裹 软件包 纸箱"),
+            icon!("archive", "archive", ARCHIVE, "Archive", "zip compressed 归档 压缩 存档"),
+            icon!("downloads", "download-simple", DOWNLOAD_SIMPLE, "Download", "downloads receive 下载 接收"),
+            icon!("uploads", "upload-simple", UPLOAD_SIMPLE, "Upload", "uploads send 上传 发送"),
+            icon!("cloud", "cloud", CLOUD, "Cloud", "sync cloud storage 云 云端 云盘 同步"),
+            icon!("backups", "floppy-disk", FLOPPY_DISK, "Backups", "restore save 备份 恢复 软盘"),
+            icon!("data", "database", DATABASE, "Data", "sql database 数据 数据库"),
+            icon!("drive", "hard-drive", HARD_DRIVE, "Drive", "disk storage 磁盘 硬盘 存储"),
+            icon!("package", "package", PACKAGE, "Package", "box bundle 包裹 软件包 纸箱"),
         ],
     },
     Group {
         label: "Development & systems",
         colors: ["#a5f4d8", "#47bcae", "#1c7d85"],
         icons: &[
-            Icon::new("code", "code", "Code", "source programming 代码 源码 编程 开发"),
-            Icon::new("terminal", "terminal-window", "Terminal", "ssh shell command 终端 命令行"),
-            Icon::new("server", "hard-drives", "Server", "host machine rack 主机 服务器"),
-            Icon::new("network", "globe", "Network", "internet web globe 网络 互联网 地球"),
-            Icon::new("tools", "wrench", "Tools", "repair utilities 工具 扳手 维修"),
-            Icon::new("settings", "gear", "Settings", "configuration preferences 设置 配置 齿轮"),
-            Icon::new("security", "lock-key", "Security", "lock private safe 安全 私密 锁"),
-            Icon::new("key", "key", "Key", "credentials token 密钥 钥匙 凭据"),
-            Icon::new("logs", "clipboard-text", "Logs", "history records reports 日志 记录 报告"),
-            Icon::new("bug", "bug", "Bug", "debug issue defect 调试 缺陷 虫子"),
-            Icon::new("link", "link-simple", "Link", "alias url 链接 快捷方式 替身"),
+            icon!("code", "code", CODE, "Code", "source programming 代码 源码 编程 开发"),
+            icon!("terminal", "terminal-window", TERMINAL_WINDOW, "Terminal", "ssh shell command 终端 命令行"),
+            icon!("server", "hard-drives", HARD_DRIVES, "Server", "host machine rack 主机 服务器"),
+            icon!("network", "globe", GLOBE, "Network", "internet web globe 网络 互联网 地球"),
+            icon!("tools", "wrench", WRENCH, "Tools", "repair utilities 工具 扳手 维修"),
+            icon!("settings", "gear", GEAR, "Settings", "configuration preferences 设置 配置 齿轮"),
+            icon!("security", "lock-key", LOCK_KEY, "Security", "lock private safe 安全 私密 锁"),
+            icon!("key", "key", KEY, "Key", "credentials token 密钥 钥匙 凭据"),
+            icon!("logs", "clipboard-text", CLIPBOARD_TEXT, "Logs", "history records reports 日志 记录 报告"),
+            icon!("bug", "bug", BUG, "Bug", "debug issue defect 调试 缺陷 虫子"),
+            icon!("link", "link-simple", LINK_SIMPLE, "Link", "alias url 链接 快捷方式 替身"),
         ],
     },
     Group {
         label: "Personal",
         colors: ["#ffc0a1", "#fb8a76", "#b64365"],
         icons: &[
-            Icon::new("home", "house", "Home", "house 家 主页 主目录"),
-            Icon::new("heart", "heart", "Heart", "love 爱心 心形"),
-            Icon::new("pin", "map-pin", "Location", "map address 位置 地点 地图 地址"),
-            Icon::new("travel", "airplane", "Travel", "flight travel 旅行 出行 飞机"),
-            Icon::new("education", "graduation-cap", "Education", "school study 学习 教育 学校"),
-            Icon::new("plant", "plant", "Plant", "nature gardening 植物 自然 园艺"),
-            Icon::new("pets", "paw-print", "Pets", "animals paw 宠物 动物 爪印"),
-            Icon::new("shopping", "shopping-bag", "Shopping", "bag purchases 购物 采购 袋子"),
+            icon!("home", "house", HOUSE, "Home", "house 家 主页 主目录"),
+            icon!("heart", "heart", HEART, "Heart", "love 爱心 心形"),
+            icon!("pin", "map-pin", MAP_PIN, "Location", "map address 位置 地点 地图 地址"),
+            icon!("travel", "airplane", AIRPLANE, "Travel", "flight travel 旅行 出行 飞机"),
+            icon!("education", "graduation-cap", GRADUATION_CAP, "Education", "school study 学习 教育 学校"),
+            icon!("plant", "plant", PLANT, "Plant", "nature gardening 植物 自然 园艺"),
+            icon!("pets", "paw-print", PAW_PRINT, "Pets", "animals paw 宠物 动物 爪印"),
+            icon!("shopping", "shopping-bag", SHOPPING_BAG, "Shopping", "bag purchases 购物 采购 袋子"),
         ],
     },
 ];
@@ -162,22 +163,11 @@ fn centered_mask(source: &str, svg: &str) -> String {
 }
 
 pub(crate) fn css() -> String {
-    let assets = include_str!("../../assets/vendor/phosphor/folder-icons.tsv")
-        .lines()
-        .filter(|line| !line.starts_with('#'))
-        .map(|line| {
-            let (name, shapes) = line.split_once('\t').expect("Phosphor icon name");
-            (
-                name,
-                shapes.split_once('\t').expect("Phosphor icon variants"),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
     let mut css = String::new();
     for group in GROUPS {
         let [light, middle, dark] = group.colors;
         for icon in group.icons {
-            let (outline, filled) = assets[icon.source];
+            let [outline, filled] = icon.shapes;
             writeln!(
                 css,
                 ".{}{{--folder-icon-mask:url(\"data:image/svg+xml;base64,{}\");\

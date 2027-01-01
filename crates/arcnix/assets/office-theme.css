@@ -1,6 +1,6 @@
 /* Keep desktop chrome separate from document and printer colors. */
 @media screen {
-  .syntra-command-bar[data-kind] {
+  .office-command-bar {
     --ink: var(--office-text);
     --muted: var(--office-muted);
     --line: var(--office-line);
@@ -10,15 +10,37 @@
     color-scheme: var(--office-scheme);
     accent-color: var(--office-fill);
   }
-  .syntra-menubar, .syntra-menu-popup, .syntra-find, .syntra-discard button {
+  .office-menubar, .office-menu-popup, .office-find, .office-discard button {
     background: var(--office-surface);
     border-color: var(--office-line);
   }
-  .syntra-toolbar select, .syntra-find input {
+  .office-toolbar select, .office-find input {
     background: var(--office-input);
     color: var(--office-text);
   }
-  .syntra-command-bar button:hover:enabled, .syntra-menu-trigger[aria-expanded='true'] {
+  .office-command-bar button:hover:enabled, .office-menu-trigger[aria-expanded='true'] {
     background: var(--tint);
   }
+}
+.office-document {display:flex!important;flex-direction:column;height:100%;min-height:0}
+.office-document [hidden] {display:none!important}
+.office-document .office-stage,.office-document .reader-paper,.office-document .writer-page,.office-document .writer-body {display:block!important}
+.office-document .office-stage {flex:1;min-height:0;overflow:auto;padding:12px}
+.office-document .office-command-bar,.office-document .office-find,.office-document .office-discard {font:13px 'Segoe UI',system-ui,sans-serif;color:var(--office-text);background:var(--office-surface)}
+.office-find,.office-discard {align-items:center;gap:6px;padding:4px 10px;border-top:1px solid var(--office-line)}
+.office-find input {color:var(--office-text);padding:5px;border-radius:4px;border:1px solid var(--office-line)}
+.office-find button,.office-discard button {border:1px solid var(--office-line)}
+.office-discard .office-abandon {color:#e35751}
+.office-document ::highlight(office-hit) {background:#ffdb60;color:black}
+.office-document .office-toolbar {border-bottom:1px solid var(--office-line)}
+@media screen {
+ html,body {margin:0;height:100%;overflow:hidden;background:var(--office-bg)}
+ .reader-paper {background:white;box-sizing:border-box;margin:0 auto;box-shadow:0 1px 5px #0003}
+ .reader-paper[data-kind=writer] {min-height:85vh;padding:var(--writer-page-margins,25.4mm)}
+ .reader-paper .writer-page-break {border-top:1px dashed #bbb;margin:14px 0}
+ .reader-paper .sheet>h1 {display:none}
+}
+@media print {
+ html,body,.office-document,.office-document .office-stage {display:block!important;height:auto!important;overflow:visible!important;padding:0!important;background:white}
+ .office-document .reader-paper,.office-document .writer-page {zoom:1!important;width:auto!important;box-shadow:none!important}
 }

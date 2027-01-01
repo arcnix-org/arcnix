@@ -1,6 +1,7 @@
 // Measure the live reading area so fitting follows window, dock, and Desktop changes.
 (() => {
     function reader(panel) {
+        const commands=pdfCommands(panel);
         let stage, sheet, documentId, savedZoom, mode = 'page', scale = 1;
         // The full page remains usable while a single viewport is refined.
         // 120 ms absorbs brief mid-scroll pauses (~100 ms) so Hayro does not
@@ -35,12 +36,11 @@
             const width = Math.max(1, Math.floor(base * scale)) + 'px';
             if (sheet.style.width !== width) sheet.style.width = width;
             fitPdfText(sheet);
+            commands.layout();
             refine();
             const label = Number((scale * 100).toFixed(1)) + '%';
             const field = panel.querySelector('.pdf-zoom-input');
             if (field !== document.activeElement) field.value = label;
-            const status = panel.querySelector('.pdf-scale');
-            if (status.textContent !== label) status.textContent = label;
             panel.querySelector('.pdf-fit').setAttribute('aria-pressed', String(mode === 'page'));
             panel.querySelector('.pdf-width').setAttribute('aria-pressed', String(mode === 'width'));
         }
@@ -51,11 +51,14 @@
         }
         const resize = new ResizeObserver(scheduleLayout);
         function sync() {
+            commands.sync();
             const nextId = panel.querySelector('.pdf-document-id')?.textContent;
             const nextSheet = panel.querySelector('.pdf-sheet');
             const nextZoom = panel.querySelector('.pdf-zoom-mode')?.textContent || 'page';
             const newDocument = documentId !== nextId;
             const newSheet = sheet !== nextSheet;
+            const samePage = !newDocument && sheet && nextSheet &&
+                sheet.querySelector('.pdf-region-page')?.textContent === nextSheet.querySelector('.pdf-region-page')?.textContent;
             if (!newDocument && !newSheet && savedZoom === nextZoom) return;
             savedZoom = nextZoom;
             mode = nextZoom === 'page' || nextZoom === 'width' ? nextZoom : 'scale';
@@ -68,24 +71,23 @@
             sheet = nextSheet;
             stage = panel?.querySelector('.pdf-stage');
             if (!stage) return;
-            stage.scrollTop = stage.scrollLeft = 0;
+            if (!samePage) stage.scrollTop = stage.scrollLeft = 0;
             if (sheet) {
                 stage.addEventListener('scroll', refine, {passive:true});
                 resize.observe(stage);
                 resize.observe(sheet);
                 layout();
             } else {
-                panel.querySelector('.pdf-scale').textContent = '';
                 panel.querySelector('.pdf-zoom-input').value = '';
             }
         }
         // Placement is normalized to the live sheet. The worker applies the inverse
         // PDF page transform, including rotation, crop and PDF's bottom-left origin.
         panel.addEventListener('pointerdown', event => {
-            if (event.button !== 0 || !sheet?.contains(event.target)) return;
+            if (event.button !== 0 || !sheet?.contains(event.target) || event.target.closest(".pdf-note")) return;
             const highlight = panel.querySelector('.pdf-highlight[aria-pressed=true]');
             if (!highlight && !panel.querySelector('.pdf-text[aria-pressed=true]')) return;
-            const target = sheet, id = documentId, page = +sheet.querySelector('.pdf-region-page').textContent;
+            const target = sheet;
             const point = e => {
                 const b = target.getBoundingClientRect();
                 return [(e.clientX-b.left)/b.width, (e.clientY-b.top)/b.height].map(x=> Math.min(1,Math.max(0,x)));
@@ -108,11 +110,7 @@
                 if (e.type !== 'pointerup' || target !== sheet || !target.isConnected) return;
                 const [u,v] = point(e);
                 if (highlight && (Math.abs(u-x)<0.002 || Math.abs(v-y)<0.002)) return;
-                const input = panel.querySelector('.pdf-placement');
-                if (!input) return;
-                input.value = JSON.stringify([String(id),page,[x,y,u,v]]);
-                input.dispatchEvent(new Event('input',{bubbles:true}));
-                input.value = '';
+                commands.place(target,[x,y,u,v]);
             }
             target.addEventListener('pointermove', move);
             target.addEventListener('pointerup', finish);
@@ -155,11 +153,12 @@
             if (!button || button.disabled || !sheet) return;
             if (button.matches('.viewer-in')) zoom(1.25);
             if (button.matches('.viewer-out')) zoom(0.8);
-            if (button.matches('.pdf-fit, .pdf-width')) {
-                mode = button.matches('.pdf-fit') ? 'page' : 'width';
-                remember();
-                layout();
-            }
+        });
+        panel.addEventListener('pdf-fit-mode', e => {
+            if (!sheet) return;
+            mode = e.detail === 'fit' ? 'page' : 'width';
+            remember();
+            layout();
         });
         panel.addEventListener('wheel', e => {
             if (!e.ctrlKey || !sheet || !stage.contains(e.target) || !e.deltaY) return;
@@ -167,6 +166,7 @@
             zoom(e.deltaY < 0 ? 1.25 : 0.8);
         }, {passive: false});
         return {sync, dispose() {
+            commands.dispose();
             clearTimeout(timer);
             stage?.removeEventListener('scroll', refine);
             resize.disconnect();
@@ -179,7 +179,7 @@
             if (!panel.isConnected) { controller.dispose(); readers.delete(panel); }
         }
         for (const panel of document.querySelectorAll('.pdf-reader')) {
-            if (!panel.querySelector('.pdf-zoom-input')) continue;
+            if (!panel.querySelector('.pdf-zoom-input') || !panel.querySelector('.pdf-state')?.textContent || !panel.querySelector('.office-toolbar')) continue;
             if (!readers.has(panel)) readers.set(panel, reader(panel));
             readers.get(panel).sync();
         }
@@ -188,13 +188,6 @@
     syncReaders();
     document.addEventListener('keydown', e => {
         const panel = document.querySelector('.desktop-window.active:not(.hidden) .pdf-reader');
-        if (panel?.getClientRects().length && (e.metaKey || e.ctrlKey) && !e.defaultPrevented &&
-            !e.isComposing && !e.altKey && !e.target.closest?.('input, textarea, select, [contenteditable]') &&
-            !document.querySelector('[role="dialog"]:not(.hidden)')) {
-            const action = {s:e.shiftKey?'pdf-copy':'pdf-save',z:e.shiftKey?'pdf-redo':'pdf-undo',y:'pdf-redo'}[e.key.toLowerCase()];
-            const button = action && panel.querySelector('.'+action);
-            if (button) { e.preventDefault(); button.click(); }
-        }
         if (!panel?.getClientRects().length ||
             e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey ||
             e.target.closest?.('input, textarea, select, [contenteditable], [role="dialog"]') ||

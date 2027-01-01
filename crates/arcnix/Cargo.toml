@@ -56,9 +56,11 @@ devet-editor.workspace = true
 devet-pattern.workspace = true
 devet-git.workspace = true
 devet-explorer.workspace = true
+phosphor-svgs.workspace = true
 portable-pty.workspace = true
 flate2.workspace = true
 syntra-export.workspace = true
+syntra-office-ui.workspace = true
 syntra-pdf-core.workspace = true
 syntra-pdf-ui.workspace = true
 syntra-doc-engine.workspace = true
@@ -71,7 +73,7 @@ base64.workspace = true
 zeroize = { workspace = true, features = ["derive"] }
 time = { workspace = true, features = ["formatting", "local-offset"] }
 arcnix-core = { workspace = true, features = ["bundled-wallpapers"] }
-glory = { workspace = true, features = ["wry"] }
+glory = { workspace = true, features = ["wry", "ssr"] }
 kartis.workspace = true
 sapid.workspace = true
 async-channel.workspace = true
