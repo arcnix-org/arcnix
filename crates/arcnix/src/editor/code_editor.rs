@@ -110,7 +110,7 @@ pub(crate) struct Editor {
     epoch: u64,
     path: String,
     document: Option<Document>,
-    draft: String,
+    buffer: super::devet::Buffer,
     pending: Option<Pending>,
     queued_read: bool,
     cancel: Arc<AtomicBool>,
@@ -170,8 +170,8 @@ impl Editor {
 
     fn encode(&self) -> anyhow::Result<Vec<u8>> {
         match &self.document {
-            Some(doc) => doc.encode(&self.draft),
-            None => arcnix_core::files::text_files::encode(&self.draft, false, false),
+            Some(doc) => doc.encode(self.buffer.text()),
+            None => arcnix_core::files::text_files::encode(self.buffer.text(), false, false),
         }
     }
 
@@ -182,7 +182,7 @@ impl Editor {
 
     fn render_preview(&mut self) {
         self.rendered = if self.preview && self.document.is_some() {
-            render_markdown(&self.draft)
+            render_markdown(self.buffer.text())
         } else {
             None
         };
@@ -267,7 +267,7 @@ fn new_editor(epoch: u64, path: &str, preview: bool) -> Editor {
         epoch,
         path: path.into(),
         document: None,
-        draft: String::new(),
+        buffer: super::devet::Buffer::open(path, ""),
         pending: None,
         queued_read: !path.is_empty(),
         cancel: Arc::new(AtomicBool::new(false)),
@@ -462,7 +462,7 @@ fn can_save(s: &State, surface: Surface) -> bool {
                 && e.epoch == s.epoch
                 && e.document
                     .as_ref()
-                    .is_some_and(|d| d.encode(&e.draft).is_ok())
+                    .is_some_and(|d| d.encode(e.buffer.text()).is_ok())
         })
 }
 
@@ -475,7 +475,7 @@ pub(crate) fn save(ui: &Ui, surface: Surface, sudo: Option<worker::TextAuthoriza
         let document = e.document.clone()?;
         Some(Action::TextSave {
             document,
-            content: e.draft.clone(),
+            content: e.buffer.text().to_owned(),
             cancel: e.cancel.clone(),
             sudo,
         })
@@ -571,7 +571,11 @@ pub(crate) fn event(
                 editor.path = document.path.clone();
                 editor.markdown = markdown(&editor.path);
                 editor.preview &= editor.markdown;
-                editor.draft = document.content.clone();
+                if saved && editor.buffer.text() == document.content {
+                    editor.buffer.saved(&editor.path);
+                } else {
+                    editor.buffer = super::devet::Buffer::open(&editor.path, &document.content);
+                }
                 editor.document = Some(document);
                 editor.dirty = false;
                 editor.saved = saved;
@@ -610,7 +614,7 @@ pub(crate) fn event(
             file_open::remember(
                 ui,
                 &path,
-                arcnix_core::files::file_associations::FileApp::TextEditor,
+                arcnix_core::files::file_associations::FileApp::Code,
             );
         }
     }
@@ -795,7 +799,7 @@ fn body(ui: Ui, surface: Surface) -> impl Widget {
                     .value(state.map(move |s| {
                         surface
                             .editor(s)
-                            .map(|e| e.draft.clone())
+                            .map(|e| e.buffer.text().to_owned())
                             .unwrap_or_default()
                     }))
                     .enabled(state.map(move |s| {
@@ -814,13 +818,14 @@ fn body(ui: Ui, surface: Surface) -> impl Widget {
                                     .filter(|e| e.pending.is_none() && !e.preview)
                                 {
                                     if value.len() <= arcnix_core::files::text_files::LIMIT {
-                                        editor.dirty = editor
-                                            .document
-                                            .as_ref()
-                                            .map_or("", |doc| doc.content.as_str())
-                                            != value;
-                                        editor.draft = value;
-                                        editor.saved = false;
+                                        match editor.buffer.replace(&value) {
+                                            Ok(dirty) => {
+                                                editor.dirty = dirty;
+                                                editor.saved = false;
+                                                editor.error.clear();
+                                            }
+                                            Err(err) => editor.error = err,
+                                        }
                                     } else {
                                         editor.error = i18n::translate("Edited file exceeds 1 MiB");
                                     }
@@ -828,10 +833,55 @@ fn body(ui: Ui, surface: Surface) -> impl Widget {
                             })
                         }
                     });
-                match surface {
-                    Surface::Desktop(_) => fragment(col().class("editor-sheet").fill(contents)),
-                    Surface::Transfer => fragment(contents),
-                }
+                col().class("editor-sheet").fill((
+                    contents,
+                    input()
+                        .class("devet-command hidden")
+                        .on(value_changed, move |event| {
+                            if let Event::ValueChanged { value, .. } = event
+                                && let Ok((op, query, pos, _)) =
+                                    serde_json::from_str::<(String, String, usize, u64)>(&value)
+                            {
+                                state.revise(|s| {
+                                    let read_only = s.demo_read_only();
+                                    if let Some(e) = surface.editor_mut(s).filter(|e| {
+                                        e.editable() && !e.preview && e.pending.is_none()
+                                    }) {
+                                        let history = matches!(op.as_str(), "undo" | "redo");
+                                        if history && read_only {
+                                            return;
+                                        }
+                                        e.dirty = e.buffer.command(&op, &query, pos);
+                                        if history {
+                                            e.saved = false;
+                                        }
+                                    }
+                                });
+                            }
+                        }),
+                    text()
+                        .class("devet-syntax hidden")
+                        .content(state.map(move |s| {
+                            surface
+                                .editor(s)
+                                .map(|e| e.buffer.syntax())
+                                .unwrap_or_default()
+                        })),
+                    input()
+                        .class("devet-range hidden")
+                        .on(value_changed, move |event| {
+                            if let Event::ValueChanged { value, .. } = event
+                                && let Ok((first, end)) =
+                                    serde_json::from_str::<(usize, usize)>(&value)
+                            {
+                                state.revise(|s| {
+                                    if let Some(e) = surface.editor_mut(s) {
+                                        e.buffer.show(first, end)
+                                    }
+                                });
+                            }
+                        }),
+                ))
             },
         ),
         when(
@@ -992,7 +1042,7 @@ fn active(s: &State) -> Option<Surface> {
 fn copilot_text(s: &State) -> Option<(String, String)> {
     let editor = active(s)?.editor(s)?;
     (editor.document.is_some() && !editor.path.is_empty() && editor.pending.is_none())
-        .then(|| (editor.path.clone(), editor.draft.clone()))
+        .then(|| (editor.path.clone(), editor.buffer.text().to_owned()))
 }
 
 fn ask_copilot(ui: &Ui) {
@@ -1085,6 +1135,7 @@ pub(crate) fn menubar(ui: Ui) -> impl Widget {
             (
                 fragment(
                     [
+                        ("Find", "find"),
                         ("Undo", "undo"),
                         ("Redo", "redo"),
                         ("Cut", "cut"),
@@ -1285,7 +1336,7 @@ pub(crate) fn dialogs(ui: Ui) -> impl Widget {
         move || {
             modal(
                 ui.clone(),
-                "Text Editor",
+                "Code Editor",
                 body(ui.clone(), Surface::Transfer),
                 buttons(ui.clone(), Surface::Transfer),
             )

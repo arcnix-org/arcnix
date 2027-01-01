@@ -836,7 +836,7 @@ SSH 保活	SSH keepalive
 使用应用的默认连接设置	Use application connection defaults
 编辑文件	Edit file
 编辑远程文件	Edit remote file
-文本编辑器	Text Editor
+代码编辑器	Code Editor
 文件内容	File contents
 正在读取远程文件…	Loading remote file…
 编辑后的文件超过 1 MiB	Edited file exceeds 1 MiB
@@ -2700,8 +2700,8 @@ Player 无法识别受支持的视频格式	Player could not identify a supporte
 终端设置	Terminal settings
 关闭终端设置	Close terminal settings
 关闭文件设置	Close Files settings
-文本编辑器设置	Text Editor settings
-关闭文本编辑器设置	Close Text Editor settings
+代码编辑器设置	Code Editor settings
+关闭代码编辑器设置	Close Code Editor settings
 播放器设置	Player settings
 关闭播放器设置	Close Player settings
 新标签位置	New tab position
@@ -4882,3 +4882,4 @@ Arcnix 无法在此安装缺少的程序：已发布的软件包需要更新的�
 正在检查版本…	Checking the versions…
 Arcnix 尚未运行这些程序。“检查版本”会将它们各运行一次，且只使用 --version。	Arcnix has not run these programs. Check versions runs each of them once, with --version only.
 检查版本	Check versions
+查找	Find

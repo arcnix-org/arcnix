@@ -51,10 +51,11 @@ copilot-local-commands = []
 octoscode = []
 
 [dependencies]
+glitty-core.workspace = true
+devet-editor.workspace = true
 portable-pty.workspace = true
 flate2.workspace = true
 hayro.workspace = true
-syntra-office-ui.workspace = true
 syntra-export.workspace = true
 syntra-doc-engine.workspace = true
 tempfile.workspace = true
@@ -109,11 +110,6 @@ windows = { workspace = true, features = ["Win32_Security_Cryptography", "Win32_
 arcnix-core = { workspace = true, features = ["bundled-wallpapers", "test-support"] }
 # Runtime packages for the copilot's download tests.
 zip = { workspace = true, features = ["deflate-flate2"] }
-
-[build-dependencies]
-flate2.workspace = true
-base64.workspace = true
-serde_json.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
 winresource.workspace = true

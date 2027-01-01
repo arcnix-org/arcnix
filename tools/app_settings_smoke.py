@@ -57,7 +57,7 @@ def check_short_app_drawers(out):
             'button', name='Read-write mode', exact=True).click()
         expect(page.locator('.connection-state')).to_have_text('Connected locally', timeout=30000)
         for label, app_class in (
-            ('Terminal', 'terminal'), ('Files', 'files'), ('Text Editor', 'editor'), ('Player', 'player'),
+            ('Terminal', 'terminal'), ('Files', 'files'), ('Code Editor', 'editor'), ('Player', 'player'),
         ):
             app.application(label)
             window = page.locator(f'.desktop-window.active.app-{app_class}')
@@ -166,10 +166,10 @@ def main():
                 app.open_in(destination)
                 active = page.locator('.desktop-window.app-terminal.active')
                 expect(active.locator('.terminal-status')).to_have_text('Interactive SSH')
-                active.locator('.xterm-helper-textarea').focus()
+                active.locator('.glitty textarea').focus()
                 page.keyboard.type('pwd')
                 page.keyboard.press('Enter')
-                expect(active.locator('.xterm-accessibility-tree')).to_contain_text('/' + folder)
+                expect(active.locator('.glitty-lines')).to_contain_text('/' + folder)
 
             terminal('New Terminal tab')
             first = page.locator('.tab-window-app-terminal-0')
@@ -178,10 +178,10 @@ def main():
                                 r'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize') as key:
                 native = 'light' if winreg.QueryValueEx(key, 'AppsUseLightTheme')[0] else 'dark'
             expect(surface).to_have_attribute('data-terminal-scheme', native)
-            surface.locator('.xterm-helper-textarea').focus()
+            surface.locator('.glitty textarea').focus()
             page.keyboard.type('ansi')
             page.keyboard.press('Enter')
-            rows = surface.locator('.xterm-rows')
+            rows = surface.locator('.glitty-lines')
             red = rows.get_by_text('RED', exact=True)
             parameter = rows.get_by_text('--version', exact=True)
             expect(red).to_be_visible()
@@ -218,13 +218,13 @@ def main():
                     expect(surface.locator('.xterm-viewport')).to_have_css('background-color', color)
                     for token in (red, parameter):
                         eventually(lambda: contrast(token.evaluate("e => getComputedStyle(e).color"), color) >= 4.5)
-                    surface.locator('.xterm-helper-textarea').press('Control+Shift+a')
+                    surface.locator('.glitty textarea').press('Control+Shift+a')
                     # Selected glyphs themselves carry the DOM renderer's selection colors.
                     selected = rows.locator('.xterm-decoration-top').filter(has_text='--version')
                     expect(selected).to_be_visible()
                     fg, bg = selected.evaluate("e => [getComputedStyle(e).color, getComputedStyle(e).backgroundColor]")
                     assert contrast(fg, bg) >= 4.5 and contrast(bg, color) >= 3, (palette, scheme, fg, bg)
-                    surface.locator('.xterm-screen').click(position={'x': 12, 'y': 10})
+                    surface.locator('.glitty-lines').click(position={'x': 12, 'y': 10})
                     expect(selected).to_have_count(0)
             choose('Font size', '18 px')
             expect(dialog.get_by_role('combobox', name='Font family', exact=True)).to_have_text('Default')
@@ -232,7 +232,7 @@ def main():
             dialog.get_by_role('radio', name='Underline', exact=True).check()
             dialog.get_by_role('radio', name='Off', exact=True).check()
             close_settings()
-            expect(first.locator('.xterm-rows')).to_have_css('font-size', '18px')
+            expect(first.locator('.glitty-lines')).to_have_css('font-size', '18px')
             terminal('New Terminal window')
             second = page.locator('.tab-window-app-terminal-1')
             expect(second.locator('.terminal-tab')).to_have_count(1)
@@ -240,8 +240,8 @@ def main():
             expect(first.locator('.app-settings-drawer')).to_be_hidden()
             second.locator('.app-settings-dismiss').press('Escape')
             expect(dialog).to_be_hidden()
-            expect(second.locator('.xterm-helper-textarea')).to_be_focused()
-            expect(second.locator('.xterm-accessibility-tree')).to_contain_text('/Projects')
+            expect(second.locator('.glitty textarea')).to_be_focused()
+            expect(second.locator('.glitty-lines')).to_contain_text('/Projects')
             settings('terminal')
             terminal('New Terminal tab')
             expect(second.locator('.terminal-tab')).to_have_count(2)
@@ -334,7 +334,7 @@ def main():
                 expect(close_session).to_have_count(remaining)
             expect(page.locator('.desktop-window.app-terminal:visible')).to_have_count(0)
             app.application('Terminal')
-            expect(window.locator('.xterm-helper-textarea')).to_be_visible()
+            expect(window.locator('.glitty textarea')).to_be_visible()
             expect(window.locator('.app-settings-drawer')).to_be_hidden()
             print('Verified terminal settings drawer, live terminal preview, folder routing and persistence after relaunch.')
 

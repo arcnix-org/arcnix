@@ -24,8 +24,8 @@ def main():
             app.connect()
             app.application('Terminal')
             surface = page.locator('.terminal-surface')
-            reader = surface.locator('.xterm-accessibility-tree')
-            keyboard = surface.locator('.xterm-helper-textarea')
+            reader = surface.locator('.glitty-lines')
+            keyboard = surface.locator('.glitty textarea')
             tabs = page.locator('.terminal-tabs .terminal-tab')
             new_tab = page.locator('.terminal-new-tab')
             menu = page.locator('.terminal-context-menu')
@@ -91,8 +91,8 @@ def main():
                     index: [...element.children].findIndex(row => row.textContent.trim() === value)
                 })''', value)
                 assert info['index'] >= 0, 'Expected fixture output row is absent'
-                box = surface.locator('.xterm-screen').bounding_box()
-                cell = surface.locator('.xterm').evaluate('''element => {
+                box = surface.locator('.glitty-lines').bounding_box()
+                cell = surface.locator('.glitty').evaluate('''element => {
                     const canvas = document.createElement('canvas');
                     const context = canvas.getContext('2d');
                     const style = getComputedStyle(element);

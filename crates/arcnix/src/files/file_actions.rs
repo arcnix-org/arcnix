@@ -332,7 +332,7 @@ pub(crate) fn drop_input(ui: Ui, window: u32) -> impl Widget {
 fn drop_files(ui: &Ui, window: u32, drop: Drop) {
     let valid = ui.state.with(|s| {
         (match drop.target {
-            DropTarget::TextEditor { window } => text_editor::accepts_drop(s, window),
+            DropTarget::TextEditor { window } => code_editor::accepts_drop(s, window),
             DropTarget::Terminal { .. } => server_desktop::visible(s) && s.dialog.is_none(),
             _ => available(s),
         }) && s.workbench.window_visible(WorkspacePage::Files(window))
@@ -356,12 +356,12 @@ fn drop_files(ui: &Ui, window: u32, drop: Drop) {
     match drop.target {
         DropTarget::Terminal { session } => ui.terminal_drop_paths(session, &paths),
         DropTarget::TextEditor { window } => {
-            ui.focus_desktop_app(text_editor::window_page(window));
+            ui.focus_desktop_app(code_editor::window_page(window));
             for entry in entries
                 .iter()
                 .filter(|entry| !entry.directory && !entry.symlink)
             {
-                text_editor::open(ui, &entry.path);
+                code_editor::open(ui, &entry.path);
             }
         }
         DropTarget::Desktop { action } => start(ui, FileAction::Desktop(action), paths),

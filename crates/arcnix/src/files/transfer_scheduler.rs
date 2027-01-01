@@ -32,7 +32,6 @@ impl State {
                 || self.queue_paused
                 || self.system_task_running
                 || self.deletion.is_some()
-                || !self.code.pending.is_empty()
                 || self.properties.as_ref().is_some_and(|p| p.is_running())
             {
                 return;
@@ -50,7 +49,6 @@ impl State {
                 || session.queue_paused
                 || session.system_task_running
                 || session.deletion.is_some()
-                || !session.code.pending.is_empty()
                 || session.properties.as_ref().is_some_and(|p| p.is_running())
             {
                 return;

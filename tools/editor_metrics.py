@@ -100,10 +100,10 @@ def open_file(app, row):
     row.dblclick()
     code = app.code(poll_ms=INTERVAL_MS)
     # Prove that the requested document renders and accepts a real edit.
-    rendered = """text => Array.from(document.querySelectorAll('.monaco-editor .view-line'))
+    rendered = """text => Array.from(document.querySelectorAll('.editor-code-lines > div'))
         .some(line => line.getClientRects().length && line.textContent.includes(text))"""
     code.wait_for_function(rendered, arg="arcnix_probe", timeout=30000)
-    area = code.locator(".monaco-editor:visible textarea.inputarea").first
+    area = code.locator(".remote-editor-content:visible").first
     area.press("Control+Home")
     code.keyboard.insert_text("ready_")
     code.wait_for_function(rendered, arg="ready_arcnix_probe")
@@ -111,10 +111,9 @@ def open_file(app, row):
 
 
 def close_editor(app):
-    host = app.page.locator(".app-code .desktop-window-titlebar")
-    host.get_by_role("button", name="Close application", exact=True).click()
-    app.page.locator(".app-code .editor-discard").get_by_role(
-        "button", name="Discard changes", exact=True).click()
+    host = app.page.locator(".remote-editor-modal")
+    host.get_by_role("button", name="Close dialog", exact=True).click()
+    host.get_by_role("button", name="Discard changes", exact=True).click()
     host.wait_for(state="detached")
 
 
@@ -128,7 +127,7 @@ def snapshot(app, read):
         "host_bytes": host, "webview_bytes": webview, "tree_bytes": tree,
         "webview_count": count, "webview_pids": sorted(pids),
         "pages": len(pages),
-        "editor_pages": sum(page.url.startswith("http://arcnixcode.localhost/") for page in pages),
+        "editor_pages": app.page.locator(".editor-sheet").count(),
     }
 
 
@@ -165,14 +164,12 @@ def editor_cycles(app, probe, read, *, cycles=None, idle_ms=1000):
             history.append({
                 "cycle": index + 1, "opening": opening,
                 "ready": ready, "closed": closed, "idle": idle,
-                "editor_page_closed": code.is_closed(),
+                "editor_page_closed": not code.locator(".editor-sheet").count(),
                 "released": difference(ready, idle),
                 "from_initial_idle": difference(idle, result["initial_idle"]),
                 "from_first_close": difference(idle, first_idle),
             })
-        # Never mistake the previous editor page for a newly opened one.
-        if not code.is_closed():
-            code.wait_for_event("close", timeout=10000)
+        code.locator(".editor-sheet").wait_for(state="detached",timeout=10000)
         if probe.read_bytes() != SOURCE:
             raise RuntimeError("The input file changed during the benchmark")
     if history:

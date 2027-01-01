@@ -273,7 +273,7 @@ def main():
             assert list(manifest.parent.parent.glob('.removed-nginx-demo.*/project/html/index.html'))
             checks.append('Docker and App Center share the Compose installer; removing the selected project refreshes both views and archives its configuration and content')
 
-            enter('Terminal');reader=p.locator('.terminal-surface .xterm-accessibility-tree');keyboard=p.locator('.terminal-surface .xterm-helper-textarea')
+            enter('Terminal');reader=p.locator('.terminal-surface .glitty-lines');keyboard=p.locator('.terminal-surface .glitty textarea')
             expect(p.locator('.terminal-status')).to_have_text('Interactive SSH')
             keyboard.focus();p.keyboard.type('cd /work');p.keyboard.press('Enter');p.keyboard.type('echo SESSION_SURVIVES_CLIENT');p.keyboard.press('Enter');expect(reader).to_contain_text('SESSION_SURVIVES_CLIENT')
             p.locator('.terminal-overflow').click();fits_desktop(p.locator('.terminal-context-menu'));p.keyboard.press('Escape');expect(p.locator('.terminal-context-menu')).to_have_count(0)
@@ -284,7 +284,7 @@ def main():
             app.screenshot('compact-terminal.png')
             saved=read_desktop_settings(prefs);assert 'SESSION_SURVIVES_CLIENT' not in json.dumps(saved)
             app.stop();app.launch();p=app.page;p.on('pageerror',lambda e:errors.append(str(e)))
-            app.connect();enter('Terminal');reader=p.locator('.terminal-surface .xterm-accessibility-tree');keyboard=p.locator('.terminal-surface .xterm-helper-textarea')
+            app.connect();enter('Terminal');reader=p.locator('.terminal-surface .glitty-lines');keyboard=p.locator('.terminal-surface .glitty textarea')
             expect(reader).to_contain_text('SESSION_SURVIVES_CLIENT')
             expect(p.locator('.desktop-window.active')).to_have_class(re.compile(r'\bmaximized\b'))
             keyboard.focus();p.keyboard.type('pwd');p.keyboard.press('Enter');expect(reader).to_contain_text('/work')

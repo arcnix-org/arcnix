@@ -7,6 +7,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 
+use super::glitty::Grid;
 use super::terminal_colors;
 use crate::i18n::desktop as i18n;
 use crate::i18n::desktop::{close_action, icon_action};
@@ -65,6 +66,7 @@ pub struct SessionState {
     pub status: Status,
     pub error: String,
     pub exit_code: Option<i32>,
+    grid: Option<Grid>,
     packets: VecDeque<Packet>,
     sequence: u64,
     clear: u64,
@@ -148,10 +150,17 @@ impl TerminalState {
         });
     }
 
-    /// Whether everything tab `id` printed has reached its xterm: none of its output waits here.
+    /// Whether everything tab `id` printed has reached its viewport: none of its output waits here.
     pub(crate) fn tab_output_shown(&self, id: u64) -> bool {
         self.session(id)
             .is_some_and(|session| session.packets.is_empty())
+    }
+
+    pub(crate) fn transcript(&self, id: u64, lines: usize) -> Option<serde_json::Value> {
+        self.session(id)?
+            .grid
+            .as_ref()
+            .map(|g| g.transcript(id, lines))
     }
 
     /// The ids of this server's terminal tabs, for the copilot to address one.
@@ -213,10 +222,12 @@ struct Tab {
     name: Option<String>,
 }
 fn tab_label(tab: &Tab) -> String {
-    tab.name
+    let name = tab
+        .name
         .clone()
         .or_else(|| tab.directory.clone())
-        .unwrap_or_else(|| i18n::translate(&format!("终端 {}", tab.id)))
+        .unwrap_or_else(|| i18n::translate(&format!("终端 {}", tab.id)));
+    name
 }
 pub(crate) fn visible(s: &State) -> bool {
     #[cfg(windows)]
@@ -343,6 +354,10 @@ enum Input {
         columns: u32,
         rows: u32,
     },
+    Scroll {
+        id: u64,
+        delta: i32,
+    },
     Consumed {
         id: u64,
         packet: u64,
@@ -449,14 +464,17 @@ impl TerminalState {
         previous
     }
 
-    fn launch(&self, tmux: bool, columns: u32, rows: u32) -> Action {
+    fn launch(&mut self, tmux: bool, columns: u32, rows: u32) -> Action {
         let id = self.id;
         let directory = self.directory.clone();
         let shell = self.shell.clone();
         let columns = columns.clamp(2, 500);
         let rows = rows.clamp(1, 300);
+        self.grid = Some(Grid::new(columns, rows));
+        let grid = self.grid.clone();
         Action::Terminal(if tmux {
             TerminalAction::Resume {
+                grid,
                 id,
                 columns,
                 rows,
@@ -465,6 +483,7 @@ impl TerminalState {
             }
         } else if let Some(directory) = directory {
             TerminalAction::OpenHere {
+                grid,
                 id,
                 columns,
                 rows,
@@ -473,6 +492,7 @@ impl TerminalState {
             }
         } else {
             TerminalAction::Open {
+                grid,
                 id,
                 columns,
                 rows,
@@ -699,9 +719,9 @@ impl Ui {
         self.terminal_launch(columns, rows);
     }
     fn terminal_launch(&self, columns: u32, rows: u32) {
-        let action = self.state.with(|s| {
-            s.terminal
-                .launch(s.server_apps.applications.tmux, columns, rows)
+        let action = self.state.revise(|s| {
+            let tmux = s.server_apps.applications.tmux;
+            s.terminal.launch(tmux, columns, rows)
         });
         self.send(action);
     }
@@ -844,6 +864,10 @@ impl Ui {
         self.state.revise(|s| {
             if let Some(session) = s.terminal.session_mut(id) {
                 session.clear += 1;
+                if let Some(grid) = &session.grid {
+                    grid.clear();
+                    session.queue_frame();
+                }
             }
         });
     }
@@ -966,20 +990,35 @@ pub(crate) fn disconnected(s: &mut SessionMut<'_>) {
         *s.dialog = None;
     }
 }
+impl SessionState {
+    // Keep just one unacknowledged frame. Changes accumulate in Glitty
+    // until the WebView has applied all rows from the previous frame.
+    fn queue_frame(&mut self) {
+        if self.packets.is_empty()
+            && let Some(data) = self.grid.as_ref().and_then(Grid::take)
+        {
+            self.sequence += 1;
+            self.packets.push_back(Packet {
+                id: self.sequence,
+                data,
+                bytes: 0,
+            });
+        }
+    }
+}
+
 /// Apply packets in place. Only a shell fallback can require a notification
 /// or a follow-up write of the saved desktop layout.
 pub(crate) fn update(s: &mut SessionMut<'_>, event: TerminalEvent) -> Option<(String, bool)> {
     let id = match &event {
         TerminalEvent::Started { id, .. }
+        | TerminalEvent::GridChanged { id }
         | TerminalEvent::Output { id, .. }
         | TerminalEvent::Exited { id, .. }
         | TerminalEvent::Failed { id, .. }
         | TerminalEvent::Notice { id, .. } => *id,
     };
-    let Some(session) = s.terminal.session_mut(id) else {
-        s.code.terminals.receive(id, event);
-        return None;
-    };
+    let session = s.terminal.session_mut(id)?;
     match event {
         TerminalEvent::Started { input, .. } if session.status == Status::Starting => {
             session.input_port = Some(input);
@@ -988,6 +1027,7 @@ pub(crate) fn update(s: &mut SessionMut<'_>, event: TerminalEvent) -> Option<(St
                 session.paste_revision += 1;
             }
         }
+        TerminalEvent::GridChanged { .. } => session.queue_frame(),
         TerminalEvent::Output { bytes, .. } => {
             session.sequence += 1;
             session.packets.push_back(Packet {
@@ -1038,6 +1078,7 @@ fn consume(ui: &Ui, id: u64, packet: u64) {
         while session.packets.front().is_some_and(|p| p.id <= packet) {
             bytes += session.packets.pop_front().unwrap().bytes;
         }
+        session.queue_frame();
         bytes
     });
     if bytes != 0 {
@@ -1165,6 +1206,12 @@ fn handle_input(ui: &Ui, json: String) {
                 rows: rows.clamp(1, 300),
             }));
         }
+        Input::Scroll { id, delta } if id == current => ui.state.revise(|s| {
+            if let Some(grid) = &s.terminal.grid {
+                grid.scroll(delta);
+                s.terminal.active.queue_frame();
+            }
+        }),
         Input::Consumed { id, packet } if id == current => {
             consume(ui, id, packet);
         }

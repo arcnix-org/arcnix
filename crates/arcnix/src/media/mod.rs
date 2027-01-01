@@ -12,6 +12,7 @@ pub(crate) mod native_viewport;
 pub(crate) mod office_cache;
 pub(crate) mod office_reader;
 pub(crate) mod office_sync;
+mod office_ui;
 pub(crate) mod office_view;
 pub(crate) mod pdf_reader;
 mod preview;

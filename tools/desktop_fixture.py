@@ -241,19 +241,12 @@ class Desktop:
         menu.get_by_role('button', name='Show desktop', exact=True).or_(
             menu.get_by_role('button', name='Restore windows', exact=True)).click()
     def code(self, *, poll_ms=100):
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
-            self.page.wait_for_timeout(poll_ms)
-            for context in self.browser.contexts:
-                for page in context.pages:
-                    if page.url.startswith('http://arcnixcode.localhost/'):
-                        page.set_default_timeout(10000)
-                        return page
-        raise AssertionError('Code WebView did not open')
+        self.page.locator('.remote-editor:visible').first.wait_for(timeout=20000)
+        return self.page
 
     def replace_code(self, value):
         page = self.code()
-        area = page.locator('.monaco-editor textarea.inputarea').first
+        area = page.locator('.remote-editor-content:visible').first
         area.focus()
         area.press('Control+a')
         page.keyboard.insert_text(value)

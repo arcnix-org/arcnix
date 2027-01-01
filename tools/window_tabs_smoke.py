@@ -56,16 +56,16 @@ def main():
             desktop.connect()
             desktop.application('Terminal')
             active = p.locator('.desktop-window.active')
-            expect(active.locator('.xterm-accessibility-tree')).to_contain_text('Arcnix terminal fixture')
+            expect(active.locator('.glitty-lines')).to_contain_text('Arcnix terminal fixture')
             active.locator('.terminal-new-tab').click()
-            keyboard = active.locator('.xterm-helper-textarea')
+            keyboard = active.locator('.glitty textarea')
             keyboard.press_sequentially('echo tab-move-check')
             keyboard.press('Enter')
-            reader = active.locator('.xterm-accessibility-tree')
+            reader = active.locator('.glitty-lines')
             expect(reader).to_contain_text('tab-move-check')
             def check_terminal(moved, original):
-                expect(moved.locator('.xterm-accessibility-tree')).to_contain_text('tab-move-check')
-                expect(original.locator('.xterm-accessibility-tree')).to_contain_text('Arcnix terminal fixture')
+                expect(moved.locator('.glitty-lines')).to_contain_text('tab-move-check')
+                expect(original.locator('.glitty-lines')).to_contain_text('Arcnix terminal fixture')
             round_trip(p, 'terminal', check_terminal)
             expect(reader).to_contain_text('tab-move-check')
             # Open beyond the old eight-session cap. Jump directly to both ends of the strip.
@@ -110,7 +110,7 @@ def main():
             eventually(lambda: len(native_regions(desktop.process.pid)) == 1)
             active.locator('.window-close').click()
 
-            desktop.application('Text Editor')
+            desktop.application('Code Editor')
             for draft in ['first unsaved draft', 'second unsaved draft']:
                 active.get_by_role('button', name='File', exact=True).click()
                 active.locator('.editor-menu-popup:popover-open').get_by_role('button', name='New document', exact=True).click()

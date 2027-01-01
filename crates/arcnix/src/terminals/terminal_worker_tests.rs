@@ -67,6 +67,7 @@ fn terminal_remains_responsive_during_sftp_and_rejects_old_epochs() -> anyhow::R
             id: 9,
             columns: 80,
             rows: 24,
+            grid: None,
             shell: None,
         }),
     )?;
@@ -239,6 +240,7 @@ fn terminal_here_preserves_other_sessions_and_literal_working_directories() -> a
             id: 11,
             columns: 80,
             rows: 24,
+            grid: None,
             shell: None,
         }),
     )?;
@@ -258,6 +260,7 @@ fn terminal_here_preserves_other_sessions_and_literal_working_directories() -> a
             columns: 80,
             rows: 24,
             directory: directory.clone(),
+            grid: None,
             shell: None,
         }),
     )?;
@@ -376,6 +379,7 @@ fn octoscode_starts_with_an_empty_composer() -> anyhow::Result<()> {
             id,
             columns: 120,
             rows: 40,
+            grid: None,
             shell: None,
         };
         worker.send(Command::Request {

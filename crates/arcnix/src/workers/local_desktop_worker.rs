@@ -5,7 +5,7 @@ use anyhow::{Result, ensure};
 use arcnix_core::config::model::FileEntry;
 use arcnix_core::connection::file_capabilities::{
     BoundedFileReader, DirectoryReader, DocumentDestinationWriter, DocumentReader, DocumentWriter,
-    EntryKind, FileEntryCreator, FileRenamer, TextPage, TextPageReader,
+    EntryKind, FileEntryCreator, FileRenamer,
 };
 use arcnix_core::connection::local_desktop::{Target, join};
 use arcnix_core::desktop::desktop_customization::DesktopItems;
@@ -149,30 +149,6 @@ impl Session {
                         .map(|checked| checked.map(|()| Vec::new()))
                 }))
             }
-            Action::AttachCodePage {
-                path,
-                snapshot,
-                sudo,
-            } => Update::CodeFile(
-                (|| -> anyhow::Result<_> {
-                    ensure!(sudo.is_none(), "Local editing uses the current account");
-                    let (snapshot, stamp) = self.target.sample_page_tail(
-                        TextPage {
-                            path: &path,
-                            snapshot,
-                            reviewed_handle: None,
-                        },
-                        None,
-                    )?;
-                    Ok(serde_json::json!({ "snapshot":snapshot, "stamp":stamp }))
-                })()
-                .map_err(|error| FileFailure::from_error(&error)),
-            ),
-            Action::CodeFile(request) => Update::CodeFile(
-                request
-                    .execute(&mut self.target, || Ok(()))
-                    .map_err(|error| FileFailure::from_error(&error)),
-            ),
             Action::MetricsSample(gpu) => Update::Metrics(message(target.sample_monitor(gpu))),
             Action::Keepalive => Update::Alive,
             Action::Remote(path) => match target.list_entries(&path) {

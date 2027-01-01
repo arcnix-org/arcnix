@@ -8,15 +8,13 @@ pub(crate) enum Retry {
     Manage(arcnix_core::connection::remote::ManagedFileRetry),
     Delete(Vec<Target>),
     Save(
-        text_editor::Surface,
+        code_editor::Surface,
         arcnix_core::connection::remote::AdminTextRetry,
     ),
-    CodeSave(u64, arcnix_core::connection::remote::AdminTextRetry),
     Read(
-        text_editor::Surface,
+        code_editor::Surface,
         arcnix_core::connection::remote::AdminTextRetry,
     ),
-    CodeRead(u64, arcnix_core::connection::remote::AdminTextRetry),
     Permissions(arcnix_core::connection::remote::PermissionsRetry),
 }
 
@@ -25,9 +23,7 @@ impl Retry {
         match self {
             Self::Manage(r) => r.needs_password,
             Self::Permissions(r) => r.needs_password,
-            Self::Read(_, r) | Self::CodeRead(_, r) | Self::Save(_, r) | Self::CodeSave(_, r) => {
-                r.needs_password
-            }
+            Self::Read(_, r) | Self::Save(_, r) => r.needs_password,
             _ => false,
         }
     }
@@ -60,30 +56,8 @@ pub(crate) fn reset(s: &mut State) {
     reset_session(&mut s.session_mut(), language);
 }
 
-pub(crate) fn reset_session(s: &mut SessionMut<'_>, language: Language) {
-    match s.file_elevation.take().map(|p| p.retry) {
-        Some(Retry::CodeRead(serial, _)) => {
-            let message =
-                i18n::translate_for("You do not have permission to read this file.", language);
-            code_workbench::reply_to(
-                s.code,
-                serial,
-                Err(crate::worker::FileFailure::new(
-                    arcnix_core::connection::file_capabilities::FileErrorKind::PermissionDenied,
-                    message,
-                )),
-            );
-        }
-        Some(Retry::CodeSave(serial, _)) => code_workbench::reply_to(
-            s.code,
-            serial,
-            Err(crate::worker::FileFailure::new(
-                arcnix_core::connection::file_capabilities::FileErrorKind::Unknown,
-                i18n::translate("Canceled"),
-            )),
-        ),
-        _ => {}
-    }
+pub(crate) fn reset_session(s: &mut SessionMut<'_>, _language: Language) {
+    s.file_elevation.take();
     if *s.dialog == Some(Dialog::FileElevation) {
         *s.dialog = None;
     }
@@ -95,8 +69,8 @@ fn editor_dialog(s: &State, retry: &Retry) -> Option<Dialog> {
     }
     (matches!(
         retry,
-        Retry::Save(text_editor::Surface::Transfer, _)
-            | Retry::Read(text_editor::Surface::Transfer, _)
+        Retry::Save(code_editor::Surface::Transfer, _)
+            | Retry::Read(code_editor::Surface::Transfer, _)
     ) && s.remote_editor.is_some())
     .then_some(Dialog::TextEditor)
 }
@@ -113,7 +87,7 @@ pub(crate) fn dismiss(ui: &Ui) -> bool {
         reset(s);
         s.dialog = next;
     });
-    text_editor::read_queued(ui);
+    code_editor::read_queued(ui);
     true
 }
 
@@ -143,10 +117,7 @@ fn submit(ui: &Ui) {
     if let Some(prompt) = prompt {
         match prompt.retry {
             Retry::Read(surface, r) => {
-                text_editor::read_with(ui, surface, Some((r, prompt.password)))
-            }
-            Retry::CodeRead(serial, r) => {
-                code_workbench::retry_read(ui, serial, r, prompt.password)
+                code_editor::read_with(ui, surface, Some((r, prompt.password)))
             }
             Retry::Manage(retry) => file_actions::retry_as_admin(ui, retry, prompt.password),
             Retry::Permissions(retry) => {
@@ -161,10 +132,7 @@ fn submit(ui: &Ui) {
                 });
                 file_context::confirm_delete(ui, Some(prompt.password));
             }
-            Retry::Save(surface, r) => text_editor::save(ui, surface, Some((r, prompt.password))),
-            Retry::CodeSave(serial, r) => {
-                code_workbench::retry_save(ui, serial, (r, prompt.password))
-            }
+            Retry::Save(surface, r) => code_editor::save(ui, surface, Some((r, prompt.password))),
         }
     }
 }
@@ -203,11 +171,11 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
                             },
                             Retry::Permissions(r) if r.preview => "Count the selected items as administrator.",
                             Retry::Permissions(_) => "Change permissions or ownership of the following items as administrator.",
-                            Retry::Read(..) | Retry::CodeRead(..) => "You do not have permission to read this file.",
+                            Retry::Read(..) => "You do not have permission to read this file.",
                             Retry::Delete(_) => {
                                 "Permanently delete the selected remote items as administrator."
                             }
-                            Retry::Save(..) | Retry::CodeSave(..) => {
+                            Retry::Save(..) => {
                                 "Save this remote file as administrator."
                             }
                         };
@@ -229,13 +197,13 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
                                     paths
                                 }
                                 Some(Retry::Permissions(retry)) => retry.targets.iter().map(|t| display_path(&t.path)).collect::<Vec<_>>().join("\n"),
-                                Some(Retry::Read(_, r) | Retry::CodeRead(_, r)) => display_path(&r.path),
+                                Some(Retry::Read(_, r)) => display_path(&r.path),
                                 Some(Retry::Delete(targets)) => targets
                                     .iter()
                                     .map(|t| t.path.as_str())
                                     .collect::<Vec<_>>()
                                     .join("\n"),
-                                Some(Retry::Save(_, r) | Retry::CodeSave(_, r)) => display_path(&r.path),
+                                Some(Retry::Save(_, r)) => display_path(&r.path),
                                 None => String::new(),
                             }
                         })),
@@ -268,7 +236,7 @@ pub(crate) fn dialog(ui: Ui) -> impl Widget {
                 (
                     sapid::button().class("button").label(i18n::workspace_label(state, "Cancel")).on_press(move || cancel.close_dialog()),
                     sapid::button().label(state.map(|s| {
-                        let read = s.file_elevation.as_ref().is_some_and(|p| matches!(p.retry, Retry::Read(..) | Retry::CodeRead(..)));
+                        let read = s.file_elevation.as_ref().is_some_and(|p| matches!(p.retry, Retry::Read(..)));
                         i18n::translate_for(if read { "Open as administrator" } else { "Retry as administrator" }, i18n::workspace_language(s))
                     })).on_press(move || submit(&retry))
                         .class("button primary")

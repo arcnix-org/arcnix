@@ -198,7 +198,6 @@ enum WorkspacePage {
     Detached(arcnix_core::desktop::server_apps::DesktopApp, u32),
     Docker,
     Editor,
-    Code,
     Player,
     ImageViewer,
     PdfReader,
@@ -336,9 +335,8 @@ define_state! {
         deletion: Option<file_context::Deletion> = None,
         file_elevation: Option<file_elevation::Prompt> = None,
         properties: Option<file_properties::Editor> = None,
-        code: code_workbench::Runtime = Default::default(),
-        remote_editor: Option<text_editor::Editor> = None,
-        desktop_editor: text_editor::Tabs = Default::default(),
+        remote_editor: Option<code_editor::Editor> = None,
+        desktop_editor: code_editor::Tabs = Default::default(),
         office: document_tabs::Documents<office_reader::Reader> = Default::default(),
         office_viewports: std::collections::BTreeMap<u32,native_viewport::Viewport> = Default::default(),
         pdf: document_tabs::Documents<pdf_reader::Document> = Default::default(),
@@ -419,8 +417,6 @@ define_state! {
     }
     shared {
         config: AppConfig = config,
-        // The copilot's terminal capture `terminal.js` is asked for, if any.
-        terminal_capture: Option<automation::copilot_desktop::Capture> = None,
         pgadmin_component: pgadmin_ui::ComponentState = Default::default(),
         copilot: copilot_panel::Shared = Default::default(),
         group: Option<String> = None,
@@ -562,25 +558,21 @@ impl State {
     // A saved Office copy awaiting upload can be recovered from disk.
     fn workspace_idle(&self) -> bool {
         fn editing(
-            code: &code_workbench::Runtime,
             office: &document_tabs::Documents<office_reader::Reader>,
-            tabs: &text_editor::Tabs,
-            remote: Option<&text_editor::Editor>,
+            tabs: &code_editor::Tabs,
+            remote: Option<&code_editor::Editor>,
         ) -> bool {
-            code.dirty
-                || !code.pending.is_empty()
-                || office
-                    .files
-                    .values()
-                    .any(|doc| doc.dirty || doc.is_saving())
-                || text_editor::has_pending_work(tabs, remote)
+            office
+                .files
+                .values()
+                .any(|doc| doc.dirty || doc.is_saving())
+                || code_editor::has_pending_work(tabs, remote)
         }
 
         !self.connecting
             && !self.system_task_running
             && self.file_pending.is_none()
             && !editing(
-                &self.code,
                 &self.office,
                 &self.desktop_editor,
                 self.remote_editor.as_ref(),
@@ -589,12 +581,7 @@ impl State {
                 p.connecting
                     || p.system_task_running
                     || p.file_pending.is_some()
-                    || editing(
-                        &p.code,
-                        &p.office,
-                        &p.desktop_editor,
-                        p.remote_editor.as_ref(),
-                    )
+                    || editing(&p.office, &p.desktop_editor, p.remote_editor.as_ref())
             })
             && !scripts_ui::busy(self)
             && self.scripts.refreshing.is_empty()
@@ -891,7 +878,6 @@ impl Ui {
             }
             s.workbench.overview = None;
             s.swap_session(&mut incoming);
-            s.code.viewport = None;
             s.office_viewports.clear();
             #[cfg(any(windows, target_os = "linux"))]
             {
@@ -997,7 +983,7 @@ impl Ui {
             .state
             .with(|s| matches!(s.dialog, Some(Dialog::TerminalRename { .. })));
         if file_elevation::dismiss(self)
-            || text_editor::dismiss(self)
+            || code_editor::dismiss(self)
             || file_context::dismiss_deletion(self)
         {
             return;
@@ -1447,9 +1433,7 @@ impl Ui {
             Update::Permissions(result)=>file_properties::finished(events,response.serial,result),
             Update::PermissionsPreview(result)=>file_properties::previewed(events,response.serial,result),
             Update::PermissionsAdminRequired(retry)=>file_properties::offer_admin(events,response.serial,retry),
-            Update::CodeFile(reply)=>state.revise(|s|code_workbench::reply(s,response.serial,reply)),
-            Update::TextFile(reply) if state.with(|s|s.code.pending.contains_key(&response.serial))=>state.revise(|s|code_workbench::document_reply(s,response.serial,reply)),
-            Update::TextFile(reply)=>text_editor::event(events,response.serial,reply),
+            Update::TextFile(reply)=>code_editor::event(events,response.serial,reply),
             Update::Error(message)=>{
                 if file_browser::mutation_failed(events,response.serial,&message) {return;}
                 let pending=state.with(|s|s.file_pending==Some(response.serial));
@@ -1963,7 +1947,7 @@ fn file_task_busy(s: &State) -> bool {
     s.file_pending.is_some()
         && (s.deletion.is_some()
             || s.properties.as_ref().is_some_and(|p| p.is_running())
-            || text_editor::busy(s))
+            || code_editor::busy(s))
 }
 fn dismiss_menus(s: &mut State) {
     if !s.background {
@@ -2453,8 +2437,6 @@ fn app(ui: Ui) -> impl Widget {
                 text().class("terminal-workspace-epochs hidden").content(
                     state.map(|s| serde_json::to_string(&s.connected_epochs()).unwrap_or_default()),
                 ),
-                automation::copilot_desktop::capture_request(state),
-                automation::copilot_desktop::capture_reply(ui.clone()),
             )),
             #[cfg(not(windows))]
             input()
@@ -2524,7 +2506,7 @@ fn app(ui: Ui) -> impl Widget {
                         desktop_customization_ui::shortcut_settings_dialog(ui.clone()),
                         desktop_apps::dialog(ui.clone()),
                         desktop_power::dialog(ui.clone()),
-                        text_editor::dialogs(ui.clone()),
+                        code_editor::dialogs(ui.clone()),
                         file_context::dialogs(ui.clone()),
                         file_elevation::dialog(ui.clone()),
                         file_open::dialog(ui.clone()),
@@ -2920,13 +2902,11 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
                     include_str!("../assets/video-player.js"),
                     include_str!("../assets/image-viewer.js"),
                     include_str!("../assets/pdf-reader.js"),
-                    include_str!("../assets/vendor/codemirror/modes.js"),
-                    include_str!("../assets/text-editor-events.js"),
+                    include_str!("../assets/devet-events.js"),
                     include_str!("../assets/copilot-panel.js"),
                     include_str!("../assets/desktop-motion.js"),
                     include_str!("../assets/desktop-shortcuts.js"),
-                    include_str!("../assets/vendor/xterm/xterm.js"),
-                    include_str!("../assets/vendor/addon-fit/addon-fit.js"),
+                    include_str!("../assets/glitty.js"),
                     include_str!("../assets/terminal.js"),
                 ]
                 .join("\n;\n"),
@@ -2936,7 +2916,7 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
             height: 980.,
             css: format!(
                 // Not `@scope`: WKWebView on macOS 13 is WebKit 16, which drops the whole block.
-                "@layer sapid-settings {{ {} }}\n{}\n{}\n{}\n{}\n{}",
+                "@layer sapid-settings {{ {} }}\n{}\n{}\n{}\n{}",
                 scoped_css::scope(
                     sapid::STRUCTURAL_CSS,
                     ".settings-segment-field, .settings-select-field"
@@ -2945,7 +2925,7 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
                 icons::css(),
                 folder_icons::css(),
                 desktop_customization_ui::customization_css(),
-                include_str!("../assets/vendor/xterm/xterm.css")
+
             ),
             ..Default::default()
         },

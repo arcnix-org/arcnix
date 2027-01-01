@@ -105,14 +105,14 @@ def main():
                 expect(windows).to_have_count(remaining)
             expect(dock_files).to_have_count(0)
 
-            for label in ('Player', 'Text Editor', 'Code Editor'):
+            for label in ('Player', 'Code Editor'):
                 expect(icon('.desktop-shortcuts', label)).to_have_count(0)
                 expect(icon('.desktop-dock', label)).to_have_count(0)
             catalog = app.apps()
             search = catalog.get_by_role('textbox', name='Search apps', exact=True)
             expect(search).to_be_focused()
             app_tiles = catalog.locator('.desktop-app-catalog-grid').get_by_role('button')
-            expected_apps = ['Files', 'Terminal', 'Text Editor', 'Code Editor', 'Browser', 'Player', 'Image Viewer', 'PDF Reader',
+            expected_apps = ['Files', 'Terminal', 'Code Editor', 'Browser', 'Player', 'Image Viewer', 'PDF Reader',
                              'Office', 'App Center', 'Monitor', 'Settings', 'pgAdmin']
             expect(app_tiles).to_have_text(expected_apps)
             pgadmin = catalog.get_by_role('button', name='pgAdmin', exact=True)
@@ -158,11 +158,11 @@ def main():
             expect(files_catalog.locator('.desktop-app-catalog-grid').get_by_role('button')).to_have_text(expected_apps)
             expect(active.locator('.files-tab-select')).to_have_text('Apps')
             files_catalog.get_by_role('textbox', name='Search apps', exact=True).fill('text editor')
-            files_catalog.get_by_role('button', name='Text Editor', exact=True).click()
+            files_catalog.get_by_role('button', name='Code Editor', exact=True).click()
             expect(page.locator('.desktop-window.app-editor.active')).to_be_visible()
-            expect(icon('.desktop-dock', 'Text Editor')).to_be_visible()
+            expect(icon('.desktop-dock', 'Code Editor')).to_be_visible()
             page.locator('.desktop-window.app-editor .window-close').click()
-            expect(icon('.desktop-dock', 'Text Editor')).to_have_count(0)
+            expect(icon('.desktop-dock', 'Code Editor')).to_have_count(0)
             expect(files_catalog).to_be_visible()
             files_catalog.get_by_role('button', name='Back to folder', exact=True).click()
             expect(files_catalog).to_have_count(0)
@@ -255,7 +255,7 @@ def main():
             initial_order = options.all_text_contents()
             assert initial_order[:3] == ['Home', 'Files', 'Terminal']
             expect(pins.get_by_role('checkbox', name='Player', exact=True)).to_be_checked()
-            for label in ('Text Editor', 'Code Editor'):
+            for label in ('Code Editor',):
                 expect(pins.get_by_role('checkbox', name=label, exact=True)).not_to_be_checked()
             pins.get_by_role('checkbox', name='Files', exact=True).check()
             eventually(lambda: 'files' not in dock_preferences().get('unpinned', []))

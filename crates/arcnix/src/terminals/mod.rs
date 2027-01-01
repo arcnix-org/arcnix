@@ -1,3 +1,4 @@
+mod glitty;
 mod local_terminal;
 pub(crate) mod octoscode_ui;
 pub(crate) use local_terminal::check_support as check_local_terminal;

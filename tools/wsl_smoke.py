@@ -44,13 +44,13 @@ def main():
         app.connect()
         app.application('Terminal')
         screen = app.page.locator('.terminal-surface:visible')
-        expect(screen.locator('.xterm-helper-textarea')).to_be_attached()
+        expect(screen.locator('.glitty textarea')).to_be_attached()
         # WSL can idle out even with a background sshd and an open TCP connection.
         time.sleep(12)
-        screen.locator('.xterm-helper-textarea').focus()
+        screen.locator('.glitty textarea').focus()
         app.page.keyboard.type(r"""printf 'wsl-result=%s\n' "$(id -un)" """.strip())
         app.page.keyboard.press('Enter')
-        expect(screen.locator('.xterm-accessibility-tree')).to_contain_text(f'wsl-result={user}')
+        expect(screen.locator('.glitty-lines')).to_contain_text(f'wsl-result={user}')
         config = json.loads(app.config.read_text(encoding='utf-8'))
     with Peer(root / 'other-server') as other:
         profile = config['config']['servers'][0]

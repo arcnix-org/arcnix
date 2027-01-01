@@ -38,11 +38,17 @@ pub(crate) struct Document {
 pub(crate) fn render(path: &str, bytes: &[u8]) -> Result<Document, String> {
     use syntra_export::{docx, pdf, pptx, xlsx};
     let (kind, model) = match extension(path).as_deref() {
-        Some("docx") => ("writer", serde_json::to_value(docx::docx_to_writer(bytes)?)),
-        Some("xlsx") => ("calc", serde_json::to_value(xlsx::xlsx_to_workbook(bytes)?)),
+        Some("docx") => (
+            "writer",
+            serde_json::to_value(docx::docx_to_writer(bytes).map_err(|e| e.to_string())?),
+        ),
+        Some("xlsx") => (
+            "calc",
+            serde_json::to_value(xlsx::xlsx_to_workbook(bytes).map_err(|e| e.to_string())?),
+        ),
         Some("pptx") => (
             "slides",
-            serde_json::to_value(pptx::pptx_to_presentation(bytes)?),
+            serde_json::to_value(pptx::pptx_to_presentation(bytes).map_err(|e| e.to_string())?),
         ),
         _ => return Err("Supported formats are DOCX, XLSX and PPTX.".into()),
     };
@@ -96,10 +102,7 @@ pub(crate) fn open(ui: &Ui, path: &str) {
 }
 
 fn load(ui: &Ui, path: &str, replace: Option<office_cache::Record>) {
-    if !ui
-        .state
-        .with(|s| available(s) && code_workbench::available(s))
-    {
+    if !ui.state.with(|s| available(s) && file_open::can_open(s)) {
         return;
     }
     let existing = ui.state.with(|s| s.office.find(path));

@@ -432,7 +432,7 @@ fn shortcut_controls(ui: Ui, terms: Bond<String>, search: impl Widget) -> impl W
                 ShortcutScope::Desktop => ("Desktop", "Restore default shortcuts for Desktop"),
                 ShortcutScope::Terminal => ("Terminal", "Restore default shortcuts for Terminal"),
                 ShortcutScope::Files => (server_desktop::app_label(WorkspacePage::Files(0)), "Restore default shortcuts for Files"),
-                ShortcutScope::Code => (server_desktop::app_label(WorkspacePage::Code), "Restore default shortcuts for Code Editor"),
+                ShortcutScope::Code => (server_desktop::app_label(WorkspacePage::Editor), "Restore default shortcuts for Code Editor"),
             };
             let restore = ui.clone();
             col().class("desktop-settings-group desktop-shortcut-group").fill(settings::section_heading(title, true, settings::restore_button(true, restore_label, move || {

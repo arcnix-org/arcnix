@@ -10,10 +10,10 @@ use arcnix_core::config::model::{FileEntry, ServerProfile, TransferJob};
 use arcnix_core::connection::file_capabilities::{
     BoundedFileReader, ClientFiles, DirectoryReader, DocumentDestinationWriter, DocumentReader,
     DocumentWriter, EntryKind, FileDeleter, FileEntryCreator, FileErrorKind, FilePermissionWriter,
-    FileRenamer, FileTreeOperator, ReviewedDocument, ReviewedFileOperations, ReviewedPageOpener,
-    SeekableFileReader, TextPage, TextPageReader, TrashAccess,
+    FileRenamer, FileTreeOperator, ReviewedDocument, ReviewedFileOperations, SeekableFileReader,
+    TrashAccess,
 };
-use arcnix_core::connection::remote::{EditorSession, PendingConnection, RemoteSession};
+use arcnix_core::connection::remote::{PendingConnection, RemoteSession};
 use arcnix_core::connection::transport_error::is_connection_error;
 use arcnix_core::connection::{local_desktop, remote};
 use arcnix_core::files::{local, recycle};
@@ -126,12 +126,6 @@ pub enum Action {
     },
     #[cfg(any(windows, target_os = "linux"))]
     ReadHtml(String),
-    CodeFile(crate::code_workbench::FileRequest),
-    AttachCodePage {
-        path: String,
-        snapshot: arcnix_core::files::text_files::TextSnapshot,
-        sudo: Option<TextAuthorization>,
-    },
     TextRead {
         path: String,
         sudo: Option<TextAuthorization>,
@@ -305,9 +299,6 @@ impl Action {
             }
             Self::FileMetadata(_) => |failure| Update::FileMetadata(Err(failure.message)),
             Self::CopilotFile { .. } => |failure| Update::CopilotFile(Err(failure.message)),
-            Self::CodeFile(_) | Self::AttachCodePage { .. } => {
-                |failure| Update::CodeFile(Err(failure))
-            }
             Self::TextRead { .. } | Self::TextSave { .. } | Self::TextSaveAs { .. } => {
                 |failure| Update::TextFile(Err(failure))
             }
@@ -382,7 +373,6 @@ pub enum Update {
     Video(Result<Arc<crate::video_player::Source>, String>),
     #[cfg(any(windows, target_os = "linux"))]
     Html(Result<String, String>),
-    CodeFile(Result<serde_json::Value, FileFailure>),
     TextFile(Result<arcnix_core::files::text_files::Document, FileFailure>),
     #[cfg(any(windows, target_os = "linux"))]
     BrowserProxy(Result<(u16, String), String>),
@@ -840,10 +830,7 @@ pub(crate) fn start_with_limiter(
             crate::transfer_worker::Pool::with_limiter(events.clone(), generation.clone(), limiter);
         let mut local_desktop: Option<super::local_desktop_worker::Session> = None;
         let mut pending: Option<PendingConnection> = None;
-        // Drop editor channels before the transport on every disconnect,
-        // replacement and worker shutdown.
         struct Connected {
-            editor: EditorSession,
             remote: RemoteSession,
             /// The copilot's opener for this connection, if server reads are on: dropped with
             /// it, whatever ends the connection.
@@ -1953,7 +1940,6 @@ pub(crate) fn start_with_limiter(
                                     epoch,
                                 );
                                 session = Some(Connected {
-                                    editor: EditorSession::default(),
                                     remote,
                                     _reader: reader,
                                 })
@@ -2029,7 +2015,7 @@ pub(crate) fn start_with_limiter(
                         if epoch != active_epoch {
                             anyhow::bail!("连接已切换，操作已忽略");
                         }
-                        let Connected { remote, editor, .. } = session
+                        let Connected { remote, .. } = session
                             .as_mut()
                             .ok_or_else(|| anyhow::anyhow!("请先连接服务器"))?;
                         match action {
@@ -2143,59 +2129,6 @@ pub(crate) fn start_with_limiter(
                                     || remote.prepare_admin_save(&document, &content),
                                     |r| send(Update::TextFile(r)),
                                 )?;
-                            }
-                            Action::AttachCodePage {
-                                path,
-                                snapshot,
-                                sudo,
-                            } => {
-                                file_completed = true;
-                                let handle = sudo.as_ref().map(|_| serial);
-                                let page = TextPage {
-                                    path: &path,
-                                    snapshot,
-                                    reviewed_handle: handle,
-                                };
-                                let mut pages = editor.bind(remote);
-                                let result = match &sudo {
-                                    Some((retry, password)) => {
-                                        pages.attach_reviewed_page(page, retry, password)
-                                    }
-                                    None => pages.sample_page_tail(page, None),
-                                };
-                                publish_text_result(
-                                    result,
-                                    sudo,
-                                    generation.load(Ordering::Acquire) == epoch,
-                                    || remote.prepare_admin_page(&path),
-                                    |result| match result {
-                                        Ok((snapshot, stamp)) => send(Update::CodeFile(Ok(
-                                            serde_json::json!({ "snapshot":snapshot, "stamp":stamp, "handle":handle }),
-                                        ))),
-                                        Err(error) => send(Update::TextFile(Err(error))),
-                                    },
-                                )?;
-                            }
-                            Action::CodeFile(request) => {
-                                let result = request.execute(&mut editor.bind(remote), || {
-                                    anyhow::ensure!(
-                                        generation.load(Ordering::Acquire) == epoch,
-                                        "Connection changed"
-                                    );
-                                    Ok(())
-                                });
-                                file_completed = true;
-                                match result {
-                                    Ok(value) => send(Update::CodeFile(Ok(value))),
-                                    Err(error) => {
-                                        send(Update::CodeFile(Err(FileFailure::from_error(
-                                            &error,
-                                        ))));
-                                        if is_connection_error(&error) {
-                                            return Err(error);
-                                        }
-                                    }
-                                }
                             }
                             Action::Keepalive => {
                                 remote.keepalive()?;

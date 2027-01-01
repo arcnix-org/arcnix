@@ -6,7 +6,7 @@ Rust + Glory + Sapid 桌面服务器管理工作台。通过 SSH 管理多台服
 
 ## 客户端代码目录
 
-`crates/arcnix/src/main.rs` 负责启动、应用状态和事件分发。功能实现按职责放在子目录。桌面和设置在 `desktop/`，文件浏览和传输在 `files/`，Text Editor 和 Code 在 `editor/`，Player 和浏览器在 `media/`。其余目录分别负责终端、监控、自动化、维护、软件管理、应用导航、公共组件和后台请求。
+`crates/arcnix/src/main.rs` 负责启动、应用状态和事件分发。功能实现按职责放在子目录。桌面和设置在 `desktop/`，文件浏览和传输在 `files/`，Code Editor 在 `editor/`，Player 和浏览器在 `media/`。其余目录分别负责终端、监控、自动化、维护、软件管理、应用导航、公共组件和后台请求。
 
 `crates/arcnix-core/src/` 按连接、配置、桌面、文件、可观测性、自动化、维护和软件分组。客户端和 core 都用 `software/` 组织软件管理。客户端负责 App Center、Docker 和安装界面，core 负责软件源、包管理器、安装计划和远程操作。嵌入的 Shell 和 Python 程序与调用它们的功能在一起。公开模块通过 `lib.rs` 导出，客户端和集成测试继续使用原有模块路径。
 
@@ -519,11 +519,11 @@ Terminal 标签栏右侧的“＋”直接新建标签。终端区域右键打�
 
 Ctrl+C 在有选中文字时复制，否则向远程程序发送中断；Ctrl+Shift+C 复制，Ctrl+Shift+V 粘贴。清空仅清除当前显示；关闭终端不影响文件管理与全局 SSH 连接，断开服务器会同时关闭终端并清理显示。
 
-终端通过内置 SSH 库申请 `xterm-256color` PTY，复用当前连接的认证信息与已核对的主机指纹建立独立传输连接，因此不会被文件上传下载阻塞。认证信息仅保留在当前连接的进程内存中，断开后清理，不写入配置；终端输入输出不写入应用操作日志。远程 OSC 52 剪贴板写入及链接激活已禁用。程序询问文字或背景颜色（OSC 10 和 11）时，由会话自己的线程（`terminal_colors.rs`）回答，而不是由 xterm.js 回答：经过页面的回答可能在程序停止等待之后才到达（Octoscode 0.3.1 只等待 100 毫秒），程序会把它当作键盘输入。已回答的询问会从输出中移除，因此只有一个回答。其他询问仍由 xterm.js 回答；一旦程序自行设置了其中任一颜色，两种颜色的询问也都由它回答。输入从不被过滤。如果连接本身比程序的等待时间更慢，回答仍会迟到，任何终端都是如此。
+终端通过内置 SSH 库申请 `xterm-256color` PTY，复用当前连接的认证信息与已核对的主机指纹建立独立传输连接，因此不会被文件上传下载阻塞。认证信息仅保留在当前连接的进程内存中，断开后清理，不写入配置；终端输入输出不写入应用操作日志。远程 OSC 52 剪贴板写入及链接激活已禁用。Glitty 在会话线程中处理 VT 解析、滚动历史、输入模式和协议应答。
 
 终端的命令面板（`terminal_commands.rs`）与右键菜单使用同一个暂存粘贴输入命令。「在终端中运行」会设置粘贴的 `submit` 标志，`terminal.js` 在粘贴文本之后排入回车，因此 shell 先收到命令再收到回车。已保存命令与「脚本」中一样是 `sh -c` 脚本，因此以 `sh -c '…'` 的形式输入，不会关闭或改变交互式 shell。管理员命令会加 `sudo`，SSH 账号为 root 或 Windows 上的 Git Bash 标签页除外。多行脚本或包含 `!`（csh 在引号内也会展开它）或 `\`（fish 单引号内的转义字符）的脚本以 `sh -c 's=<base64>; c=$(… | base64 -d) && … ; eval "$c"'` 的形式输入（脚本会先 unset `s` 和 `c`，解码失败时以状态 1 退出），因此在 bash、zsh、fish、csh 和 tcsh 中都是同样解析的一行，其中的命令仍从终端读取输入；macOS 13 之前的版本改用 `base64 -D`。输入形式超过 4000 字节的命令需在「脚本」中运行，因为没有行编辑器的 shell（如 dash）每行最多读取 4095 字节。cmd、PowerShell、Nushell、Elvish 和 xonsh 标签页中不提供快捷命令，Git Bash 标签页中提供。多行历史命令只能运行，因为在不支持括号粘贴的 shell 中输入它会运行前面的行。历史由 `arcnix-core::shell_history` 按需读取：SSH 上登录 shell 只运行 `exec /bin/sh -s`，由它从标准输入读取脚本，因此 fish 和 csh 账号同样可用；Windows 服务器会提示不支持，读取失败会显示为错误而不是空历史。脚本按写入时间从新到旧（`ls -tL`）输出 `~/.bash_history`、`~/.zsh_history`、`~/.zhistory`、`~/.histfile` 和 fish 的 `fish_history` 各自最后 256 KiB，每个文件前有一行带随机部分的标记（20 秒限时，输出最多约 1.3 MiB）。本机桌面读取相同的文件以及 PSReadLine 的 `ConsoleHost_history.txt`。从中间开始读取的文件会丢弃第一行不完整的内容。会解析 bash 的 `#<秒数>` 行、zsh 扩展历史前缀、续行、zsh 的 metafied 字节，以及 fish 的 `\n`/`\\` 转义。结果按文件从新到旧排列，去重并去掉含控制字符或超过 8 KiB 的条目，最多 1000 条，只保存在当前会话的终端状态中。
 
-界面状态、连接和交互桥接由 Rust 管理，终端字符渲染使用随程序本地打包的 xterm.js，不需要 Node、网络 CDN 或系统 SSH 客户端。第三方版本、来源、校验值与 MIT 许可证位于 `crates/arcnix/assets/vendor`。每个终端使用独立传输连接，新标签连接时保持其他会话响应；断开服务器清理全部标签。`python tools/terminal_here_smoke.py` 使用隔离桌面及回环 SSH 验证菜单、目录、路径字面值、会话保留及断开清理。全屏程序在真实 Linux 主机上的兼容性仍需实际环境验证。
+每个 SSH 或本地 PTY 会话使用独立的 glitty-core TerminalModel。WebView 转发键鼠和尺寸变化事件，绘制有变化的行。每个终端使用独立传输连接，新标签连接时保持其他会话响应；断开服务器清理全部标签。`python tools/terminal_here_smoke.py` 使用隔离桌面及回环 SSH 验证菜单、目录、路径字面值、会话保留及断开清理。全屏程序在真实 Linux 主机上的兼容性仍需实际环境验证。
 
 ### AI 助手
 
@@ -691,7 +691,7 @@ PDF Reader 和 Office 都支持多窗口。右键单击 Dock 图标可新建窗�
 
 **PDF Reader** 从 Files、传输页的远端列表或桌面文件选择器打开 PDF。标题栏右侧的打开按钮可添加标签；再次打开同一路径会选中已有标签。每个标签独立保留页码与缩放设置，单个文件上限为 64 MiB。使用左右方向键或 Page Up / Page Down 翻页，输入页码并按 Enter 可直接跳转。顶部工具栏支持输入 10% 至 400% 的缩放比例、选择预设比例、适应整页或页宽。阅读器支持密码解锁和 Desktop 内全屏。本机只读桌面也可使用。
 
-**Text Editor** 是已识别文本格式的建议默认应用。用户设置的文件关联优先。编辑器支持独立标签页、Markdown 预览、保存时检查远程版本和关闭前确认未保存修改。从 Files 或桌面拖入文件会直接用 Text Editor 打开。Text Editor、Code、Player、Image Viewer 和 PDF Reader 使用同一个 Desktop 文件选择器。每个应用提供自己的类型筛选和打开方式。选择器可拖右下角调整宽高，侧栏读取 Files 的位置、收藏、标签及回收站。
+**Code Editor** 是已识别文本格式的建议默认应用。用户设置的文件关联优先。编辑器支持独立标签页、Markdown 预览、保存时检查远程版本和关闭前确认未保存修改。从 Files 或桌面拖入文件会直接用 Code Editor 打开。Code Editor、Player、Image Viewer 和 PDF Reader 使用同一个 Desktop 文件选择器。每个应用提供自己的类型筛选和打开方式。选择器可拖右下角调整宽高，侧栏读取 Files 的位置、收藏、标签及回收站。 Devet 管理文档、撤销与重做、查找和语法高亮。Arcnix 检查权限、编码和文件版本，编辑上限为 1 MiB。
 
 **Appearance** 在预置主题和命名主题中选中一套，所选主题和命名主题均保存在 `preferences/desktop.json` 的 `themes`。从 **Customize** 创建主题时，选择浅色或深色方案、图标风格和强调色。新主题继承所选主题的壁纸，可在壁纸选项中更改当前配色方案的壁纸。浅色与深色壁纸不同时，缩略图并排显示。保存时记录选择的颜色参数，显示时使用对应的基础色板生成背景、面板、输入框、边框和文字色，强调色用于高亮和交互状态，并根据背景调整对比度。旧主题的色值覆盖仍可读取。文件夹只保存图案 ID，并按当前主题的风格渲染。
 
@@ -783,7 +783,7 @@ python tools/editor_metrics.py --binary .\A\arcnix.exe --package .\A\setup.exe -
 
 请使用实际的程序和安装包路径。省略 `--binary` 时，脚本通过 Cargo 元数据查找工作区调试程序。省略 `--package` 时，安装包数据为 null。脚本读取文件的实际字节数和 SHA-256，只启动应用本身。
 
-每轮新建桌面进程、WebView2 用户目录和回环 SFTP 服务。从双击远端 Python 文件开始计时，直到 Monaco 显示实际输入的标记。丢弃编辑并关闭编辑器后，在同一进程重新打开该文件。系统缓存保持原状。每轮数据和中位数保存在 `artifacts/editor-metrics`，也可用 `--output` 指定新的 JSON 文件。
+每轮新建桌面进程、WebView2 用户目录和回环 SFTP 服务。从双击远端 Python 文件开始计时，直到 Devet 编辑器 显示实际输入的标记。丢弃编辑并关闭编辑器后，在同一进程重新打开该文件。系统缓存保持原状。每轮数据和中位数保存在 `artifacts/editor-metrics`，也可用 `--output` 指定新的 JSON 文件。
 
 双版本对比时，`--runs 6` 执行六轮，共启动十二个隔离进程。A 对应 `--binary`，B 对应 `--compare-binary`。每轮按 A → B、B → A 交替运行，奇数轮时 A 多一次先运行的机会。省略两个对比参数可单独测量一个版本。`order` 记录原始顺序，`runs` 与 `comparison.runs` 分别保存两版逐轮结果，每条记录包含轮次 `round`、轮内位置 `position` 和版本标记 `build`。
 

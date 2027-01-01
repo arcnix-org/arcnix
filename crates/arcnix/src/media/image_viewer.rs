@@ -86,7 +86,7 @@ pub(crate) fn browse(ui: &Ui) {
 }
 
 pub(crate) fn open(ui: &Ui, path: &str) {
-    if !ui.state.with(code_workbench::available) {
+    if !ui.state.with(file_open::can_open) {
         return;
     }
     let Ok(request) = read(ui, path) else {
