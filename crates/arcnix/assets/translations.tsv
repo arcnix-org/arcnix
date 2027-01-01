@@ -4942,3 +4942,10 @@ Git 仅使用已保存的文件	Git uses saved files only
 请先完成当前 Git 操作。	Finish the current Git operation first.
 请先在终端中解决冲突。	Resolve conflicts in the terminal first.
 暂存区已更改，请刷新并检查已暂存的更改。	Index changed. Refresh and review staged changes.
+提交历史	Commit history
+加载更早的提交	Load older commits
+暂无提交	No commits yet
+此文件夹不属于 Git 仓库。请选择仓库目录以查看更改和历史。	This folder is not in a Git repository. Open a repository folder to view changes and history.
+请打开包含 Git 仓库的文件夹。	Open a folder containing a Git repository.
+服务器上找不到 Git。请在服务器安装 Git 或将它加入 SSH 会话的 PATH，然后刷新。	Git was not found on the server. Install Git or add it to the SSH session’s PATH, then refresh.
+本机找不到 Git。请安装 Git 或将它加入 PATH，然后刷新。	Git was not found on this computer. Install Git or add it to PATH, then refresh.

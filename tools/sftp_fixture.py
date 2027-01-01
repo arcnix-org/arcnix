@@ -836,6 +836,13 @@ class Authentication(paramiko.ServerInterface):
         channel.close()
 
     def check_channel_exec_request(self, channel, command):
+        if command.startswith(b"unset GIT_DIR ") and b"command -v git " in command:
+            def missing_git():
+                time.sleep(.02)
+                channel.send_exit_status(127)
+                channel.close()
+            threading.Thread(target=missing_git, daemon=True).start()
+            return True
         if self.username == "arcnix-forced-sftp":
             # As OpenSSH's ForceCommand internal-sftp: every command runs the SFTP server, which
             # waits for requests on its input and ends when the input closes.

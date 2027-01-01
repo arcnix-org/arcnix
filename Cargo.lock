@@ -1010,7 +1010,7 @@ dependencies = [
 [[package]]
 name = "devet-editor"
 version = "0.1.0"
-source = "git+https://github.com/taidge/devet?branch=main#0b151ec0afc7e30bbed85b9d0bb66d6ca74740d7"
+source = "git+https://github.com/taidge/devet?branch=main#add50f88d3c8b87ea4ec266e37f29c708e0a9406"
 dependencies = [
  "devet-search-document",
  "regex",
@@ -1022,12 +1022,12 @@ dependencies = [
 [[package]]
 name = "devet-explorer"
 version = "0.1.0"
-source = "git+https://github.com/taidge/devet?branch=main#0b151ec0afc7e30bbed85b9d0bb66d6ca74740d7"
+source = "git+https://github.com/taidge/devet?branch=main#add50f88d3c8b87ea4ec266e37f29c708e0a9406"
 
 [[package]]
 name = "devet-git"
 version = "0.1.0"
-source = "git+https://github.com/taidge/devet?branch=main#0b151ec0afc7e30bbed85b9d0bb66d6ca74740d7"
+source = "git+https://github.com/taidge/devet?branch=main#add50f88d3c8b87ea4ec266e37f29c708e0a9406"
 dependencies = [
  "dunce",
  "similar 2.7.0",
@@ -1037,7 +1037,7 @@ dependencies = [
 [[package]]
 name = "devet-pattern"
 version = "0.1.0"
-source = "git+https://github.com/taidge/devet?branch=main#0b151ec0afc7e30bbed85b9d0bb66d6ca74740d7"
+source = "git+https://github.com/taidge/devet?branch=main#add50f88d3c8b87ea4ec266e37f29c708e0a9406"
 dependencies = [
  "regex",
 ]
@@ -1045,7 +1045,7 @@ dependencies = [
 [[package]]
 name = "devet-search-document"
 version = "0.1.0"
-source = "git+https://github.com/taidge/devet?branch=main#0b151ec0afc7e30bbed85b9d0bb66d6ca74740d7"
+source = "git+https://github.com/taidge/devet?branch=main#add50f88d3c8b87ea4ec266e37f29c708e0a9406"
 dependencies = [
  "serde",
 ]
