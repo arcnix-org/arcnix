@@ -482,6 +482,7 @@ pub(crate) fn owns_dialog(s: &State) -> bool {
                 Dialog::SoftwareInstall
                     | Dialog::OpenDesktopFile(_)
                     | Dialog::ConfirmOfficeSave(_)
+                    | Dialog::ConfirmOfficeClose(_)
                     | Dialog::DesktopTimeZone
                     | Dialog::DesktopIcons
                     | Dialog::Launcher
@@ -905,18 +906,11 @@ impl Ui {
     }
 
     fn close_desktop_app(&self, page: WorkspacePage) {
-        if page.base() == WorkspacePage::Office
-            && !self
-                .state
-                .with(|s| {
-                    s.office
-                        .groups
-                        .tabs(page.tab_window().unwrap_or_default())
-                        .to_vec()
-                })
-                .into_iter()
-                .all(|id| office_reader::can_close_tab(self, id))
-        {
+        if page.base() == WorkspacePage::Office {
+            office_reader::request_close(
+                self,
+                office_reader::CloseTarget::Window(page.tab_window().unwrap()),
+            );
             return;
         }
         if page.base() == WorkspacePage::Editor && !code_editor::close_desktop(self, page) {

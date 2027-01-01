@@ -40,9 +40,6 @@ impl<T: FileTab + Default> Documents<T> {
     pub fn current(&self) -> &T {
         self.selected(self.groups.current)
     }
-    pub fn current_mut(&mut self) -> &mut T {
-        self.selected_mut(self.groups.current)
-    }
     pub fn tabs(&self, window: u32) -> Vec<(u64, String)> {
         self.groups
             .tabs(window)
@@ -86,9 +83,7 @@ pub fn select(ui: &Ui, app: DesktopApp, window: u32, id: u64) {
 pub fn close(ui: &Ui, app: DesktopApp, id: u64) {
     match app {
         DesktopApp::Office => {
-            if office_reader::can_close_tab(ui, id) {
-                ui.state.revise(|s| s.office.remove(id));
-            }
+            office_reader::request_close(ui, office_reader::CloseTarget::Tab(id));
         }
         DesktopApp::PdfReader => ui.state.revise(|s| s.pdf.remove(id)),
         _ => {}

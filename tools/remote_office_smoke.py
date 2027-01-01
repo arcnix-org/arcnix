@@ -58,6 +58,15 @@ def main():
                 expect(app.page.locator('.desktop-window.app-office')).to_have_count(0)
 
             host = open_file(app, source.name)
+            original = source.read_bytes()
+            edit(app, host, ' discard this edit')
+            host.locator('.window-close').click()
+            discard = app.page.get_by_role('dialog', name='Discard unsaved changes?', exact=True)
+            expect(discard).to_contain_text(source.name)
+            discard.get_by_role('button', name='Discard changes').click()
+            expect(app.page.locator('.desktop-window.app-office')).to_have_count(0)
+            assert source.read_bytes() == original
+            host = open_file(app, source.name)
             edit(app, host, ' first edit').click()
             expect(host.locator('.office-message')).to_have_text('Saved to server.')
             assert Document(source).paragraphs[1].text.endswith(' first edit')
