@@ -137,9 +137,10 @@ pub(super) fn run(ui: &Ui, action: Shortcut) {
                 .with(|s| server_desktop::reader_fullscreen(s, s.workspace_page)) =>
         {
             ui.state.revise(|s| match s.workspace_page.base() {
-                WorkspacePage::PdfReader => {
-                    s.pdf
+                WorkspacePage::Office => {
+                    s.office
                         .selected_mut(s.workspace_page.tab_window().unwrap_or_default())
+                        .pdf
                         .fullscreen = false
                 }
                 WorkspacePage::ImageViewer => s.images.fullscreen = false,

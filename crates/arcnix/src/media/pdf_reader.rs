@@ -1,4 +1,7 @@
-//! A read-only PDF window. A document's renderer lives until its command sender is dropped.
+//! Office PDF tab. A document's renderer lives until its command sender is dropped.
+mod edit;
+pub(crate) use edit::Snapshot;
+use edit::{Change, History};
 mod region;
 mod resources;
 
@@ -23,14 +26,16 @@ pub const LIMIT: usize = 64 * 1024 * 1024;
 static BUDGET: LazyLock<resources::Budget> = LazyLock::new(resources::Budget::default);
 
 pub enum Command {
+    Change(usize, Change),
     Page(usize),
     Detail(Option<Region>),
     Password(Zeroizing<String>),
 }
 
 pub enum Reply {
+    Changed(std::result::Result<Box<edit::Changed>, String>),
     Password(bool),
-    Opened(usize),
+    Opened(usize, Snapshot, bool),
     Page(std::result::Result<RenderedPage, String>),
     Failed(String),
     Detail(Region, preview::Preview<resources::Lease>),
@@ -106,7 +111,7 @@ fn serve(
     }
     let data = PdfData::from(bytes);
     let mut password = Zeroizing::new(String::new());
-    let pdf = loop {
+    let mut pdf = loop {
         match Pdf::new_with_password(data.clone(), &password) {
             Ok(pdf) => break pdf,
             Err(LoadPdfError::Decryption(DecryptionError::PasswordProtected)) => {
@@ -122,15 +127,33 @@ fn serve(
             }
         }
     };
+    let protected = !password.is_empty();
     drop(password);
     let pages = pdf.pages();
     if pages.is_empty() {
         publish(Reply::Failed("This PDF has no pages.".into()));
         return;
     }
-    publish(Reply::Opened(pages.len()));
+    let signed = memchr::memmem::find(data.as_ref(), b"/ByteRange").is_some();
+    let mut history = History::new(data, protected || signed);
+    publish(Reply::Opened(pages.len(), history.current.clone(), signed));
     while let Ok(command) = commands.recv_blocking() {
+        let pages = pdf.pages();
         let number = match command {
+            Command::Change(number, change) => {
+                let _guard = budget.render();
+                if commands.is_closed() {
+                    break;
+                }
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    history.apply(&mut pdf, number, change, budget)
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("Could not edit this PDF.")));
+                publish(Reply::Changed(
+                    result.map(Box::new).map_err(|e| format!("{e:#}")),
+                ));
+                continue;
+            }
             Command::Page(number) => number,
             Command::Detail(Some(region)) => {
                 let active = || !commands.is_closed() && commands.is_empty();
@@ -226,7 +249,15 @@ pub(crate) struct Document {
     zoom: String,
     serial: Option<u64>,
     commands: Option<async_channel::Sender<Command>>,
-    path: String,
+    editing: bool,
+    tool: edit::Tool,
+    note: String,
+    protected: bool,
+    changing: bool,
+    snapshot: Option<Snapshot>,
+    saved: u64,
+    undo: bool,
+    redo: bool,
     page: usize,
     total: usize,
     page_input: String,
@@ -239,13 +270,30 @@ pub(crate) struct Document {
     error: String,
 }
 
-impl document_tabs::FileTab for Document {
-    fn path(&self) -> &str {
-        &self.path
-    }
-}
-
 impl Document {
+    pub(super) fn opening(serial: u64, tx: async_channel::Sender<Command>) -> Self {
+        Self {
+            serial: Some(serial),
+            commands: Some(tx),
+            busy: true,
+            ..Default::default()
+        }
+    }
+    pub(super) fn active(&self) -> bool {
+        self.serial.is_some()
+    }
+    pub(super) fn changing(&self) -> bool {
+        self.changing
+    }
+    pub(super) fn ready(&self) -> bool {
+        self.rendered.is_some() && !self.busy && !self.protected
+    }
+    pub(super) fn snapshot(&self) -> Option<Snapshot> {
+        self.snapshot.clone()
+    }
+    pub(super) fn mark_saved(&mut self) {
+        self.saved = self.snapshot.as_ref().map_or(0, Snapshot::id);
+    }
     fn request_detail(&mut self, value: &str) {
         let Some(base) = self.rendered.as_ref() else {
             return;
@@ -299,59 +347,38 @@ impl Document {
     }
 }
 
-pub(crate) fn browse(ui: &Ui) {
-    desktop_file_picker::open(
-        ui,
-        desktop_file_picker::Purpose::Pdf,
-        ui.state
-            .with(|s| desktop_file_picker::parent(&s.pdf.current().path)),
-    );
-}
-
-pub(crate) fn open(ui: &Ui, path: &str) {
-    if !ui.state.with(file_open::can_open) {
-        return;
-    }
-    if let Some((window, id)) = ui.state.with(|s| s.pdf.find(path)) {
-        document_tabs::select(
-            ui,
-            arcnix_core::desktop::server_apps::DesktopApp::PdfReader,
-            window,
-            id,
-        );
-        return;
-    }
-    let (tx, rx) = async_channel::bounded(1);
-    let serial = match ui.submit_worker(Action::OpenPdf(path.into(), rx)) {
-        Ok(serial) => serial,
-        Err((_, message)) => {
-            ui.error(message);
-            return;
-        }
-    };
-    ui.open_desktop_app(WorkspacePage::PdfReader);
-    ui.state.revise(|s| {
-        s.pdf.insert(
-            serial,
-            Document {
-                serial: Some(serial),
-                commands: Some(tx),
-                path: path.into(),
-                busy: true,
-                ..Default::default()
-            },
-        );
-    });
-}
-
 pub(crate) fn received(ui: &Ui, serial: u64, reply: Reply) {
     let path = ui.state.revise(|s| {
-        let r = s.pdf.files.get_mut(&serial)?;
+        let reader = s
+            .office
+            .files
+            .values_mut()
+            .find(|d| d.pdf.serial == Some(serial))?;
+        let r = &mut reader.pdf;
         if !matches!(reply, Reply::Detail(..)) {
             r.busy = false;
         }
         match reply {
+            Reply::Changed(result) => {
+                r.changing = false;
+                match result {
+                    Ok(change) => {
+                        r.page = change.page;
+                        r.total = change.total;
+                        r.page_input = r.page.to_string();
+                        r.undo = change.undo;
+                        r.redo = change.redo;
+                        reader.dirty = change.snapshot.id() != r.saved;
+                        r.snapshot = Some(change.snapshot);
+                        r.region = None;
+                        r.detail = None;
+                        r.rendered = Some(Arc::new(change.rendered));
+                    }
+                    Err(error) => r.error = error,
+                }
+            }
             Reply::Password(wrong) => {
+                r.protected = true;
                 r.locked = true;
                 r.error = if wrong {
                     "Incorrect PDF password.".into()
@@ -359,11 +386,16 @@ pub(crate) fn received(ui: &Ui, serial: u64, reply: Reply) {
                     String::new()
                 };
             }
-            Reply::Opened(total) => {
+            Reply::Opened(total, source, signed) => {
+                r.snapshot = Some(source);
+                if signed {
+                    r.protected = true;
+                    reader.error = "Signed PDF is read-only.".into();
+                }
                 r.total = total;
                 r.locked = false;
                 r.show(1);
-                return Some(r.path.clone());
+                return Some(reader.path.clone());
             }
             Reply::Detail(region, strip) => {
                 if r.region == Some(region) {
@@ -373,6 +405,7 @@ pub(crate) fn received(ui: &Ui, serial: u64, reply: Reply) {
             Reply::Page(Ok(page)) => r.rendered = Some(Arc::new(page)),
             Reply::Page(Err(error)) => r.error = error,
             Reply::Failed(error) => {
+                r.changing = false;
                 r.commands = None;
                 r.locked = false;
                 r.rendered = None;
@@ -384,26 +417,26 @@ pub(crate) fn received(ui: &Ui, serial: u64, reply: Reply) {
         None
     });
     if let Some(path) = path {
-        file_open::remember(ui, &path, FileApp::PdfReader);
+        file_open::remember(ui, &path, FileApp::Office);
     }
 }
 
 pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
     let state = ui.state;
-    let loaded = state.map(move |s| s.pdf.selected(window).rendered.is_some());
+    let loaded = state.map(move |s| s.office.selected(window).pdf.rendered.is_some());
     syntra_pdf_ui::reader(
         "pdf-reader",
         row().class("viewer-toolbar").fill((
             row().class("viewer-controls").fill((
                 reader_control("Previous page", "previous", Icon::ChevronRight)
                     .enabled(state.map(move |s| {
-                        !s.pdf.selected(window).busy
-                            && s.pdf.selected(window).total > 0
-                            && s.pdf.selected(window).page > 1
+                        !s.office.selected(window).pdf.busy
+                            && s.office.selected(window).pdf.total > 0
+                            && s.office.selected(window).pdf.page > 1
                     }))
                     .on_press(move || {
                         state.revise(|s| {
-                            let doc = s.pdf.selected_mut(window);
+                            let doc = &mut s.office.selected_mut(window).pdf;
                             doc.show(doc.page.saturating_sub(1))
                         })
                     }),
@@ -411,38 +444,41 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
                     .class("pdf-page-number")
                     .name(i18n::bind("Page number"))
                     .enabled(state.map(move |s| {
-                        s.pdf.selected(window).total > 0 && !s.pdf.selected(window).busy
+                        s.office.selected(window).pdf.total > 0
+                            && !s.office.selected(window).pdf.busy
                     }))
-                    .value(state.map(move |s| s.pdf.selected(window).page_input.clone()))
+                    .value(state.map(move |s| s.office.selected(window).pdf.page_input.clone()))
                     .on(value_changed, move |e| {
                         if let Event::ValueChanged { value, .. } = e {
-                            state.revise(|s| s.pdf.selected_mut(window).page_input = value);
+                            state.revise(|s| s.office.selected_mut(window).pdf.page_input = value);
                         }
                     })
                     .on(commit, move |e| {
                         if let Event::Commit { value, .. } = e {
                             state.revise(|s| {
-                                s.pdf
+                                s.office
                                     .selected_mut(window)
+                                    .pdf
                                     .show(value.trim().parse().unwrap_or_default())
                             });
                         }
                     }),
                 text().class("pdf-total").content(state.map(move |s| {
-                    if s.pdf.selected(window).total > 0 {
-                        format!("/ {}", s.pdf.selected(window).total)
+                    if s.office.selected(window).pdf.total > 0 {
+                        format!("/ {}", s.office.selected(window).pdf.total)
                     } else {
                         String::new()
                     }
                 })),
                 reader_control("Next page", "next", Icon::ChevronRight)
                     .enabled(state.map(move |s| {
-                        !s.pdf.selected(window).busy
-                            && s.pdf.selected(window).page < s.pdf.selected(window).total
+                        !s.office.selected(window).pdf.busy
+                            && s.office.selected(window).pdf.page
+                                < s.office.selected(window).pdf.total
                     }))
                     .on_press(move || {
                         state.revise(|s| {
-                            let doc = s.pdf.selected_mut(window);
+                            let doc = &mut s.office.selected_mut(window).pdf;
                             doc.show(doc.page + 1)
                         })
                     }),
@@ -465,8 +501,9 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
                         .radio_group(
                             sapid::menu_radio_group("zoom")
                                 .value(state.map(move |s| {
-                                    s.pdf
+                                    s.office
                                         .selected(window)
+                                        .pdf
                                         .zoom
                                         .parse::<u16>()
                                         .ok()
@@ -479,7 +516,7 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
                                 }))
                                 .close_on_select(true)
                                 .on_value_change(move |zoom| {
-                                    state.revise(|s| s.pdf.selected_mut(window).zoom = zoom)
+                                    state.revise(|s| s.office.selected_mut(window).pdf.zoom = zoom)
                                 }),
                         ),
                 )),
@@ -494,32 +531,47 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
                     .label(i18n::bind("Fit width"))
                     .enabled(loaded),
             )),
+            edit::toggle(ui.clone(), window),
             row()
                 .class("viewer-controls")
                 .fill(viewer_fullscreen_button(
                     state,
                     window_tabs::page(
-                        arcnix_core::desktop::server_apps::DesktopApp::PdfReader,
+                        arcnix_core::desktop::server_apps::DesktopApp::Office,
                         window,
                     ),
                 )),
         )),
         (
+            edit::toolbar(ui, window),
             col().class("pdf-stage").fill((
                 each(state.map(move |s| {
-                    s.pdf
+                    s.office
                         .selected(window)
+                        .pdf
                         .rendered
                         .as_ref()
-                        .map(|_| (s.pdf.selected(window).serial, s.pdf.selected(window).page))
+                        .map(|_| {
+                            (
+                                s.office.selected(window).pdf.serial,
+                                s.office.selected(window).pdf.page,
+                                s.office
+                                    .selected(window)
+                                    .pdf
+                                    .snapshot
+                                    .as_ref()
+                                    .map(Snapshot::id),
+                                s.office.selected(window).path.clone(),
+                            )
+                        })
                         .into_iter()
                         .collect::<Vec<_>>()
                 }))
-                .key(|key| *key)
+                .key(|key| key.clone())
                 .children(move |_| {
                     widget(move |scope| {
                         let (strips, width, height, alt, lines) = state.with(|s| {
-                            let r = s.pdf.selected(window);
+                            let r = &s.office.selected(window).pdf;
                             let p = r.rendered.as_ref().unwrap();
                             (
                                 p.strips
@@ -528,7 +580,11 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
                                     .collect::<Vec<_>>(),
                                 p.width.to_string(),
                                 p.height.to_string(),
-                                format!("{} · {}", filename(&r.path), r.page),
+                                format!(
+                                    "{} · {}",
+                                    filename(&s.office.selected(window).path),
+                                    r.page
+                                ),
                                 p.text.clone(),
                             )
                         });
@@ -536,7 +592,7 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
                             "pdf-sheet",
                             (
                                 text().class("hidden pdf-region-page").content(
-                                    state.with(|s| s.pdf.selected(window).page.to_string()),
+                                    state.with(|s| s.office.selected(window).pdf.page.to_string()),
                                 ),
                                 text().class("hidden pdf-page-width").content(width),
                                 text().class("hidden pdf-page-height").content(height),
@@ -556,7 +612,7 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
                             ),
                             scope.cage(lines),
                             each(state.map(move |s| {
-                                let doc = s.pdf.selected(window);
+                                let doc = &s.office.selected(window).pdf;
                                 doc.detail
                                     .as_ref()
                                     .zip(doc.region)
@@ -578,17 +634,17 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
                     })
                 }),
                 when(
-                    state.map(move |s| s.pdf.selected(window).rendered.is_none()),
+                    state.map(move |s| s.office.selected(window).pdf.rendered.is_none()),
                     move || {
                         col().class("viewer-placeholder").fill((
                             icons::glyph(Icon::File),
                             text().content(i18n::bind(state.map(move |s| {
-                                if !s.pdf.selected(window).error.is_empty() {
-                                    return s.pdf.selected(window).error.clone();
+                                if !s.office.selected(window).pdf.error.is_empty() {
+                                    return s.office.selected(window).pdf.error.clone();
                                 }
-                                if s.pdf.selected(window).locked {
+                                if s.office.selected(window).pdf.locked {
                                     "Enter the PDF password."
-                                } else if s.pdf.selected(window).busy {
+                                } else if s.office.selected(window).pdf.busy {
                                     "Loading PDF…"
                                 } else {
                                     "Open a PDF to read it."
@@ -596,31 +652,36 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
                                 .into()
                             }))),
                             when(
-                                state.map(move |s| s.pdf.selected(window).locked),
+                                state.map(move |s| s.office.selected(window).pdf.locked),
                                 move || {
                                     row().class("pdf-unlock").fill((
                                         input()
                                             .purpose(Purpose::Password)
                                             .name(i18n::bind("PDF password"))
                                             .value(state.map(move |s| {
-                                                s.pdf.selected(window).password.to_string()
+                                                s.office.selected(window).pdf.password.to_string()
                                             }))
                                             .on(value_changed, move |e| {
                                                 if let Event::ValueChanged { value, .. } = e {
                                                     state.revise(|s| {
-                                                        s.pdf.selected_mut(window).password =
+                                                        s.office.selected_mut(window).pdf.password =
                                                             Zeroizing::new(value)
                                                     });
                                                 }
                                             })
                                             .on(commit, move |_| {
-                                                state
-                                                    .revise(|s| s.pdf.selected_mut(window).unlock())
+                                                state.revise(|s| {
+                                                    s.office.selected_mut(window).pdf.unlock()
+                                                })
                                             }),
                                         i18n::btn("Unlock PDF", move || {
-                                            state.revise(|s| s.pdf.selected_mut(window).unlock())
+                                            state.revise(|s| {
+                                                s.office.selected_mut(window).pdf.unlock()
+                                            })
                                         })
-                                        .enabled(state.map(move |s| !s.pdf.selected(window).busy)),
+                                        .enabled(
+                                            state.map(move |s| !s.office.selected(window).pdf.busy),
+                                        ),
                                     ))
                                 },
                             ),
@@ -629,14 +690,15 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
                 ),
             )),
             row().class("viewer-status").fill((
-                text()
-                    .class("viewer-filename")
-                    .content(state.map(move |s| filename(&s.pdf.selected(window).path).to_owned())),
+                text().class("viewer-filename").content(
+                    state.map(move |s| filename(&s.office.selected(window).path).to_owned()),
+                ),
                 text()
                     .class("hidden pdf-document-id")
                     .content(state.map(move |s| {
-                        s.pdf
+                        s.office
                             .selected(window)
+                            .pdf
                             .serial
                             .map(|n| n.to_string())
                             .unwrap_or_default()
@@ -644,7 +706,7 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
                 text().class("pdf-scale"),
                 text()
                     .class("hidden pdf-zoom-mode")
-                    .content(state.map(move |s| s.pdf.selected(window).zoom.clone())),
+                    .content(state.map(move |s| s.office.selected(window).pdf.zoom.clone())),
                 input()
                     .class("hidden pdf-region-command")
                     .on(value_changed, move |event| {
@@ -653,8 +715,8 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
                             && let Ok(serial) = serial.parse::<u64>()
                         {
                             state.revise(|s| {
-                                if s.pdf.groups.selected(window) == Some(serial) {
-                                    s.pdf.selected_mut(window).request_detail(region);
+                                if s.office.selected(window).pdf.serial == Some(serial) {
+                                    s.office.selected_mut(window).pdf.request_detail(region);
                                 }
                             });
                         }
@@ -671,8 +733,8 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
                                     .is_ok_and(|z| (10.0..=400.0).contains(&z)))
                         {
                             state.revise(|s| {
-                                if s.pdf.groups.selected(window) == Some(id) {
-                                    s.pdf.selected_mut(window).zoom = zoom.to_owned();
+                                if s.office.selected(window).pdf.serial == Some(id) {
+                                    s.office.selected_mut(window).pdf.zoom = zoom.to_owned();
                                 }
                             });
                         }
@@ -762,7 +824,7 @@ fn pdf_reports_rendered_page_bytes_and_skips_abandoned_documents() {
         pdf.clone(),
         rx,
         &|reply| match reply {
-            Reply::Opened(1) => commands.try_send(Command::Page(1)).unwrap(),
+            Reply::Opened(1, ..) => commands.try_send(Command::Page(1)).unwrap(),
             Reply::Page(Ok(page)) => {
                 let path = page.strips[0].path().to_owned();
                 let file = asset(&path).unwrap();
@@ -811,7 +873,7 @@ fn pdf_large_documents_release_sources_and_cached_pages() {
         start(bytes, rx, events, 1, serial);
         assert!(matches!(
             replies.recv_blocking().unwrap().update,
-            Update::Pdf(Reply::Opened(1))
+            Update::Pdf(Reply::Opened(1, ..))
         ));
         tabs.push((commands, replies));
     }

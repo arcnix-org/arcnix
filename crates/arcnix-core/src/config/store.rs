@@ -1516,7 +1516,7 @@ mod tests {
         settings["future_setting"] = true.into();
         settings["file_associations"] = serde_json::json!({
             "docx": {"default":"future_app","added_apps":["office","future_app"],"opened_with":["future_app","office"]},
-            "pdf": {"default":"pdf_reader","opened_with":["office"]}
+            "pdf": {"default":"office","opened_with":["office"]}
         });
         let original = serde_json::to_vec(&document).unwrap();
         fs::write(store.path(), &original).unwrap();

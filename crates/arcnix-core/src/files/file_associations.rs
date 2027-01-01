@@ -13,7 +13,6 @@ pub enum FileApp {
     Code,
     Player,
     ImageViewer,
-    PdfReader,
     Office,
     Browser,
 }

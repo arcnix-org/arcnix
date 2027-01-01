@@ -81,7 +81,6 @@ pub(crate) fn app_id(page: WorkspacePage) -> Option<DesktopApp> {
         WorkspacePage::Editor => DesktopApp::Editor,
         WorkspacePage::Player => DesktopApp::Player,
         WorkspacePage::ImageViewer => DesktopApp::ImageViewer,
-        WorkspacePage::PdfReader => DesktopApp::PdfReader,
         WorkspacePage::Office => DesktopApp::Office,
         WorkspacePage::Browser => DesktopApp::Browser,
         WorkspacePage::Settings => DesktopApp::Settings,
@@ -109,7 +108,6 @@ pub(crate) fn app_page(app: DesktopApp) -> WorkspacePage {
         DesktopApp::Code => WorkspacePage::Editor,
         DesktopApp::Player => WorkspacePage::Player,
         DesktopApp::ImageViewer => WorkspacePage::ImageViewer,
-        DesktopApp::PdfReader => WorkspacePage::PdfReader,
         DesktopApp::Office => WorkspacePage::Office,
         DesktopApp::Browser => WorkspacePage::Browser,
         DesktopApp::Settings => WorkspacePage::Settings,
@@ -237,14 +235,13 @@ fn focus_window(ui: &Ui, input: &str) {
     }
 }
 
-pub(crate) const APP_LAUNCHERS: [WorkspacePage; 19] = [
+pub(crate) const APP_LAUNCHERS: [WorkspacePage; 18] = [
     WorkspacePage::Files(0),
     WorkspacePage::Terminal,
     WorkspacePage::Editor,
     WorkspacePage::Browser,
     WorkspacePage::Player,
     WorkspacePage::ImageViewer,
-    WorkspacePage::PdfReader,
     WorkspacePage::Office,
     WorkspacePage::Docker,
     WorkspacePage::Nginx,
@@ -275,7 +272,6 @@ fn local_app(s: &State, page: WorkspacePage) -> bool {
             | WorkspacePage::ImageViewer
             | WorkspacePage::Office
             | WorkspacePage::PgAdmin
-            | WorkspacePage::PdfReader
             | WorkspacePage::Player
             | WorkspacePage::Editor
             | WorkspacePage::Settings
@@ -313,7 +309,6 @@ pub(crate) fn app_label(page: WorkspacePage) -> &'static str {
         WorkspacePage::Editor => "Code Editor",
         WorkspacePage::Player => "Player",
         WorkspacePage::ImageViewer => "Image Viewer",
-        WorkspacePage::PdfReader => "PDF Reader",
         WorkspacePage::Office => "Office",
         WorkspacePage::Browser => "Browser",
         WorkspacePage::Terminal => "终端",
@@ -382,7 +377,6 @@ pub(crate) fn app_class(page: WorkspacePage) -> &'static str {
         WorkspacePage::Editor => "app-editor",
         WorkspacePage::Player => "app-player",
         WorkspacePage::ImageViewer => "app-image",
-        WorkspacePage::PdfReader => "app-document",
         WorkspacePage::Office => "app-office",
         WorkspacePage::Browser => "app-browser",
         WorkspacePage::Terminal => "app-terminal",
@@ -395,9 +389,10 @@ pub(crate) fn app_class(page: WorkspacePage) -> &'static str {
 
 pub(crate) fn reader_fullscreen(s: &State, page: WorkspacePage) -> bool {
     match page.base() {
-        WorkspacePage::PdfReader => {
-            s.pdf
+        WorkspacePage::Office => {
+            s.office
                 .selected(page.tab_window().unwrap_or_default())
+                .pdf
                 .fullscreen
         }
         WorkspacePage::ImageViewer => s.images.fullscreen,
@@ -415,7 +410,6 @@ pub(crate) fn app_icon(page: WorkspacePage) -> Icon {
         WorkspacePage::Editor => Icon::Code,
         WorkspacePage::Player => Icon::Play,
         WorkspacePage::ImageViewer => Icon::Image,
-        WorkspacePage::PdfReader => Icon::File,
         WorkspacePage::Office => Icon::Syntra,
         WorkspacePage::Browser => Icon::Browser,
         WorkspacePage::Docker => Icon::Docker,
@@ -869,17 +863,14 @@ impl Ui {
             return;
         }
         match page.base() {
-            WorkspacePage::Office | WorkspacePage::PdfReader => {
+            WorkspacePage::Office => {
                 let id = self.state.with(|s| {
-                    (if page.base() == WorkspacePage::Office {
-                        &s.office.groups
-                    } else {
-                        &s.pdf.groups
-                    })
-                    .selected(page.tab_window().unwrap_or_default())
+                    s.office
+                        .groups
+                        .selected(page.tab_window().unwrap_or_default())
                 });
                 if let Some(id) = id {
-                    document_tabs::close(self, app_id(page).unwrap(), id);
+                    document_tabs::close(self, id);
                 }
             }
             WorkspacePage::Files(id) => files_tabs::close_selected(self, id),
@@ -1211,10 +1202,7 @@ fn app_window(ui: Ui, page: WorkspacePage) -> impl Widget {
                 terminal::header(ui.clone(), id)
             }))
         }
-        WorkspacePage::PdfReader | WorkspacePage::Office => fragment((
-            document_tabs::strip(ui.clone(), app_id(page).unwrap(), id),
-            tab_overflow(),
-        )),
+        WorkspacePage::Office => fragment((document_tabs::strip(ui.clone(), id), tab_overflow())),
         WorkspacePage::PgAdmin => fragment(pgadmin_ui::title_tools(ui.clone())),
         WorkspacePage::Files(id) => fragment((
             files_ui::sidebar_toggle(ui.clone()),
@@ -1279,7 +1267,6 @@ fn app_window(ui: Ui, page: WorkspacePage) -> impl Widget {
         WorkspacePage::Editor => fragment(code_editor::page(ui, id)),
         WorkspacePage::Player => fragment(video_player::panel(ui)),
         WorkspacePage::ImageViewer => fragment(image_viewer::panel(ui)),
-        WorkspacePage::PdfReader => fragment(pdf_reader::panel(ui, id)),
         WorkspacePage::Office => fragment(office_reader::panel(ui, id)),
         #[cfg(any(windows, target_os = "linux"))]
         WorkspacePage::Browser => fragment(web_browser::window_page(ui, id)),
@@ -1380,37 +1367,16 @@ fn app_window(ui: Ui, page: WorkspacePage) -> impl Widget {
                                     .on_press(move || app_settings::toggle(&ui, page))
                             },
                         ),
-                        when(
-                            matches!(
-                                page.base(),
-                                WorkspacePage::PdfReader | WorkspacePage::Office
-                            ),
-                            move || {
-                                let ui = browse_document.clone();
-                                i18n::desktop::icon_action(
-                                    if page.base() == WorkspacePage::Office {
-                                        "Open Office document"
-                                    } else {
-                                        "Open PDF"
-                                    },
-                                    Icon::OpenDocument,
-                                )
-                                .class(if page.base() == WorkspacePage::Office {
-                                    "icon-button office-open"
-                                } else {
-                                    "icon-button pdf-open"
-                                })
+                        when(matches!(page.base(), WorkspacePage::Office), move || {
+                            let ui = browse_document.clone();
+                            i18n::desktop::icon_action("Open Office document", Icon::OpenDocument)
+                                .class("icon-button office-open")
                                 .enabled(state.map(file_open::can_open))
                                 .on_press(move || {
                                     ui.focus_desktop_app(page);
-                                    if page.base() == WorkspacePage::Office {
-                                        office_reader::browse(&ui)
-                                    } else {
-                                        pdf_reader::browse(&ui)
-                                    }
+                                    office_reader::browse(&ui)
                                 })
-                            },
-                        ),
+                        }),
                         i18n::desktop::icon_action("Minimize window", Icon::WindowMinimize)
                             .class("icon-button window-minimize")
                             .on_press(move || minimize.minimize_window(page)),
@@ -1492,12 +1458,6 @@ pub(super) fn window_title(s: &State, page: WorkspacePage) -> Option<String> {
         WorkspacePage::ImageViewer => {
             Some(arcnix_core::files::file_associations::filename(&s.images.path).into())
         }
-        WorkspacePage::PdfReader => Some(
-            arcnix_core::files::file_associations::filename(crate::document_tabs::FileTab::path(
-                s.pdf.selected(window),
-            ))
-            .to_owned(),
-        ),
         WorkspacePage::Player => s.video.as_ref().map(|v| v.title.clone()),
         _ => None,
     };

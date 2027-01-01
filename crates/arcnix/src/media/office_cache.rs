@@ -10,7 +10,7 @@ use arcnix_core::files::text_files::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::office_reader::{self, Document, LIMIT};
+use super::office_reader::{self, Document};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Record {
@@ -210,7 +210,7 @@ impl Cache {
     fn working_bytes(&self, hash: &[u8; 32], active: &dyn Fn() -> bool) -> Result<Vec<u8>> {
         let file = File::open(self.file(hash))?;
         let size = file.metadata()?.len();
-        let bytes = read_bounded_while(file, size, LIMIT, active)?;
+        let bytes = read_bounded_while(file, size, office_reader::limit(&self.path), active)?;
         ensure!(active(), "File read canceled");
         ensure!(
             digest(&bytes) == *hash,
@@ -220,7 +220,11 @@ impl Cache {
     }
 
     fn render(&self, bytes: &[u8], record: Record, notice: String) -> Result<Document> {
-        let mut doc = office_reader::render(&self.path, bytes).map_err(anyhow::Error::msg)?;
+        let mut doc = if office_reader::is_pdf(&self.path) {
+            office_reader::pdf_document(record.pending.unwrap_or(record.baseline.hash))
+        } else {
+            office_reader::render(&self.path, bytes).map_err(anyhow::Error::msg)?
+        };
         doc.remote = Some(self.copy(record, notice));
         Ok(doc)
     }
@@ -239,7 +243,7 @@ impl Cache {
         replace: Option<&Record>,
         active: &dyn Fn() -> bool,
         read_server: impl FnOnce(&str) -> Result<(Vec<u8>, Version)>,
-    ) -> Result<Document> {
+    ) -> Result<(Document, Vec<u8>)> {
         ensure!(active(), "File read canceled");
         let previous = self.record()?;
         if let Some(expected) = replace {
@@ -254,11 +258,13 @@ impl Cache {
         {
             let bytes = self.working_bytes(hash, active)?;
             ensure!(active(), "File read canceled");
-            return self.render(
-                &bytes,
-                record.clone(),
-                "Local changes are waiting to sync.".into(),
-            );
+            return self
+                .render(
+                    &bytes,
+                    record.clone(),
+                    "Local changes are waiting to sync.".into(),
+                )
+                .map(|doc| (doc, bytes));
         }
         ensure!(active(), "File read canceled");
         let (bytes, baseline) = read_server(&self.path)?;
@@ -276,7 +282,10 @@ impl Cache {
         // A canceled replacement must keep the pending upload. Once committed
         // to writing, finish the file and recovery record as a single operation.
         ensure!(active(), "File read canceled");
-        self.write(&file, &bytes)?;
+        // The PDF worker owns its source. Only persist PDF bytes for an actual save.
+        if !office_reader::is_pdf(&self.path) {
+            self.write(&file, &bytes)?;
+        }
         self.track(&record)?;
         // Keep conflicting edits as recoverable local files.
         if let Some(old) = previous
@@ -287,21 +296,52 @@ impl Cache {
         {
             let _ = fs::remove_file(self.file(&old.baseline.hash));
         }
-        Ok(doc)
+        Ok((doc, bytes))
+    }
+
+    pub fn publish_copy(
+        &self,
+        payload: &office_reader::Payload,
+        publish: impl FnOnce(&[u8]) -> Result<Version>,
+    ) -> Result<Document> {
+        ensure!(
+            office_reader::is_pdf(&self.path),
+            "Expected a PDF destination."
+        );
+        ensure!(
+            self.record()?
+                .is_none_or(|r| r.pending.is_none() && r.kept.is_none()),
+            "Choose a new PDF file name."
+        );
+        let office_reader::Payload::Pdf(snapshot) = payload else {
+            anyhow::bail!("Expected a PDF document.")
+        };
+        let bytes = snapshot.bytes();
+        let baseline = publish(bytes)?;
+        let record = Record {
+            server: self.server.clone(),
+            path: self.path.clone(),
+            baseline,
+            previous: None,
+            pending: None,
+            kept: None,
+        };
+        self.track(&record)?;
+        self.render(bytes, record, "Saved PDF copy.".into())
     }
 
     pub fn save(
         &self,
         expected: &Record,
-        model: Option<&str>,
+        model: Option<&office_reader::Payload>,
         upload: impl FnOnce(&[u8], &Version) -> Result<Version>,
     ) -> Result<Document> {
         let bytes = match model {
-            Some(model) => office_reader::encode(model)?,
+            Some(model) => model.encode(&self.path)?,
             // Recovery and save are independent of the tab that opened the file.
-            None => {
-                self.working_bytes(&expected.pending.context("No pending upload.")?, &|| true)?
-            }
+            None => std::borrow::Cow::Owned(
+                self.working_bytes(&expected.pending.context("No pending upload.")?, &|| true)?,
+            ),
         };
         let hash = digest(&bytes);
         let file = self.file(&hash);
@@ -314,7 +354,11 @@ impl Cache {
             );
         }
         // Validate the exported file before recording it as the recoverable working copy.
-        let mut doc = office_reader::render(&self.path, &bytes).map_err(anyhow::Error::msg)?;
+        let mut doc = if office_reader::is_pdf(&self.path) {
+            office_reader::pdf_document(hash)
+        } else {
+            office_reader::render(&self.path, &bytes).map_err(anyhow::Error::msg)?
+        };
         self.write(&file, &bytes)?;
         record.pending = Some(hash);
         self.track(&record)?;
@@ -385,7 +429,7 @@ mod tests {
         assert_eq!(result.err().unwrap().to_string(), "File read canceled");
         assert_eq!(cache.record()?.as_ref(), Some(&record));
         let restored = cache.open(None, &|| true, |_| panic!("must use the pending copy"))?;
-        assert!(restored.remote.unwrap().pending());
+        assert!(restored.0.remote.unwrap().pending());
         let uploaded = cache.save(&record, None, |payload, baseline| {
             assert_eq!(payload, bytes);
             Ok(Version {

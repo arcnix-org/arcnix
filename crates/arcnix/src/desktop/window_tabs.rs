@@ -100,9 +100,7 @@ impl WorkspacePage {
     pub fn tab_window(self) -> Option<u32> {
         match self {
             Self::Files(id) | Self::Detached(_, id) => Some(id),
-            Self::Terminal | Self::Browser | Self::Editor | Self::PdfReader | Self::Office => {
-                Some(0)
-            }
+            Self::Terminal | Self::Browser | Self::Editor | Self::Office => Some(0),
             _ => None,
         }
     }
@@ -114,7 +112,6 @@ fn groups_mut<'a>(s: &'a mut SessionMut<'_>, app: DesktopApp) -> Option<&'a mut 
         DesktopApp::Terminal => Some(&mut s.terminal.groups),
         DesktopApp::Editor => Some(&mut s.desktop_editor.groups),
         DesktopApp::Office => Some(&mut s.office.groups),
-        DesktopApp::PdfReader => Some(&mut s.pdf.groups),
         #[cfg(any(windows, target_os = "linux"))]
         DesktopApp::Browser => Some(&mut s.web_browser.groups),
         _ => None,
@@ -126,7 +123,6 @@ pub fn current(s: &State, base: WorkspacePage) -> WorkspacePage {
         WorkspacePage::Terminal => page(DesktopApp::Terminal, s.terminal.groups.current),
         WorkspacePage::Editor => page(DesktopApp::Editor, s.desktop_editor.groups.current),
         WorkspacePage::Office => page(DesktopApp::Office, s.office.groups.current),
-        WorkspacePage::PdfReader => page(DesktopApp::PdfReader, s.pdf.groups.current),
         #[cfg(any(windows, target_os = "linux"))]
         WorkspacePage::Browser => page(DesktopApp::Browser, s.web_browser.groups.current),
         _ => base,
@@ -170,13 +166,9 @@ pub fn focus(s: &mut SessionMut<'_>, window: WorkspacePage) {
 
 pub fn forget(s: &mut SessionMut<'_>, window: WorkspacePage) {
     let id = window.tab_window().unwrap_or_default();
-    match window.base() {
-        WorkspacePage::Office => {
-            s.office.remove_window(id);
-            s.office_viewports.remove(&id);
-        }
-        WorkspacePage::PdfReader => s.pdf.remove_window(id),
-        _ => {}
+    if window.base() == WorkspacePage::Office {
+        s.office.remove_window(id);
+        s.office_viewports.remove(&id);
     }
     #[cfg(any(windows, target_os = "linux"))]
     if window.base() == WorkspacePage::Browser {

@@ -79,6 +79,45 @@
                 panel.querySelector('.pdf-zoom-input').value = '';
             }
         }
+        // Placement is normalized to the live sheet. The worker applies the inverse
+        // PDF page transform, including rotation, crop and PDF's bottom-left origin.
+        panel.addEventListener('pointerdown', event => {
+            if (event.button !== 0 || !sheet?.contains(event.target)) return;
+            const highlight = panel.querySelector('.pdf-highlight[aria-pressed=true]');
+            if (!highlight && !panel.querySelector('.pdf-text[aria-pressed=true]')) return;
+            const target = sheet, id = documentId, page = +sheet.querySelector('.pdf-region-page').textContent;
+            const point = e => {
+                const b = target.getBoundingClientRect();
+                return [(e.clientX-b.left)/b.width, (e.clientY-b.top)/b.height].map(x=> Math.min(1,Math.max(0,x)));
+            };
+            const [x,y] = point(event);
+            event.preventDefault();
+            target.setPointerCapture(event.pointerId);
+            function move(e) {
+                if (!highlight || e.pointerId !== event.pointerId) return;
+                const [u,v] = point(e);
+                target.style.setProperty('--selection', [Math.min(y,v),1-Math.max(x,u),1-Math.max(y,v),Math.min(x,u)].map(f=>100*f+'%').join(' '));
+                target.classList.add('pdf-marking');
+            }
+            function finish(e) {
+                if (e.pointerId !== event.pointerId) return;
+                target.removeEventListener('pointermove', move);
+                target.removeEventListener('pointerup', finish);
+                target.removeEventListener('lostpointercapture', finish);
+                target.classList.remove('pdf-marking');
+                if (e.type !== 'pointerup' || target !== sheet || !target.isConnected) return;
+                const [u,v] = point(e);
+                if (highlight && (Math.abs(u-x)<0.002 || Math.abs(v-y)<0.002)) return;
+                const input = panel.querySelector('.pdf-placement');
+                if (!input) return;
+                input.value = JSON.stringify([String(id),page,[x,y,u,v]]);
+                input.dispatchEvent(new Event('input',{bubbles:true}));
+                input.value = '';
+            }
+            target.addEventListener('pointermove', move);
+            target.addEventListener('pointerup', finish);
+            target.addEventListener('lostpointercapture', finish);
+        });
         function remember() {
             const bridge = panel.querySelector('.pdf-zoom-command');
             bridge.value = documentId + ':' + (mode === 'scale' ? Number((scale * 100).toFixed(3)) : mode);
@@ -149,6 +188,13 @@
     syncReaders();
     document.addEventListener('keydown', e => {
         const panel = document.querySelector('.desktop-window.active:not(.hidden) .pdf-reader');
+        if (panel?.getClientRects().length && (e.metaKey || e.ctrlKey) && !e.defaultPrevented &&
+            !e.isComposing && !e.altKey && !e.target.closest?.('input, textarea, select, [contenteditable]') &&
+            !document.querySelector('[role="dialog"]:not(.hidden)')) {
+            const action = {s:e.shiftKey?'pdf-copy':'pdf-save',z:e.shiftKey?'pdf-redo':'pdf-undo',y:'pdf-redo'}[e.key.toLowerCase()];
+            const button = action && panel.querySelector('.'+action);
+            if (button) { e.preventDefault(); button.click(); }
+        }
         if (!panel?.getClientRects().length ||
             e.defaultPrevented || e.isComposing || e.metaKey || e.ctrlKey || e.altKey ||
             e.target.closest?.('input, textarea, select, [contenteditable], [role="dialog"]') ||

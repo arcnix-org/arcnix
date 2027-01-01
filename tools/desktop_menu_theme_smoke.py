@@ -72,8 +72,10 @@ def main():
 
                 app.workspace('Transfer files')
                 app.file('sample.pdf').dblclick()
-                page.locator('.app-document.active').get_by_role('button', name='Zoom presets').click()
+                page.locator('.app-office.active').get_by_role('button', name='Zoom presets').click()
                 check_menu(page, mode, radio=True)
+                page.locator('.app-office.active .window-close').click()
+                expect(page.locator('.desktop-window.app-office')).to_have_count(0)
 
                 app.workspace('Transfer files')
                 page.locator('.remote-slot:visible').get_by_role('button', name='Remote file actions').click()

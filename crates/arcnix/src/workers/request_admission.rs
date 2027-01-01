@@ -64,10 +64,10 @@ impl RequestSender {
             Action::Remote(_) | Action::Children { remote: true, .. } => {
                 Some((&self.remote, MAX_LISTINGS_PER_SIDE, DIRECTORY_FULL))
             }
+            Action::OpenOffice(.., Some(_)) => Some((&self.pdf, MAX_PDF_OPENS, PDF_FULL)),
             Action::OpenOffice(..) | Action::ServerApps(App::ReadImage(..)) => {
                 Some((&self.media, MAX_MEDIA_READS, MEDIA_FULL))
             }
-            Action::OpenPdf(..) => Some((&self.pdf, MAX_PDF_OPENS, PDF_FULL)),
             Action::MetricsSample(_)
             | Action::LogsDiscover
             | Action::LogsRead(_)
@@ -124,6 +124,7 @@ mod tests {
                 arcnix_core::config::store::ConfigStore::at("config.json".into()),
                 None,
                 Default::default(),
+                None,
             ))
         };
         let mut paused = Vec::new();
@@ -242,7 +243,15 @@ mod tests {
     fn paused_pdf_opens_preserve_control_and_release_on_completion() {
         let (tx, router) = request_channel();
         let (commands, rx) = async_channel::bounded(1);
-        let open = || request(Action::OpenPdf("/test.pdf".into(), rx.clone()));
+        let open = || {
+            request(Action::OpenOffice(
+                "/test.pdf".into(),
+                arcnix_core::config::store::ConfigStore::at("config.json".into()),
+                None,
+                Default::default(),
+                Some(rx.clone()),
+            ))
+        };
         let (forward, paused) = mpsc::channel();
         let mut rejected = 0;
         for _ in 0..1000 {
@@ -261,9 +270,9 @@ mod tests {
         assert_eq!(router.try_iter().count(), 2);
         drop(commands);
         assert!(
-            pending
-                .iter()
-                .all(|(r, _)| matches!(&r.action, Action::OpenPdf(_, rx) if rx.is_closed()))
+            pending.iter().all(
+                |(r, _)| matches!(&r.action, Action::OpenOffice(.., Some(rx)) if rx.is_closed())
+            )
         );
         pending.pop();
         tx.send(open()).unwrap();

@@ -12,7 +12,6 @@ const APPS: &[FileApp] = if cfg!(any(windows, target_os = "linux")) {
         FileApp::Code,
         FileApp::Player,
         FileApp::ImageViewer,
-        FileApp::PdfReader,
         FileApp::Office,
         FileApp::Browser,
     ]
@@ -21,7 +20,6 @@ const APPS: &[FileApp] = if cfg!(any(windows, target_os = "linux")) {
         FileApp::Code,
         FileApp::Player,
         FileApp::ImageViewer,
-        FileApp::PdfReader,
         FileApp::Office,
     ]
 };
@@ -30,7 +28,6 @@ fn label(app: FileApp) -> &'static str {
     match app {
         FileApp::Code => "Code Editor",
         FileApp::Player => "Player",
-        FileApp::PdfReader => server_desktop::app_label(WorkspacePage::PdfReader),
         FileApp::Office => server_desktop::app_label(WorkspacePage::Office),
         FileApp::ImageViewer => server_desktop::app_label(WorkspacePage::ImageViewer),
         FileApp::Browser => server_desktop::app_label(WorkspacePage::Browser),
@@ -42,7 +39,6 @@ fn icon(app: FileApp) -> Icon {
         FileApp::Code => Icon::Code,
         FileApp::Player => Icon::Play,
         FileApp::ImageViewer => Icon::Image,
-        FileApp::PdfReader => Icon::File,
         FileApp::Office => server_desktop::app_icon(WorkspacePage::Office),
         FileApp::Browser => Icon::Browser,
     }
@@ -53,7 +49,6 @@ const BROWSER_EXTENSIONS: &[&str] = &["htm", "html", "xhtml"];
 const SUGGESTED_ORDER: &[FileApp] = &[
     FileApp::Browser,
     FileApp::ImageViewer,
-    FileApp::PdfReader,
     FileApp::Office,
     FileApp::Code,
     FileApp::Player,
@@ -147,7 +142,6 @@ static BUILT_IN: LazyLock<BTreeMap<&'static str, BTreeSet<FileApp>>> = LazyLock:
         .chain(SOURCE_EXTENSIONS)
         .copied()
         .map(|ext| (FileApp::Code, ext))
-        .chain([(FileApp::PdfReader, "pdf")])
         .chain(
             office_reader::EXTENSIONS
                 .iter()
@@ -425,7 +419,6 @@ pub(crate) fn launch(ui: &Ui, path: &str, app: FileApp) {
         FileApp::Code => code_editor::open(ui, path),
         FileApp::Player => ui.player.open(ui, path),
         FileApp::ImageViewer => image_viewer::open(ui, path),
-        FileApp::PdfReader => pdf_reader::open(ui, path),
         FileApp::Office => office_reader::open(ui, path),
         #[cfg(any(windows, target_os = "linux"))]
         FileApp::Browser => ui.open_html_preview(path),

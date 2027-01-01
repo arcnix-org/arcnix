@@ -342,7 +342,6 @@ pub enum DesktopApp {
     #[serde(alias = "video")]
     Player,
     ImageViewer,
-    PdfReader,
     Office,
     Trash,
     Browser,
@@ -357,7 +356,7 @@ pub enum DesktopApp {
 }
 
 impl DesktopApp {
-    pub const COUNT: usize = 24;
+    pub const COUNT: usize = 23;
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -810,7 +809,6 @@ mod tests {
             DesktopApp::Code,
             DesktopApp::Player,
             DesktopApp::ImageViewer,
-            DesktopApp::PdfReader,
             DesktopApp::Office,
             DesktopApp::Trash,
             DesktopApp::Browser,
@@ -838,7 +836,6 @@ mod tests {
                 | DesktopApp::Code
                 | DesktopApp::Player
                 | DesktopApp::ImageViewer
-                | DesktopApp::PdfReader
                 | DesktopApp::Office
                 | DesktopApp::Trash
                 | DesktopApp::Browser

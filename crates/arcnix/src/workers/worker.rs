@@ -103,16 +103,22 @@ pub enum Action {
         arcnix_core::config::store::ConfigStore,
         Option<crate::office_cache::Record>,
         crate::media::ReadInterest,
+        Option<async_channel::Receiver<crate::pdf_reader::Command>>,
     ),
     PendingOffice(arcnix_core::config::store::ConfigStore),
     ResumeOffice(arcnix_core::config::store::ConfigStore),
+    CopyOffice(
+        arcnix_core::config::store::ConfigStore,
+        String,
+        String,
+        crate::office_reader::Payload,
+    ),
     SyncOffice(
         arcnix_core::config::store::ConfigStore,
         crate::office_cache::Record,
-        Option<Arc<str>>,
+        Option<crate::office_reader::Payload>,
     ),
-    SaveOffice(String, Arc<str>, Option<[u8; 32]>),
-    OpenPdf(String, async_channel::Receiver<crate::pdf_reader::Command>),
+    SaveOffice(String, crate::office_reader::Payload, Option<[u8; 32]>),
     PlayVideo {
         path: String,
         prefer_content: bool,
@@ -276,9 +282,6 @@ impl Action {
     // Capture the completion channel before dispatch consumes the action.
     fn file_failure(&self) -> Option<fn(FileFailure) -> Update> {
         Some(match self {
-            Self::OpenPdf(..) => {
-                |failure| Update::Pdf(crate::pdf_reader::Reply::Failed(failure.message))
-            }
             Self::Trash { .. } => |failure| Update::Trash {
                 remote: true,
                 result: Err(failure.message),
@@ -920,6 +923,7 @@ pub(crate) fn start_with_limiter(
             if matches!(
                 &action,
                 Action::OpenOffice(..)
+                    | Action::CopyOffice(..)
                     | Action::SyncOffice(..)
                     | Action::PendingOffice(..)
                     | Action::ResumeOffice(..)
@@ -956,60 +960,63 @@ pub(crate) fn start_with_limiter(
                         stage,
                     })
                 };
-                let sync = |store: &arcnix_core::config::store::ConfigStore,
-                            expected: &crate::office_cache::Record,
-                            model: Option<&str>| {
-                    let result =
-                        crate::office_cache::Cache::lock(store, &expected.server, &expected.path)
-                            .and_then(|cache| {
-                                cache.save(expected, model, |bytes, baseline| {
-                                    let (ssh, server) = remote()?;
-                                    anyhow::ensure!(
-                                        server == expected.server,
-                                        "The SSH server changed. Your cached copy was kept."
-                                    );
-                                    status(expected, Stage::Checking);
-                                    let last = std::cell::Cell::new(None);
-                                    ssh.sync_versioned_file(
-                                        &expected.path,
-                                        bytes,
-                                        baseline,
-                                        crate::office_reader::LIMIT,
-                                        check,
-                                        |written| {
-                                            let percent =
-                                                (written * 100 / bytes.len() as u64) as u8;
-                                            if last.replace(Some(percent)) != Some(percent) {
-                                                status(
-                                                    expected,
-                                                    if percent == 100 {
-                                                        Stage::Verifying
-                                                    } else {
-                                                        Stage::Uploading(percent)
-                                                    },
-                                                );
-                                            }
-                                        },
-                                    )
-                                    .inspect_err(|error| {
-                                        if is_connection_error(error) {
-                                            let _ = lost.set(format!("{error:#}"));
+                let sync =
+                    |store: &arcnix_core::config::store::ConfigStore,
+                     expected: &crate::office_cache::Record,
+                     model: Option<&crate::office_reader::Payload>| {
+                        let result = crate::office_cache::Cache::lock(
+                            store,
+                            &expected.server,
+                            &expected.path,
+                        )
+                        .and_then(|cache| {
+                            cache.save(expected, model, |bytes, baseline| {
+                                let (ssh, server) = remote()?;
+                                anyhow::ensure!(
+                                    server == expected.server,
+                                    "The SSH server changed. Your cached copy was kept."
+                                );
+                                status(expected, Stage::Checking);
+                                let last = std::cell::Cell::new(None);
+                                ssh.sync_versioned_file(
+                                    &expected.path,
+                                    bytes,
+                                    baseline,
+                                    crate::office_reader::limit(&expected.path),
+                                    check,
+                                    |written| {
+                                        let percent = (written * 100 / bytes.len() as u64) as u8;
+                                        if last.replace(Some(percent)) != Some(percent) {
+                                            status(
+                                                expected,
+                                                if percent == 100 {
+                                                    Stage::Verifying
+                                                } else {
+                                                    Stage::Uploading(percent)
+                                                },
+                                            );
                                         }
-                                    })
+                                    },
+                                )
+                                .inspect_err(|error| {
+                                    if is_connection_error(error) {
+                                        let _ = lost.set(format!("{error:#}"));
+                                    }
                                 })
-                            });
-                    let stage = match &result {
-                        Ok(doc) => {
-                            match doc.remote.as_ref().expect("remote save has a cache record") {
-                                copy if copy.pending() => Stage::Pending(copy.notice.clone()),
-                                _ => Stage::Saved,
+                            })
+                        });
+                        let stage = match &result {
+                            Ok(doc) => {
+                                match doc.remote.as_ref().expect("remote save has a cache record") {
+                                    copy if copy.pending() => Stage::Pending(copy.notice.clone()),
+                                    _ => Stage::Saved,
+                                }
                             }
-                        }
-                        Err(error) => Stage::Failed(format!("{error:#}")),
+                            Err(error) => Stage::Failed(format!("{error:#}")),
+                        };
+                        status(expected, stage);
+                        result
                     };
-                    status(expected, stage);
-                    result
-                };
                 match action {
                     Action::ResumeOffice(store) => {
                         let result = remote().and_then(|(_, server)| {
@@ -1046,7 +1053,7 @@ pub(crate) fn start_with_limiter(
                         });
                         send(Update::OfficePending(result.map_err(|e| format!("{e:#}"))));
                     }
-                    Action::OpenOffice(path, store, replace, interest) => {
+                    Action::OpenOffice(path, store, replace, interest, pdf) => {
                         let active =
                             || interest.active() && generation.load(Ordering::Acquire) == epoch;
                         if !active() {
@@ -1060,11 +1067,12 @@ pub(crate) fn start_with_limiter(
                                 );
                                 let bytes = desktop.target.read_file_while(
                                     &path,
-                                    crate::office_reader::LIMIT,
+                                    crate::office_reader::limit(&path),
                                     &active,
                                 )?;
                                 anyhow::ensure!(active(), "File read canceled");
                                 crate::office_reader::render(&path, &bytes)
+                                    .map(|d| (d, bytes))
                                     .map_err(anyhow::Error::msg)
                             } else {
                                 let (ssh, server) = remote()?;
@@ -1073,7 +1081,7 @@ pub(crate) fn start_with_limiter(
                                 let doc = cache.open(replace.as_ref(), &active, |path| {
                                     ssh.read_versioned_file(
                                         path,
-                                        crate::office_reader::LIMIT,
+                                        crate::office_reader::limit(path),
                                         &active,
                                     )
                                 })?;
@@ -1084,13 +1092,45 @@ pub(crate) fn start_with_limiter(
                             }
                         });
                         if active() {
-                            send(Update::Office(result.map_err(|e| format!("{e:#}"))));
+                            match result {
+                                Ok((doc, bytes)) => {
+                                    send(Update::Office(Ok(doc)));
+                                    if let Some(commands) = pdf {
+                                        crate::pdf_reader::start(
+                                            bytes,
+                                            commands,
+                                            events.clone(),
+                                            epoch,
+                                            serial,
+                                        );
+                                    }
+                                }
+                                Err(e) => send(Update::Office(Err(format!("{e:#}")))),
+                            }
                         }
+                    }
+                    Action::CopyOffice(store, server, path, payload) => {
+                        let result =
+                            remote().and_then(|(ssh, current)| {
+                                anyhow::ensure!(current == server, "The SSH server changed.");
+                                crate::office_cache::Cache::lock(&store, &server, &path)?
+                                    .publish_copy(&payload, |bytes| {
+                                        ssh.create_versioned_file(
+                                            &path,
+                                            bytes,
+                                            crate::office_reader::limit(&path),
+                                            check,
+                                        )
+                                    })
+                            });
+                        send(Update::OfficeSaved(
+                            result.map(|doc| (path, doc)).map_err(|e| format!("{e:#}")),
+                        ));
                     }
                     Action::SyncOffice(store, expected, model) => {
                         // Persist the edit even if a disconnect invalidated this request's SSH
                         // epoch.
-                        let result = sync(&store, &expected, model.as_deref());
+                        let result = sync(&store, &expected, model.as_ref());
                         send(Update::OfficeSaved(
                             result
                                 .map(|d| (expected.path, d))
@@ -1124,26 +1164,6 @@ pub(crate) fn start_with_limiter(
             }
             let action = if let Some(desktop) = &mut local_desktop {
                 if epoch != active_epoch || epoch != generation.load(Ordering::Acquire) {
-                    continue;
-                }
-                if let Action::OpenPdf(path, commands) = action {
-                    let active =
-                        || !commands.is_closed() && generation.load(Ordering::Acquire) == epoch;
-                    let result =
-                        desktop
-                            .target
-                            .read_file_while(&path, crate::pdf_reader::LIMIT, &active);
-                    if !active() {
-                        continue;
-                    }
-                    match result {
-                        Ok(bytes) => {
-                            crate::pdf_reader::start(bytes, commands, events.clone(), epoch, serial)
-                        }
-                        Err(error) => send(Update::Pdf(crate::pdf_reader::Reply::Failed(format!(
-                            "{error:#}"
-                        )))),
-                    }
                     continue;
                 }
                 match desktop.dispatch(action, &read_active) {
@@ -2023,30 +2043,6 @@ pub(crate) fn start_with_limiter(
                             .as_mut()
                             .ok_or_else(|| anyhow::anyhow!("请先连接服务器"))?;
                         match action {
-                            Action::OpenPdf(path, commands) => {
-                                let active = || {
-                                    !commands.is_closed()
-                                        && generation.load(Ordering::Acquire) == epoch
-                                };
-                                let result = remote.read_file_while(
-                                    &path,
-                                    crate::pdf_reader::LIMIT,
-                                    &active,
-                                );
-                                file_completed = !active();
-                                let bytes = result?;
-                                if file_completed {
-                                    return Ok(());
-                                }
-                                crate::pdf_reader::start(
-                                    bytes,
-                                    commands,
-                                    events.clone(),
-                                    epoch,
-                                    serial,
-                                );
-                                file_completed = true;
-                            }
                             Action::TextRead { path, cancel, sudo } => {
                                 file_completed = true;
                                 let check = || {

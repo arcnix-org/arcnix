@@ -71,45 +71,26 @@ impl<T: FileTab + Default> Documents<T> {
     }
 }
 
-pub fn select(ui: &Ui, app: DesktopApp, window: u32, id: u64) {
-    ui.focus_desktop_app(window_tabs::page(app, window));
-    ui.state.revise(|s| match app {
-        DesktopApp::Office => s.office.groups.select(id),
-        DesktopApp::PdfReader => s.pdf.groups.select(id),
-        _ => {}
-    });
+pub fn select(ui: &Ui, window: u32, id: u64) {
+    ui.focus_desktop_app(window_tabs::page(DesktopApp::Office, window));
+    ui.state.revise(|s| s.office.groups.select(id));
 }
 
-pub fn close(ui: &Ui, app: DesktopApp, id: u64) {
-    match app {
-        DesktopApp::Office => {
-            office_reader::request_close(ui, office_reader::CloseTarget::Tab(id));
-        }
-        DesktopApp::PdfReader => ui.state.revise(|s| s.pdf.remove(id)),
-        _ => {}
-    }
+pub fn close(ui: &Ui, id: u64) {
+    office_reader::request_close(ui, office_reader::CloseTarget::Tab(id));
 }
 
-pub fn strip(ui: Ui, app: DesktopApp, window: u32) -> impl Widget {
+pub fn strip(ui: Ui, window: u32) -> impl Widget {
     let state = ui.state;
-    let pdf = app == DesktopApp::PdfReader;
     row()
-        .class(if pdf {
-            "pdf-tabs editor-tab-strip window-tab-strip"
-        } else {
-            "office-tabs editor-tab-strip window-tab-strip"
-        })
+        .class("office-tabs editor-tab-strip window-tab-strip")
         .name(i18n::desktop::bind("Open files"))
         .fill(
             each(state.map(move |s| {
-                let tabs = if pdf {
-                    s.pdf.tabs(window)
-                } else {
-                    s.office.tabs(window)
-                };
+                let tabs = s.office.tabs(window);
                 tabs.into_iter()
                     .map(|(id, path)| {
-                        let dirty = !pdf && s.office.files.get(&id).is_some_and(|doc| doc.dirty);
+                        let dirty = s.office.files.get(&id).is_some_and(|doc| doc.dirty);
                         (id, path, dirty)
                     })
                     .collect::<Vec<_>>()
@@ -117,10 +98,7 @@ pub fn strip(ui: Ui, app: DesktopApp, window: u32) -> impl Widget {
             .key(|t| t.0)
             .children(move |item| {
                 let id = item.value.get().0;
-                let active = state.map(move |s| {
-                    (if pdf { &s.pdf.groups } else { &s.office.groups }).selected(window)
-                        == Some(id)
-                });
+                let active = state.map(move |s| s.office.groups.selected(window) == Some(id));
                 let select_ui = ui.clone();
                 let close_ui = ui.clone();
                 row()
@@ -157,10 +135,9 @@ pub fn strip(ui: Ui, app: DesktopApp, window: u32) -> impl Widget {
                                     }
                                 },
                             )))
-                            .on_press(move || select(&select_ui, app, window, id)),
+                            .on_press(move || select(&select_ui, window, id)),
                         office_sync::upload_badge(state.map(move |s| {
-                            !pdf && s
-                                .office
+                            s.office
                                 .files
                                 .get(&id)
                                 .is_some_and(|doc| office_sync::uploading(s, doc.path()))
@@ -172,7 +149,7 @@ pub fn strip(ui: Ui, app: DesktopApp, window: u32) -> impl Widget {
                                     .map(|t| format!("Close file tab {}", filename(&t.1))),
                             ))
                             .fill(icons::glyph(Icon::Close))
-                            .on_press(move || close(&close_ui, app, id)),
+                            .on_press(move || close(&close_ui, id)),
                     ))
             }),
         )

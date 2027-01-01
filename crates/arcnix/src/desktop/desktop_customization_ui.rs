@@ -194,10 +194,9 @@ pub(super) fn shortcut_visible(s: &State, app: DesktopApp) -> bool {
 
 fn default_app_shortcut(s: &State, app: DesktopApp) -> bool {
     match app {
-        DesktopApp::Editor
-        | DesktopApp::Player
-        | DesktopApp::ImageViewer
-        | DesktopApp::PdfReader => s.local_desktop.is_some(),
+        DesktopApp::Editor | DesktopApp::Player | DesktopApp::ImageViewer => {
+            s.local_desktop.is_some()
+        }
         // Save newer app names only when explicitly pinned, so older versions
         // can still read the default desktop settings.
         DesktopApp::Code => false,
@@ -886,12 +885,8 @@ fn open_documents(s: &State, app: DesktopApp) -> Vec<DockDocument> {
             })
         };
         match page.base() {
-            WorkspacePage::PdfReader | WorkspacePage::Office => {
-                let (tabs, selected) = if page.base() == WorkspacePage::Office {
-                    (s.office.tabs(window), s.office.groups.selected(window))
-                } else {
-                    (s.pdf.tabs(window), s.pdf.groups.selected(window))
-                };
+            WorkspacePage::Office => {
+                let (tabs, selected) = (s.office.tabs(window), s.office.groups.selected(window));
                 if tabs.is_empty() {
                     push(None, i18n::translate(server_desktop::app_label(page)), true);
                 }
@@ -958,7 +953,6 @@ fn open_documents(s: &State, app: DesktopApp) -> Vec<DockDocument> {
             let window = entry.page.tab_window().unwrap_or_default();
             let groups = match app {
                 DesktopApp::Office => &s.office.groups,
-                DesktopApp::PdfReader => &s.pdf.groups,
                 DesktopApp::Files => &s.workbench.files.groups,
                 DesktopApp::Editor => &s.desktop_editor.groups,
                 #[cfg(windows)]
@@ -1015,9 +1009,6 @@ fn dock_documents(ui: Ui, app: DesktopApp) -> impl Widget {
                             ui.focus_desktop_app(page);
                             if let Some(id) = tab {
                                 match page.base() {
-                                    WorkspacePage::PdfReader => {
-                                        ui.state.revise(|s| s.pdf.groups.select(id))
-                                    }
                                     WorkspacePage::Office => {
                                         ui.state.revise(|s| s.office.groups.select(id))
                                     }
@@ -1083,10 +1074,6 @@ fn launcher_menu(ui: Ui, app: DesktopApp, zone: Zone) -> impl Widget {
             ui.open_desktop_app(page);
             office_reader::browse(ui);
         })),
-        WorkspacePage::PdfReader => fragment(menu_action(&ui, "Open PDF", move |ui| {
-            ui.open_desktop_app(page);
-            pdf_reader::browse(ui);
-        })),
         WorkspacePage::ImageViewer => fragment(menu_action(&ui, "Open image", move |ui| {
             ui.open_desktop_app(page);
             image_viewer::browse(ui);
@@ -1111,17 +1098,15 @@ fn launcher_menu(ui: Ui, app: DesktopApp, zone: Zone) -> impl Widget {
             move |ui| ui.open_desktop_app(page),
         ),
         extra,
-        when(matches!(app, DesktopApp::PdfReader | DesktopApp::Office), {
+        when(matches!(app, DesktopApp::Office), {
             let ui = ui.clone();
             move || {
                 menu_action(&ui, "New window", move |ui| {
                     let id = ui.state.revise(|s| {
                         if !server_desktop::launcher_running(s, page) {
                             0
-                        } else if app == DesktopApp::Office {
-                            s.office.groups.new_window()
                         } else {
-                            s.pdf.groups.new_window()
+                            s.office.groups.new_window()
                         }
                     });
                     ui.focus_desktop_app(window_tabs::page(app, id));
@@ -1179,12 +1164,7 @@ fn launcher_menu(ui: Ui, app: DesktopApp, zone: Zone) -> impl Widget {
                 text().class("menu-divider").content(""),
                 menu_action_with_key(
                     &ui,
-                    if files
-                        || matches!(
-                            app,
-                            DesktopApp::Office | DesktopApp::PdfReader | DesktopApp::Terminal
-                        )
-                    {
+                    if files || matches!(app, DesktopApp::Office | DesktopApp::Terminal) {
                         "Close window"
                     } else {
                         "Close application"

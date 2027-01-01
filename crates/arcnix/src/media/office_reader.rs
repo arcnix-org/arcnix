@@ -7,7 +7,34 @@ use crate::i18n::desktop as i18n;
 use crate::*;
 
 pub(crate) const LIMIT: usize = 32 * 1024 * 1024;
-pub(crate) const EXTENSIONS: &[&str] = &["docx", "xlsx", "pptx"];
+pub(crate) const EXTENSIONS: &[&str] = &["docx", "xlsx", "pptx", "pdf"];
+
+pub(crate) fn is_pdf(path: &str) -> bool {
+    extension(path).as_deref() == Some("pdf")
+}
+pub(crate) fn limit(path: &str) -> usize {
+    if is_pdf(path) {
+        pdf_reader::LIMIT
+    } else {
+        LIMIT
+    }
+}
+
+pub(crate) enum Payload {
+    Writer(Arc<str>),
+    Pdf(pdf_reader::Snapshot),
+}
+impl Payload {
+    pub(super) fn encode(&self, path: &str) -> anyhow::Result<std::borrow::Cow<'_, [u8]>> {
+        match self {
+            Self::Writer(model) if extension(path).as_deref() == Some("docx") => {
+                encode(model).map(std::borrow::Cow::Owned)
+            }
+            Self::Pdf(data) if is_pdf(path) => Ok(std::borrow::Cow::Borrowed(data.bytes())),
+            _ => anyhow::bail!("File type does not match the document."),
+        }
+    }
+}
 
 pub(crate) fn supports(path: &str) -> bool {
     extension(path).is_some_and(|ext| EXTENSIONS.contains(&ext.as_str()))
@@ -35,8 +62,24 @@ pub(crate) struct Document {
     pub kind: &'static str,
 }
 
+pub(super) fn pdf_document(source_hash: [u8; 32]) -> Document {
+    Document {
+        remote: None,
+        source_hash,
+        html: String::new(),
+        writer: None,
+        width_px: 0.,
+        kind: "pdf",
+    }
+}
+
 pub(crate) fn render(path: &str, bytes: &[u8]) -> Result<Document, String> {
     use syntra_export::{docx, pdf, pptx, xlsx};
+    if is_pdf(path) {
+        return Ok(pdf_document(
+            <sha2::Sha256 as sha2::Digest>::digest(bytes).into(),
+        ));
+    }
     let (kind, model) = match extension(path).as_deref() {
         Some("docx") => (
             "writer",
@@ -50,7 +93,7 @@ pub(crate) fn render(path: &str, bytes: &[u8]) -> Result<Document, String> {
             "slides",
             serde_json::to_value(pptx::pptx_to_presentation(bytes).map_err(|e| e.to_string())?),
         ),
-        _ => return Err("Supported formats are DOCX, XLSX and PPTX.".into()),
+        _ => return Err("Supported formats are DOCX, XLSX, PPTX and PDF.".into()),
     };
     let model = model.map_err(|error| error.to_string())?;
     let writer = (kind == "writer").then(|| Arc::from(model.to_string()));
@@ -67,6 +110,8 @@ pub(crate) fn render(path: &str, bytes: &[u8]) -> Result<Document, String> {
 
 #[derive(Clone, Default)]
 pub(crate) struct Reader {
+    pub pdf: pdf_reader::Document,
+    pdf_hash: Option<[u8; 32]>,
     remote: Option<office_cache::Copy>,
     pub document: Option<Arc<Document>>,
     pub error: String,
@@ -107,16 +152,12 @@ fn load(ui: &Ui, path: &str, replace: Option<office_cache::Record>) {
     }
     let existing = ui.state.with(|s| s.office.find(path));
     if let Some((window, id)) = existing {
-        document_tabs::select(
-            ui,
-            arcnix_core::desktop::server_apps::DesktopApp::Office,
-            window,
-            id,
-        );
+        document_tabs::select(ui, window, id);
         if replace.is_none()
             && ui.state.with(|s| {
                 let doc = s.office.current();
-                doc.document.is_some()
+                doc.pdf.active()
+                    || doc.document.is_some()
                     || doc.request.is_some()
                     || doc.draft.is_some()
                     || doc.is_saving()
@@ -126,15 +167,18 @@ fn load(ui: &Ui, path: &str, replace: Option<office_cache::Record>) {
         }
     }
     if !supports(path) {
-        ui.error("Supported formats are DOCX, XLSX and PPTX.");
+        ui.error("Supported formats are DOCX, XLSX, PPTX and PDF.");
         return;
     }
+    let (tx, rx) = async_channel::bounded(1);
+    let pdf = is_pdf(path);
     let Ok(request) = PendingRead::submit(|interest| {
         ui.submit_read(Action::OpenOffice(
             path.into(),
             ui.store.as_ref().clone(),
             replace,
             interest,
+            pdf.then_some(rx),
         ))
     }) else {
         return;
@@ -145,6 +189,11 @@ fn load(ui: &Ui, path: &str, replace: Option<office_cache::Record>) {
     ui.state.revise(|s| {
         let serial = request.serial;
         let reader = Reader {
+            pdf: if pdf {
+                pdf_reader::Document::opening(serial, tx)
+            } else {
+                Default::default()
+            },
             request: Some(request),
             path: path.into(),
             ..Default::default()
@@ -168,9 +217,10 @@ pub(crate) fn received(ui: &Ui, serial: u64, result: Result<Document, String>) {
         match result {
             Ok(document) => {
                 reader.set_document(document, "", s.local_desktop.as_ref());
-                Some(reader.path.clone())
+                (!reader.pdf.active()).then(|| reader.path.clone())
             }
             Err(message) => {
+                reader.pdf = Default::default();
                 reader.error = message;
                 None
             }
@@ -255,7 +305,8 @@ fn pending_uploads(ui: Ui, window: u32) -> impl Widget {
 fn sync_actions(ui: Ui, window: u32) -> impl Widget {
     let state = ui.state;
     let visible = state.map(move |s| {
-        s.office.selected(window).draft.is_none()
+        !s.office.selected(window).dirty
+            && s.office.selected(window).draft.is_none()
             && !s.office.selected(window).is_saving()
             && s.office
                 .selected(window)
@@ -326,6 +377,22 @@ pub(super) fn begin_edit(ui: &Ui, id: u64) {
 }
 
 pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
+    let state = ui.state;
+    let pdf = ui.clone();
+    when(
+        state.map(move |s| s.office.selected(window).pdf.active()),
+        move || {
+            let editor = pdf.clone();
+            col().class("office-reader office-pdf").fill((
+                sync_actions(pdf.clone(), window),
+                pdf_reader::panel(editor, window),
+            ))
+        },
+    )
+    .otherwise(move || office_panel(ui.clone(), window))
+}
+
+fn office_panel(ui: Ui, window: u32) -> impl Widget {
     let state = ui.state;
     let browse_ui = ui.clone();
     let pending_files = ui.clone();
@@ -409,7 +476,7 @@ pub(crate) fn panel(ui: Ui, window: u32) -> impl Widget {
                         } else if !available(s) {
                             "To read a file on this computer, select “Try the local desktop” in the server list, then open Office."
                         } else {
-                            "Open a DOCX, XLSX or PPTX file to read it."
+                            "Open a DOCX, XLSX, PPTX or PDF file to read it."
                         }
                         .into()
                     }))),
@@ -474,7 +541,7 @@ pub(crate) fn close_unless_blocked(ui: &Ui, target: CloseTarget, approved: &[u64
         })
     });
     if let Some((window, id)) = saving {
-        document_tabs::select(ui, DesktopApp::Office, window, id);
+        document_tabs::select(ui, window, id);
         return;
     }
     if unsaved::Target::Office(target).needs_confirmation(ui, approved) {
@@ -500,20 +567,18 @@ fn sync_remote(ui: &Ui, id: u64, retry: bool) {
             return None;
         }
         let remote = doc.remote()?;
-        let model = if retry {
-            None
-        } else {
-            Some(doc.draft.clone()?)
-        };
+        let model = if retry { None } else { Some(doc.payload()?) };
         Some((remote.record.clone(), model))
     }) else {
         return;
     };
-    let serial = ui.send(Action::SyncOffice(
+    let Ok(serial) = ui.submit_read(Action::SyncOffice(
         ui.store.as_ref().clone(),
         record.clone(),
         model,
-    ));
+    )) else {
+        return;
+    };
     ui.state.revise(|s| {
         let doc = s.office.files.get_mut(&id).unwrap();
         doc.saving = Some(serial);
@@ -594,12 +659,32 @@ fn save_current(ui: &Ui, id: u64) {
         }
         Some((
             doc.path.clone(),
-            doc.draft.clone()?,
-            doc.document.as_ref()?.source_hash,
+            doc.payload()?,
+            doc.pdf_hash
+                .or_else(|| doc.document.as_ref().map(|d| d.source_hash))?,
         ))
     });
     if let Some((path, model, hash)) = current {
         save_local(ui, id, path, model, Some(hash));
+    }
+}
+
+pub(super) fn save_pdf(ui: &Ui, window: u32, copy: bool) {
+    let Some((id, remote)) = ui.state.with(|s| {
+        let doc = s.office.selected(window);
+        if s.dialog.is_some() || doc.is_saving() || !doc.pdf.ready() {
+            return None;
+        }
+        Some((s.office.groups.selected(window)?, doc.remote().is_some()))
+    }) else {
+        return;
+    };
+    if copy {
+        save_as(ui, id);
+    } else if remote {
+        sync_remote(ui, id, false);
+    } else {
+        ui.open_dialog(Dialog::ConfirmOfficeSave(id));
     }
 }
 
@@ -612,10 +697,15 @@ pub(crate) fn save_dialog(ui: &Ui, id: u64) {
     }) {
         return sync_remote(ui, id, false);
     }
+    save_as(ui, id);
+}
+
+fn save_as(ui: &Ui, id: u64) {
     let Some(path) = ui.state.with(|s| {
         let doc = s.office.files.get(&id)?;
-        (s.local_desktop == Some(local_desktop::Target::Native)
-            && doc.draft.is_some()
+        ((s.local_desktop == Some(local_desktop::Target::Native)
+            || (doc.remote().is_some() && doc.pdf.active()))
+            && doc.payload().is_some()
             && doc.saving.is_none()
             && s.dialog.is_none())
         .then(|| doc.path.clone())
@@ -635,50 +725,92 @@ pub(crate) fn save_dialog(ui: &Ui, id: u64) {
             .map_or(filename(&path), |(stem, _)| stem);
         desktop_file_picker::set_save_name(
             ui,
-            format!("{stem} - {}.docx", i18n::translate("Copy")),
+            format!(
+                "{stem} - {}.{}",
+                i18n::translate("Copy"),
+                if is_pdf(&path) { "pdf" } else { "docx" }
+            ),
         );
     }
 }
 
 pub(crate) fn submit_save(ui: &Ui, id: u64, path: &str) {
+    let ext = if ui
+        .state
+        .with(|s| s.office.files.get(&id).is_some_and(|doc| doc.pdf.active()))
+    {
+        "pdf"
+    } else {
+        "docx"
+    };
     let path = if extension(path).is_none() {
-        format!("{path}.docx")
+        format!("{path}.{ext}")
     } else {
         path.to_owned()
     };
-    if extension(&path).as_deref() != Some("docx")
-        || ui.state.with(|s| s.office.find(&path).is_some())
+    if extension(&path).as_deref() != Some(ext) || ui.state.with(|s| s.office.find(&path).is_some())
     {
-        ui.state
-            .revise(|s| s.dialog_error = i18n::translate("Choose a new DOCX file name."));
+        ui.state.revise(|s| {
+            s.dialog_error = i18n::translate(if ext == "pdf" {
+                "Choose a new PDF file name."
+            } else {
+                "Choose a new DOCX file name."
+            })
+        });
         return;
     }
-    let Some(model) = ui.state.with(|s| {
+    let Some((model, remote)) = ui.state.with(|s| {
         let doc = s.office.files.get(&id)?;
-        if s.local_desktop != Some(local_desktop::Target::Native) || doc.saving.is_some() {
+        if doc.is_saving() {
             return None;
         }
-        doc.draft.clone()
+        if doc.pdf.active()
+            && let Some(remote) = doc.remote()
+        {
+            return Some((doc.payload()?, Some(remote.record.server.clone())));
+        }
+        if s.local_desktop != Some(local_desktop::Target::Native) {
+            return None;
+        }
+        Some((doc.payload()?, None))
     }) else {
         return;
     };
     ui.close_dialog();
-    save_local(ui, id, path, model, None);
+    if let Some(server) = remote {
+        let Ok(serial) = ui.submit_read(Action::CopyOffice(
+            ui.store.as_ref().clone(),
+            server,
+            path,
+            model,
+        )) else {
+            return;
+        };
+        ui.state.revise(|s| {
+            let doc = s.office.files.get_mut(&id).unwrap();
+            doc.saving = Some(serial);
+            doc.error = "Saving and uploading…".into();
+        });
+    } else {
+        save_local(ui, id, path, model, None);
+    }
 }
 
-fn save_local(ui: &Ui, id: u64, path: String, model: Arc<str>, baseline: Option<[u8; 32]>) {
-    let serial = ui.send(Action::SaveOffice(path, model, baseline));
+fn save_local(ui: &Ui, id: u64, path: String, model: Payload, baseline: Option<[u8; 32]>) {
+    let Ok(serial) = ui.submit_read(Action::SaveOffice(path, model, baseline)) else {
+        return;
+    };
     ui.state.revise(|s| {
         let doc = s.office.files.get_mut(&id).unwrap();
         doc.saving = Some(serial);
-        doc.error = "Saving DOCX…".into();
+        doc.error = "Saving document…".into();
     });
 }
 
 pub(crate) fn save_copy(
     target: Option<&local_desktop::Target>,
     path: &str,
-    model: &str,
+    model: &Payload,
     baseline: Option<[u8; 32]>,
 ) -> anyhow::Result<Document> {
     use std::io::Write;
@@ -688,19 +820,23 @@ pub(crate) fn save_copy(
         target == Some(&local_desktop::Target::Native),
         "Saving requires the read-write local desktop."
     );
-    ensure!(
-        extension(path).as_deref() == Some("docx"),
-        "Choose a new DOCX file name."
-    );
     #[cfg(windows)]
     let dest = local_desktop::windows_host::physical(path)?;
     #[cfg(not(windows))]
     let dest = std::path::PathBuf::from(path);
     ensure!(dest.is_absolute(), "Expected an absolute local path.");
     if baseline.is_none() {
-        ensure!(!dest.try_exists()?, "Choose a new DOCX file name.");
+        ensure!(
+            !dest.try_exists()?,
+            "{}",
+            if is_pdf(path) {
+                "Choose a new PDF file name."
+            } else {
+                "Choose a new DOCX file name."
+            }
+        );
     }
-    let bytes = encode(model)?;
+    let bytes = model.encode(path)?;
     let document = render(path, &bytes).map_err(anyhow::Error::msg)?;
     let mut tmp =
         tempfile::NamedTempFile::new_in(dest.parent().context("Missing destination directory")?)?;
@@ -711,7 +847,7 @@ pub(crate) fn save_copy(
             metadata.is_file() && !metadata.permissions().readonly(),
             "The document is read-only. Save a copy instead."
         );
-        let original = local_desktop::Target::Native.read_bounded_file(path, LIMIT)?;
+        let original = local_desktop::Target::Native.read_bounded_file(path, limit(path))?;
         ensure!(
             <[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest(&original)) == expected,
             "This file changed since it was opened. Save a copy instead."
@@ -757,6 +893,8 @@ pub(crate) fn saved(ui: &Ui, serial: u64, result: Result<(String, Document), Str
             Ok((path, document)) => {
                 let notice = if doc.path == path {
                     "Document saved."
+                } else if doc.pdf.active() {
+                    "Saved PDF copy."
                 } else {
                     "Saved DOCX copy."
                 };
@@ -776,6 +914,12 @@ pub(crate) fn saved(ui: &Ui, serial: u64, result: Result<(String, Document), Str
 }
 
 impl Reader {
+    fn payload(&self) -> Option<Payload> {
+        if self.pdf.active() {
+            return self.pdf.snapshot().map(Payload::Pdf);
+        }
+        self.draft.clone().map(Payload::Writer)
+    }
     fn set_document(
         &mut self,
         mut document: Document,
@@ -795,14 +939,19 @@ impl Reader {
             .as_ref()
             .map_or(local_notice, |c| &c.notice)
             .to_owned();
-        self.document = Some(Arc::new(document));
+        if self.pdf.active() {
+            self.pdf_hash = Some(document.source_hash);
+            self.pdf.mark_saved();
+        } else {
+            self.document = Some(Arc::new(document));
+        }
     }
 
     pub(super) fn remote(&self) -> Option<&office_cache::Copy> {
         self.remote.as_ref()
     }
     pub(crate) fn is_saving(&self) -> bool {
-        self.saving.is_some()
+        self.saving.is_some() || self.pdf.changing()
     }
 }
 
