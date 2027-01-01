@@ -248,7 +248,7 @@ def main():
             html_file = app.file('page.html')
             html_file.press('Shift+F10')
             groups = menu.locator(':scope > .file-menu-group')
-            expect(groups).to_have_count(5)
+            expect(groups).to_have_count(6)
             expect(groups.nth(0).get_by_role('button')).to_have_text(
                 ['Open with'])
             def check_group(index, labels):
@@ -256,11 +256,12 @@ def main():
                 expect(buttons).to_have_count(len(labels))
                 for position, label in enumerate(labels):
                     expect(buttons.nth(position)).to_have_accessible_name(label)
-            check_group(1, ['Copy', 'Duplicate', 'Make alias', 'Compress to', 'Paste', 'Send to server…', 'Rename'])
-            check_group(2, ['Copy selected paths', 'Properties', 'Terminal here'])
-            expect(groups.nth(3).locator('.file-color-swatch')).to_have_count(8)
-            expect(groups.nth(3).get_by_role('button', name='Customize folder…', exact=True)).to_have_count(0)
-            check_group(4, ['Move to Trash', 'Delete permanently'])
+            check_group(1, ['Open in Code Editor', 'Terminal here', 'Terminal options'])
+            check_group(2, ['Copy', 'Duplicate', 'Make alias', 'Compress to', 'Paste', 'Send to server…', 'Rename'])
+            check_group(3, ['Copy selected paths', 'Properties'])
+            expect(groups.nth(4).locator('.file-color-swatch')).to_have_count(8)
+            expect(groups.nth(4).get_by_role('button', name='Customize folder…', exact=True)).to_have_count(0)
+            check_group(5, ['Move to Trash', 'Delete permanently'])
             for label, chord in [('Copy selected paths', 'Ctrl+Shift+C'), ('Properties', 'Alt+Enter'),
                                  ('Rename', 'F2'), ('Move to Trash', 'Delete'), ('Paste', 'Ctrl+V')]:
                 expect(menu.get_by_role('button', name=label, exact=True).locator('.menu-key-hint')).to_have_text(chord)

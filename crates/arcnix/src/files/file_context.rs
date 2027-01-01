@@ -105,41 +105,128 @@ fn single(s: &State, remote: bool) -> Option<FileEntry> {
     let mut entries = chosen(s, remote);
     (entries.len() == 1).then(|| entries.remove(0))
 }
-fn terminal_directory(s: &State) -> Option<String> {
+#[derive(Clone)]
+pub(crate) enum OpenTarget {
+    Folder(String),
+    File(String),
+    Alias(String),
+}
+impl OpenTarget {
+    pub(crate) fn entry(entry: &FileEntry) -> Self {
+        if entry.is_symlink {
+            Self::Alias(entry.path.clone())
+        } else if entry.is_dir {
+            Self::Folder(entry.path.clone())
+        } else {
+            Self::File(entry.path.clone())
+        }
+    }
+    fn directory(&self) -> Option<String> {
+        let dir = match self {
+            Self::Folder(path) => path,
+            Self::File(path) | Self::Alias(path) => path
+                .rsplit_once('/')
+                .map(|(parent, _)| if parent.is_empty() { "/" } else { parent })?,
+        };
+        terminal::directory_supported(dir).then(|| dir.to_owned())
+    }
+}
+fn selected_target(s: &State) -> Option<OpenTarget> {
     if !workspace::ready(s, true) {
         return None;
     }
-    let directory = if s.remote_selection.is_empty() {
-        s.remote_path.clone()
-    } else {
-        let file = single(s, true)?;
-        if file.is_dir && !file.is_symlink {
-            file.path
-        } else {
-            file.path
-                .rsplit_once('/')
-                .map(|(parent, _)| if parent.is_empty() { "/" } else { parent })
-                .unwrap_or(&s.remote_path)
-                .to_owned()
+    if s.remote_selection.is_empty() {
+        return Some(OpenTarget::Folder(s.remote_path.clone()));
+    }
+    single(s, true).as_ref().map(OpenTarget::entry)
+}
+
+// Resolve before dismissing the menu. Desktop shortcuts and Files share the
+// same destinations, including the containing directory for regular files.
+pub(crate) fn app_actions(
+    ui: Ui,
+    target: impl Fn(&State) -> Option<OpenTarget> + Clone + 'static,
+    dismiss: fn(&Ui),
+) -> impl Widget {
+    let state = ui.state;
+    let editor = ui.clone();
+    let selected = target.clone();
+    let resolve = target.clone();
+    let terminal_enabled = state
+        .map(move |s| s.terminal_available() && resolve(s).and_then(|t| t.directory()).is_some());
+    let launch = |new_window| {
+        let terminal = ui.clone();
+        let resolve = target.clone();
+        move || {
+            if let Some(directory) = state.with(|s| resolve(s)?.directory()) {
+                dismiss(&terminal);
+                terminal.terminal_here_in(directory, new_window);
+            }
         }
     };
-    terminal::directory_supported(&directory).then_some(directory)
-}
-fn terminal_action(ui: Ui) -> impl Widget {
-    action(
-        &ui,
-        true,
-        "在此处打开终端",
-        |s, _| s.terminal_available() && terminal_directory(s).is_some(),
-        {
-            let ui = ui.clone();
-            move || {
-                if let Some(directory) = ui.state.with(terminal_directory) {
-                    ui.terminal_here(directory);
+    let label = target.clone();
+    let check = target.clone();
+    let editor_label = state.map(move |s| {
+        i18n::translate_for(
+            if matches!(label(s), Some(OpenTarget::File(_))) {
+                "Open in Code Editor"
+            } else {
+                "Code Editor here"
+            },
+            i18n::workspace_language(s),
+        )
+    });
+    let terminal_label = i18n::workspace_label(state, "在此处打开终端");
+    fragment((
+        sapid::button()
+            .class("menu-item file-tool")
+            .name(editor_label)
+            .fill((icons::glyph(Icon::Code), text().content(editor_label)))
+            .enabled(state.map(move |s| match check(s) {
+                Some(OpenTarget::Folder(_)) => code_editor::can_open_workspace(s),
+                Some(OpenTarget::File(_)) => code_editor::available(s) && s.file_pending.is_none(),
+                _ => false,
+            }))
+            .on_press(move || {
+                let Some(target) = state.with(&selected) else {
+                    return;
+                };
+                dismiss(&editor);
+                match target {
+                    OpenTarget::Folder(path) => code_editor::open_workspace(&editor, &path),
+                    OpenTarget::File(path) => file_open::launch(
+                        &editor,
+                        &path,
+                        arcnix_core::files::file_associations::FileApp::Code,
+                    ),
+                    OpenTarget::Alias(_) => {}
                 }
-            }
-        },
-    )
+            }),
+        row().class("file-open-branch file-terminal-split").fill((
+            sapid::button()
+                .class("menu-item file-tool file-terminal-primary")
+                .name(terminal_label.clone())
+                .enabled(terminal_enabled)
+                .fill((icons::glyph(Icon::Terminal), text().content(terminal_label)))
+                .on_press(launch(false)),
+            sapid::button()
+                .class("menu-item file-open-trigger file-terminal-options")
+                .name(i18n::workspace_label(state, "Terminal options"))
+                .enabled(terminal_enabled)
+                .fill(icons::glyph(Icon::ChevronRight)),
+            col()
+                .class("pane-menu file-open-submenu")
+                .name(i18n::workspace_label(state, "Terminal options"))
+                .fill((
+                    menu_button(state, "New Terminal tab", None)
+                        .enabled(terminal_enabled)
+                        .on_press(launch(false)),
+                    menu_button(state, "New Terminal window", None)
+                        .enabled(terminal_enabled)
+                        .on_press(launch(true)),
+                )),
+        )),
+    ))
 }
 fn has_item(s: &State, remote: bool) -> bool {
     s.file_context
@@ -465,21 +552,6 @@ fn menu_group(content: impl IntoChildren) -> impl Widget {
     col().class("file-menu-group").fill(content)
 }
 
-fn folder_terminal_action(ui: &Ui, label: &'static str, new_window: bool) -> impl Widget + use<> {
-    let terminal = ui.clone();
-    action(
-        ui,
-        true,
-        label,
-        |s, _| s.terminal_available() && terminal_directory(s).is_some(),
-        move || {
-            if let Some(directory) = terminal.state.with(terminal_directory) {
-                terminal.terminal_here_in(directory, new_window);
-            }
-        },
-    )
-}
-
 fn open_actions(ui: Ui, remote: bool) -> impl Widget {
     let state = ui.state;
     when(
@@ -546,8 +618,6 @@ fn open_actions(ui: Ui, remote: bool) -> impl Widget {
                                         );
                                     }
                                 }),
-                                folder_terminal_action(&new_tab, "New Terminal tab", false),
-                                folder_terminal_action(&new_tab, "New Terminal window", true),
                             ),
                         )
                     },
@@ -677,23 +747,7 @@ fn item_actions(ui: Ui, remote: bool) -> impl Widget {
                 }
             })
         }),
-        when(
-            state.map(move |s| {
-                remote
-                    && !(s.workspace_page.is_files()
-                        && single(s, true).is_some_and(|f| f.is_dir && !f.is_symlink))
-            }),
-            move || terminal_action(ui.clone()),
-        ),
     ))
-}
-
-fn remote_tools(ui: Ui) -> impl Widget {
-    let state = ui.state;
-    when(
-        state.map(|s| !has_item(s, true) && terminal_directory(s).is_some()),
-        move || menu_group(terminal_action(ui.clone())),
-    )
 }
 
 fn directory_menu(s: &State, remote: bool) -> bool {
@@ -702,62 +756,64 @@ fn directory_menu(s: &State, remote: bool) -> bool {
         .is_some_and(|target| target.remote == remote && target.item)
 }
 
-fn directory_actions(ui: Ui, remote: bool) -> impl Widget {
+fn creation_actions(ui: Ui, remote: bool) -> impl Widget {
     let state = ui.state;
     let folder = ui.clone();
     let file = ui.clone();
+    menu_group((
+        when(
+            state.map(move |s| remote && s.workspace_page.is_files() && !has_item(s, remote)),
+            {
+                let ui = ui.clone();
+                move || paste_action(ui.clone())
+            },
+        ),
+        action(
+            &ui,
+            remote,
+            "新建文件夹",
+            file_browser::can_create,
+            move || file_browser::create(&folder, remote, true),
+        ),
+        action(
+            &ui,
+            remote,
+            "新建文件",
+            file_browser::can_create,
+            move || file_browser::create(&file, remote, false),
+        ),
+    ))
+}
+
+fn directory_actions(ui: Ui, remote: bool) -> impl Widget {
+    let state = ui.state;
     let copy = ui.clone();
     let refresh = ui.clone();
     let trash = ui.clone();
-    fragment((
-        menu_group((
-            when(
-                state.map(move |s| remote && s.workspace_page.is_files() && !has_item(s, remote)),
-                {
-                    let ui = ui.clone();
-                    move || paste_action(ui.clone())
-                },
-            ),
-            action(
-                &ui,
-                remote,
-                "新建文件夹",
-                file_browser::can_create,
-                move || file_browser::create(&folder, remote, true),
-            ),
-            action(
-                &ui,
-                remote,
-                "新建文件",
-                file_browser::can_create,
-                move || file_browser::create(&file, remote, false),
-            ),
-        )),
-        menu_group((
-            action(
-                &ui,
-                remote,
-                "复制当前目录路径",
-                workspace::ready,
-                move || copy_paths(&copy, remote, true),
-            ),
-            action(
-                &ui,
-                remote,
-                "刷新",
-                |s, r| !r || (s.connected && s.sftp_available && !s.system_task_running),
-                move || refresh.refresh(remote),
-            ),
-            when(
-                state.map(move |s| !remote || !s.workspace_page.is_files()),
-                move || {
-                    let open = trash.clone();
-                    action(&trash, remote, "打开回收站", available, move || {
-                        trash_ui::open(&open, remote)
-                    })
-                },
-            ),
-        )),
+    menu_group((
+        action(
+            &ui,
+            remote,
+            "复制当前目录路径",
+            workspace::ready,
+            move || copy_paths(&copy, remote, true),
+        ),
+        action(
+            &ui,
+            remote,
+            "刷新",
+            |s, r| !r || (s.connected && s.sftp_available && !s.system_task_running),
+            move || refresh.refresh(remote),
+        ),
+        when(
+            state.map(move |s| !remote || !s.workspace_page.is_files()),
+            move || {
+                let open = trash.clone();
+                action(&trash, remote, "打开回收站", available, move || {
+                    trash_ui::open(&open, remote)
+                })
+            },
+        ),
     ))
 }
 
@@ -855,6 +911,13 @@ fn context_actions(ui: Ui, remote: bool) -> impl Widget {
     let remove = ui.clone();
     fragment((
         open_actions(ui.clone(), remote),
+        when(directory, {
+            let ui = ui.clone();
+            move || creation_actions(ui.clone(), remote)
+        }),
+        when(remote, move || {
+            menu_group(app_actions(tools.clone(), selected_target, close))
+        }),
         when(
             state.map(move |s| remote && s.workspace_page.is_files() && has_item(s, remote)),
             {
@@ -870,7 +933,6 @@ fn context_actions(ui: Ui, remote: bool) -> impl Widget {
             let ui = ui.clone();
             move || directory_actions(ui.clone(), remote)
         }),
-        when(remote, move || remote_tools(tools.clone())),
         when(remote, {
             let ui = ui.clone();
             move || files_ui::appearance_menu(ui.clone(), files_ui::item_target, close, true)

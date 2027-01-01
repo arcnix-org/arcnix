@@ -4949,3 +4949,5 @@ Git 仅使用已保存的文件	Git uses saved files only
 请打开包含 Git 仓库的文件夹。	Open a folder containing a Git repository.
 服务器上找不到 Git。请在服务器安装 Git 或将它加入 SSH 会话的 PATH，然后刷新。	Git was not found on the server. Install Git or add it to the SSH session’s PATH, then refresh.
 本机找不到 Git。请安装 Git 或将它加入 PATH，然后刷新。	Git was not found on this computer. Install Git or add it to PATH, then refresh.
+在此处打开代码编辑器	Code Editor here
+终端打开方式	Terminal options

@@ -571,7 +571,7 @@ input.sapid-text-field:disabled { color: var(--muted); cursor: default; }
 .desktop-canvas .terminal-context-menu { --desktop-menu-min: 248px; }
 .terminal-context-menu:not([data-positioned]) { visibility: hidden; }
 /* Keep file actions aligned without shrinking the hit area or clipping larger fonts. */
-.file-context-menu, :is(.file-context-menu, .file-actions-menu) > .file-menu-group,
+.file-context-menu, .file-actions-menu, :is(.file-context-menu, .file-actions-menu) > .file-menu-group,
 .file-open-submenu { gap: 0; }
 :is(.file-context-menu, .file-actions-menu) > .file-menu-group { flex: none; }
 :is(.file-context-menu, .file-actions-menu, .file-open-submenu) .menu-item {
@@ -591,10 +591,22 @@ input.sapid-text-field:disabled { color: var(--muted); cursor: default; }
 }
 :is(.file-context-menu, .file-actions-menu) > .file-menu-group + .file-menu-group {
   border-block-start: 1px solid var(--line);
-  margin-block-start: 2px;
+  margin-block-start: 4px;
   padding-block-start: 4px;
 }
 .file-open-branch { min-width: 0; }
+.pane-menu .file-tool { display:flex; align-items:center; justify-content:flex-start; gap:8px; }
+.file-tool > .action-glyph { width:16px; height:16px; flex:none; }
+.file-terminal-split { display:flex; align-items:stretch; flex:none; gap:0; }
+.file-terminal-split > .file-terminal-primary { flex:1; min-width:0; border-radius:4px 0 0 4px !important; }
+.pane-menu .file-terminal-split > .file-terminal-options {
+  flex:0 0 32px; min-width:32px !important; width:32px !important; justify-content:center;
+  padding-inline:0 !important; border-radius:0 4px 4px 0 !important;
+}
+.file-terminal-split > .file-terminal-options .action-glyph { margin:0; }
+.file-terminal-split:is(:hover,:focus-within,[data-submenu-open]) > .file-terminal-options {
+  box-shadow:inset 1px 0 var(--line-hover);
+}
 :is(.files-pane, .files-inactive-preview) { --file-icon-size: var(--files-icon-preview, var(--saved-file-size, 48px)); }
 .files-pane.icons-view .file-list, .files-inactive-preview.icons-view {
   grid-template-columns: repeat(auto-fill, minmax(min(100%, calc(var(--file-icon-size) + 56px)), 1fr));

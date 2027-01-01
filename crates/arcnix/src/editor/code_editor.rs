@@ -223,6 +223,22 @@ pub(crate) fn available(s: &State) -> bool {
         && s.transfer_attempts.is_empty()
         && s.dialog.is_none()
 }
+pub(crate) fn can_open_workspace(s: &State) -> bool {
+    can_browse(s) && !s.desktop_editor.search.applying()
+}
+
+pub(crate) fn open_workspace(ui: &Ui, path: &str) {
+    if !ui.state.with(can_open_workspace) {
+        return;
+    }
+    ui.state.revise(|s| {
+        source_control::close_diff(s);
+        s.file_context = None;
+    });
+    explorer::open_folder(ui, path);
+    ui.open_desktop_app(WorkspacePage::Editor);
+}
+
 pub(crate) fn open(ui: &Ui, path: &str) {
     open_path(ui, path, true);
 }
