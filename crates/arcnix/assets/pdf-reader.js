@@ -179,7 +179,7 @@
             if (!panel.isConnected) { controller.dispose(); readers.delete(panel); }
         }
         for (const panel of document.querySelectorAll('.pdf-reader')) {
-            if (!panel.querySelector('.pdf-zoom-input') || !panel.querySelector('.pdf-state')?.textContent || !panel.querySelector('.pdf-menus')?.textContent) continue;
+            if (!panel.querySelector('.pdf-zoom-input') || !panel.querySelector('.pdf-state')?.textContent || !panel.querySelector('.office-toolbar')) continue;
             if (!readers.has(panel)) readers.set(panel, reader(panel));
             readers.get(panel).sync();
         }

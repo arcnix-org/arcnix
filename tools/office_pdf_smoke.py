@@ -63,6 +63,7 @@ def exercise(app, folder, remote):
         reader.get_by_role('menubar').get_by_role('menuitem', name='Edit', exact=True).click()
         expect(reader.get_by_role('menuitem', name='Undo')).to_be_disabled()
         p.keyboard.press('Escape')
+        expect(reader.get_by_role('menuitem', name='Undo')).to_be_hidden()
         edit('right')
         assert sheet.bounding_box()['width'] > sheet.bounding_box()['height']
         edit('undo')
@@ -133,6 +134,7 @@ def exercise(app, folder, remote):
         reader.get_by_role('menubar').get_by_role('menuitem', name='Edit', exact=True).click()
         expect(reader.get_by_role('menuitem', name='Undo')).to_be_disabled()
         p.keyboard.press('Escape')
+        expect(reader.get_by_role('menuitem', name='Undo')).to_be_hidden()
         edit('right')
         copy.write_bytes(source)
         button('save').click()

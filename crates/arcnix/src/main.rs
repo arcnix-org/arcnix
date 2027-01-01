@@ -2911,7 +2911,7 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
                     include_str!("../assets/browser-viewport.js"),
                     include_str!("../assets/video-player.js"),
                     include_str!("../assets/image-viewer.js"),
-                    media::office_ui::COMMAND_BAR_JS,
+                    include_str!("../assets/office-controls.js"),
                     include_str!("../assets/pdf-commands.js"),
                     syntra_pdf_ui::TEXT_LAYOUT,
                     include_str!("../assets/pdf-reader.js"),
@@ -2936,7 +2936,7 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
                     ".settings-segment-field, .settings-select-field"
                 ),
                 APP_CSS,
-                [syntra_pdf_ui::TEXT_CSS,media::office_ui::COMMAND_BAR_CSS,include_str!("../assets/pdf-commands.css")].join("\n"),
+                [syntra_pdf_ui::TEXT_CSS,&media::office_controls::css(),include_str!("../assets/pdf-commands.css")].join("\n"),
                 icons::css(),
                 folder_icons::css(),
                 desktop_customization_ui::customization_css(),

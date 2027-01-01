@@ -255,7 +255,6 @@ impl Request {
 
 pub(super) fn commands(ui: Ui, window: u32) -> impl Widget {
     let state = ui.state;
-    let menus = crate::media::office_ui::embedded_menus("pdf");
     let dispatch = move |e: Event| {
         let Event::ValueChanged { value, .. } = e else {
             return;
@@ -284,8 +283,10 @@ pub(super) fn commands(ui: Ui, window: u32) -> impl Widget {
         }
     };
     fragment((
-        col().class("pdf-command-host"),
-        text().class("hidden pdf-menus").content(serde_json::to_string(&menus).unwrap()),
+        col().class("pdf-command-host").fill(crate::media::office_controls::command_bar(
+            crate::media::office_controls::Mode::Pdf,
+            state.with(|s| desktop_system_settings::language(s) == arcnix_core::config::model::Language::SimplifiedChinese),
+        )),
         text().class("hidden pdf-state").content(state.map(move |s| {
             let doc = s.office.selected(window);
             let r = &doc.pdf;

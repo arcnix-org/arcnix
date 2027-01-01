@@ -54,11 +54,7 @@ fn resource(
             ),
             ("GET", "/writer-surface.js", Some(_)) => (
                 "text/javascript",
-                Cow::Borrowed(super::office_ui::WRITER_SURFACE_JS),
-            ),
-            ("GET", "/embedded-writer.js", Some(_)) => (
-                "text/javascript",
-                Cow::Borrowed(super::office_ui::EMBEDDED_WRITER_JS),
+                Cow::Borrowed(syntra_office_ui::WRITER_SURFACE_JS),
             ),
             ("GET", "/model.json", Some(model)) => {
                 ("application/json", Cow::Owned(model.as_bytes().to_vec()))
@@ -142,7 +138,6 @@ impl View {
         let (send, messages) = mpsc::channel();
         let editing = draft.is_some();
         let limit = syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES;
-        let menus = super::office_ui::embedded_menus(document.kind);
         let (chinese, dirty, remote, editable) = ui.state.with(|s| {
             let reader = &s.office.files[&id];
             (
@@ -153,39 +148,30 @@ impl View {
                 office_reader::can_edit(s, reader),
             )
         });
-        let options = serde_json::json!({"zh":chinese,"locale":regional_locale(),"menus":menus,"kind":document.kind,"width":document.width_px,
-            "editable":editable,"limit":limit,"dirty":dirty,"remote":remote});
+        use super::office_controls::{self, Mode};
+        let mode = if editing {
+            Mode::Writer(remote)
+        } else {
+            Mode::Reader(document.kind, editable)
+        };
+        let markup = office_controls::document_ui(mode, chinese)?;
+        let options = serde_json::json!({"zh":chinese,"locale":regional_locale(),"kind":document.kind,"width":document.width_px,
+            "editable":editable,"limit":limit,"dirty":dirty,"remote":remote,"markup":markup});
         let css = serde_json::to_string(&format!(
             "{}\n{}",
-            super::office_ui::COMMAND_BAR_CSS,
+            office_controls::css(),
             include_str!("../../assets/office-theme.css")
         ))?;
         let palette = serde_json::to_string(&theme.css)?;
-        let reader = if editing {
-            ""
-        } else {
-            super::office_ui::READER_JS
-        };
         let script = format!(
-            "window.officeOptions = {options}; window.officePalette = {palette};\n{}\n{reader}\n(() => {{
-                const mount = window.SyntraOffice.mount;
-                const open = () => window.ipc.postMessage('open');
-                window.SyntraOffice.mount = options => {{
-                    options.actions.open = {{label: ['Open…', '打开…'], shortcut: 'Ctrl+O', run: open}};
-                    return mount(options);
-                }};
-                addEventListener('DOMContentLoaded', () => {{
-                    const style = document.createElement('style'); style.textContent = {css}; document.head.append(style);
-                    const palette = document.createElement('style'); palette.id = 'office-theme';
-                    palette.textContent = window.officePalette; document.head.append(palette);
-                    if (window.SyntraOffice.mountReader) window.SyntraOffice.mountReader({{...officeOptions,
-                        open,
-                        edit: officeOptions.editable ? () => window.ipc.postMessage('edit') : null}});
-                }});
-            }})(); addEventListener('keydown', e => {{
+            "window.officeOptions={options}; window.officePalette={palette};\n{}\n{}\n
+            addEventListener('DOMContentLoaded',()=>initOfficeDocument({css}));
+            addEventListener('keydown', e => {{
                 if (e.key === 'F5' || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'r')) e.preventDefault();
-            }}); addEventListener('pointerdown', () => window.ipc.postMessage('focus'), true);",
-            super::office_ui::COMMAND_BAR_JS
+            }});
+            addEventListener('pointerdown', () => window.ipc.postMessage('focus'), true);",
+            include_str!("../../assets/office-controls.js"),
+            include_str!("../../assets/office-document.js")
         );
         let entry = if editing { "/edit" } else { "/document" };
         let url = format!("{ORIGIN}{entry}");

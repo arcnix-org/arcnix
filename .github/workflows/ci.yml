@@ -23,6 +23,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Reject vendored dependency trees
+        run: |
+          if git ls-files | grep -Ei '(^|/)(vendor|vendored|third[-_]?party|node_modules)/|(^|/)\.gitmodules$'; then
+            echo "::error::Use package dependencies. Do not vendor libraries or copy external repositories."
+            exit 1
+          fi
       - run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:

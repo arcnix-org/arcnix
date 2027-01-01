@@ -175,7 +175,10 @@ def main():
             secret.fill('reader-test')
             secret.press('Enter')
             expect(image).to_have_attribute('alt', 'Protected.pdf · 1', timeout=30000)
-            expect(reader.locator('.pdf-highlight, .pdf-text, .pdf-save')).to_have_count(0)
+            for action in ('highlight', 'text', 'save'):
+                control = reader.locator(f'.pdf-{action}')
+                expect(control).to_be_hidden()
+                expect(control).to_be_disabled()
             tabs = win.locator('.office-tabs .window-tab-select')
             expect(tabs).to_have_count(4)
             pick(name)
@@ -252,7 +255,10 @@ def main():
             app.file(name).dblclick()
             reader = p.locator('.pdf-reader')
             expect(reader.locator('.pdf-strips img')).to_have_attribute('alt', name + ' · 1', timeout=30000)
-            expect(reader.locator('.pdf-highlight, .pdf-text, .pdf-save')).to_have_count(0)
+            for action in ('highlight', 'text', 'save'):
+                control = reader.locator(f'.pdf-{action}')
+                expect(control).to_be_hidden()
+                expect(control).to_be_disabled()
             reader.get_by_role('button', name='Next page').click()
             expect(reader.locator('.pdf-strips img')).to_have_attribute('alt', name + ' · 2', timeout=30000)
 
