@@ -24,8 +24,8 @@ def main():
             app.connect()
             app.application('Terminal')
             surface = page.locator('.terminal-surface')
-            reader = surface.locator('.xterm-accessibility-tree')
-            keyboard = surface.locator('.xterm-helper-textarea')
+            reader = surface.locator('.glitty-lines')
+            keyboard = surface.locator('.glitty textarea')
             tabs = page.locator('.terminal-tabs .terminal-tab')
             new_tab = page.locator('.terminal-new-tab')
             menu = page.locator('.terminal-context-menu')
@@ -91,27 +91,20 @@ def main():
                     index: [...element.children].findIndex(row => row.textContent.trim() === value)
                 })''', value)
                 assert info['index'] >= 0, 'Expected fixture output row is absent'
-                box = surface.locator('.xterm-screen').bounding_box()
-                cell = surface.locator('.xterm').evaluate('''element => {
-                    const canvas = document.createElement('canvas');
-                    const context = canvas.getContext('2d');
-                    const style = getComputedStyle(element);
-                    context.font = style.fontSize + ' ' + style.fontFamily;
-                    return context.measureText('W').width;
-                }''')
-                y = box['y'] + (info['index'] + .5) * box['height'] / info['count']
+                box = reader.locator(':scope > div').nth(info['index']).locator('span').first.bounding_box()
+                y = box['y'] + box['height'] / 2
                 page.mouse.move(box['x'] + 1, y)
                 page.mouse.down()
-                page.mouse.move(box['x'] + cell * len(value) + 1, y, steps=10)
+                page.mouse.move(box['x'] + box['width'] - 1, y, steps=10)
                 page.mouse.up()
+                assert reader.evaluate("el => getSelection().toString()") == value, reader.evaluate("el => getSelection().toString()")
                 open_menu()
                 expect(menu.get_by_role('button', name='Copy', exact=True)).to_be_enabled()
                 page.keyboard.press('Escape')
                 expect(menu).not_to_be_visible()
 
             running()
-            expect(surface.locator('.scrollbar.vertical')).to_have_css('visibility', 'hidden')
-            expect(surface.locator('.xterm-decoration-overview-ruler')).to_have_count(0)
+            expect(surface.locator('.glitty-track')).to_be_hidden()
             # The renderer mounts the menu before the next animation frame can place it.
             page.evaluate('''() => {
                 const observer = new MutationObserver(() => {
@@ -172,34 +165,12 @@ def main():
             expect(page.locator('.terminal-controls .help-trigger')).to_have_count(0)
             command('burst')
             expect(reader).to_contain_text('BURST COMPLETE', timeout=30000)
-            scrollbar = surface.locator('.scrollbar.vertical')
-            expect(scrollbar).to_have_css('background-color', 'rgba(0, 0, 0, 0)')
-            page.mouse.move(1, 1)
-            expect(scrollbar).to_have_class(re.compile(r'\binvisible\b'))
-            expect(scrollbar).to_have_css('opacity', '0.55')
-            slider = scrollbar.locator('.slider')
-            expect(slider).to_have_css('background-color', 'rgba(0, 0, 0, 0)')
-            expect(slider).to_have_css('border-radius', '999px', pseudo='after')
-            def painted_width():
-                return slider.evaluate("el => parseFloat(getComputedStyle(el, '::after').width)")
-            assert abs(painted_width() - 4) < 0.5
-            thumb = slider.bounding_box()
-            track = scrollbar.bounding_box()
-            assert track['width'] >= 13, track
-            window = page.locator('.desktop-window.app-terminal.active').bounding_box()
-            inset = window['x'] + window['width'] - track['x'] - track['width']
-            assert 4 <= inset <= 7, inset
-            x = thumb['x'] + thumb['width'] / 2
-            page.mouse.move(x, thumb['y'] + thumb['height'] / 2)
-            expect(scrollbar).to_have_css('opacity', '1')
-            assert abs(painted_width() - 8) < 0.5
-            expect(slider).to_have_css('background-color', 'rgba(0, 0, 0, 0)')
-            page.mouse.down()
-            expect(slider).to_have_css('background-color', 'rgba(0, 0, 0, 0)')
-            page.mouse.move(x, track['y'] + thumb['height'] / 2, steps=8)
-            page.mouse.up()
+            scrollbar = surface.locator('.glitty-track')
+            expect(scrollbar).to_be_visible()
+            assert scrollbar.evaluate("e => e.scrollHeight > e.clientHeight && e.scrollTop > 0")
+            scrollbar.evaluate("e => e.scrollTop = 0")
             expect(reader).not_to_contain_text('BURST COMPLETE')
-            checks.append('The terminal title bar has no help button and the idle scrollbar can be dragged to earlier output')
+            checks.append('The terminal title bar has no help button and Glitty scrollback displays earlier output')
             expect(tabs).to_have_count(1)
             expect(new_tab).to_be_visible()
             expect(new_tab).to_be_enabled()

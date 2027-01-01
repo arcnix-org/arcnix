@@ -15,7 +15,7 @@ use objc2_foundation::{NSNotificationCenter, NSObjectProtocol};
 #[cfg(target_os = "macos")]
 use tao::platform::macos::WindowExtMacOS;
 
-use crate::{Ui, WorkspacePage, code_native, pgadmin_native};
+use crate::{Ui, pgadmin_native};
 
 pub(crate) struct DesktopWindow {
     ui: Ui,
@@ -28,7 +28,6 @@ pub(crate) struct DesktopWindow {
     wake: Option<Waker>,
     epoch: Option<u64>,
     office: HashMap<u64, crate::office_view::Host>,
-    code: HashMap<u64, code_native::Host>,
     pgadmin: HashMap<u64, pgadmin_native::Host>,
     #[cfg(target_os = "macos")]
     icon_installed: bool,
@@ -57,7 +56,6 @@ impl DesktopWindow {
             wake: None,
             epoch: None,
             office: Default::default(),
-            code: HashMap::new(),
             pgadmin: HashMap::new(),
             #[cfg(target_os = "macos")]
             icon_installed: false,
@@ -198,19 +196,11 @@ impl NativeLifecycle for DesktopWindow {
             );
             self.fullscreen = fullscreen;
         }
-        let (epoch, code_open) = state.with(|s| {
-            (
-                s.connected.then_some(s.epoch),
-                s.workbench.apps.contains(&WorkspacePage::Code),
-            )
-        });
+        let epoch = state.with(|s| s.connected.then_some(s.epoch));
         if self.epoch != epoch {
             if let Some(old) = self.epoch {
                 if let Some(view) = self.office.get_mut(&old) {
                     view.hide();
-                }
-                if let Some(code) = self.code.get_mut(&old) {
-                    code.hide();
                 }
                 if let Some(pgadmin) = self.pgadmin.get_mut(&old) {
                     pgadmin.hide();
@@ -222,7 +212,6 @@ impl NativeLifecycle for DesktopWindow {
             }
             self.epoch = epoch;
         }
-        // Code remains available in read-only sessions where Terminal is disabled.
         state.with(|s| {
             let live = |id: u64| {
                 epoch == Some(id)
@@ -231,7 +220,6 @@ impl NativeLifecycle for DesktopWindow {
                         .any(|session| session.connected && session.epoch == id)
             };
             self.office.retain(|&id, _| live(id));
-            self.code.retain(|&id, _| live(id));
             self.pgadmin.retain(|&id, _| live(id));
         });
         if let Some(epoch) = epoch {
@@ -254,20 +242,6 @@ impl NativeLifecycle for DesktopWindow {
                 self.pgadmin.remove(&epoch);
             }
         }
-        if let Some(epoch) = epoch {
-            if code_open {
-                self.code
-                    .entry(epoch)
-                    .or_insert_with(|| {
-                        let mut code = code_native::Host::new(self.ui.clone());
-                        code.wake = self.wake.clone();
-                        code
-                    })
-                    .poll(window);
-            } else if let Some(mut code) = self.code.remove(&epoch) {
-                code.poll(window);
-            }
-        }
         #[cfg(windows)]
         {
             self.shortcuts.poll(&self.ui, window, self.wake.as_ref());
@@ -281,9 +255,9 @@ impl NativeLifecycle for DesktopWindow {
             let live = state.with(|s| s.connected_epochs());
             self.browsers.retain(|epoch, _| live.contains(epoch));
             if let Some(epoch) = epoch {
-                if state
-                    .with(|s| crate::server_desktop::launcher_running(s, WorkspacePage::Browser))
-                {
+                if state.with(|s| {
+                    crate::server_desktop::launcher_running(s, crate::WorkspacePage::Browser)
+                }) {
                     self.browsers.entry(epoch).or_insert_with(|| {
                         let mut browser = crate::web_browser_native::Host::new(self.ui.clone());
                         if let Some(wake) = &self.wake {
@@ -302,9 +276,9 @@ impl NativeLifecycle for DesktopWindow {
             let live = state.with(|s| s.connected_epochs());
             self.browsers.retain(|epoch, _| live.contains(epoch));
             if let Some(epoch) = epoch {
-                if state
-                    .with(|s| crate::server_desktop::launcher_running(s, WorkspacePage::Browser))
-                {
+                if state.with(|s| {
+                    crate::server_desktop::launcher_running(s, crate::WorkspacePage::Browser)
+                }) {
                     self.browsers.entry(epoch).or_insert_with(|| {
                         let mut browser = crate::web_browser_native::Host::new(self.ui.clone());
                         if let Some(wake) = &self.wake {

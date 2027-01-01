@@ -151,7 +151,7 @@ def check_files(app, peer, marker):
 
 
 def check_editor(app, marker):
-    app.application('Text Editor')
+    app.application('Code Editor')
     editor = app.page.locator('.desktop-window.app-editor.active')
     editor.get_by_role('button', name='Open file…', exact=True).first.click()
     picker = app.page.get_by_role('dialog', name='Open file', exact=True)
@@ -190,8 +190,8 @@ def check_editor(app, marker):
 def check_terminal(app, marker):
     app.application('Terminal')
     surface = app.page.locator('.terminal-surface')
-    keyboard = surface.locator('.xterm-helper-textarea')
-    reader = surface.locator('.xterm-accessibility-tree')
+    keyboard = surface.locator('.glitty textarea')
+    reader = surface.locator('.glitty-lines')
     expect(app.page.locator('.terminal-status')).to_have_text('Interactive SSH')
     keyboard.focus()
     app.page.keyboard.type('echo ')
@@ -211,13 +211,8 @@ def check_code(app, peer):
     app.application('Files')
     app.file('sample.rs').dblclick()
     code = app.code()
-    field = code.locator('.monaco-editor textarea.inputarea').first
-    # Use the workbench entry point that moves native focus to its child WebView.
-    # A CDP click alone can focus the textarea while the parent HWND still owns input.
-    app.page.locator('.desktop-window.app-code.active .code-quick-open').click()
-    expect(code.locator('.quick-input-widget')).to_be_visible()
-    code.keyboard.press('Escape')
-    code.locator('.monaco-editor .view-lines').first.click()
+    field = code.locator('.remote-editor-content:visible').first
+    field.focus()
     expect(field).to_be_focused()
     press(app, CTRL, ord('A'))
     press(app, CTRL, ord('C'))
@@ -230,9 +225,9 @@ def check_code(app, peer):
     eventually(lambda: (peer.root / 'sample.rs').read_text() == 'code sample saved')
     press(app, CTRL, F4)
     expect(field).to_have_count(0)
-    expect(app.page.locator('.desktop-window.app-code.active')).to_be_visible()
+    expect(app.page.locator('.desktop-window.app-editor.active')).to_be_visible()
     press(app, ALT, F4)
-    expect(app.page.locator('.desktop-window.app-code')).to_have_count(0)
+    expect(app.page.locator('.desktop-window.app-editor')).to_have_count(0)
 
 
 def main():

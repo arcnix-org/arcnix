@@ -103,7 +103,7 @@ def main():
             expect(viewer.locator('.viewer-placeholder')).to_contain_text('Open an image to view it.')
             app.workspace('Transfer files')
             app.file('02.svg').dblclick()
-            editor = p.get_by_role('dialog', name='Text Editor', exact=True)
+            editor = p.get_by_role('dialog', name='Code Editor', exact=True)
             expect(editor.get_by_role('textbox', name='File contents')).to_have_value(
                 (peer.root / 'Pictures/02.svg').read_text(encoding='utf-8'))
             editor.get_by_role('button', name='Close dialog').click()

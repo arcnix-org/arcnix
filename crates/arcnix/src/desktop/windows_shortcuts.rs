@@ -258,7 +258,7 @@ fn enabled(s: &State, command: Command) -> bool {
             let scope = match s.workspace_page.base() {
                 WorkspacePage::Files(_) => Scope::Files,
                 WorkspacePage::Terminal => Scope::Terminal,
-                WorkspacePage::Code => Scope::Code,
+                WorkspacePage::Editor => Scope::Code,
                 _ => Scope::Desktop,
             };
             keys.action(Scope::Desktop, "Ctrl+F4") == Some(Action::CloseTab)

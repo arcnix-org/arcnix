@@ -128,12 +128,10 @@ def package(binary, target, tag, output, version):
         for name in ("LICENSE", "README.md", "README.zh-CN.md"):
             shutil.copy2(ROOT / name, staging / name)
         vendor = ROOT / "crates/arcnix/assets/vendor"
-        for name in ("xterm", "addon-fit", "phosphor"):
+        for name, filename in (("phosphor", "LICENSE"), ("syntra", "LICENSE-MIT")):
             licenses = staging / "LICENSES" / name
             licenses.mkdir(parents=True)
-            shutil.copy2(vendor / name / "LICENSE", licenses / "LICENSE")
-        shutil.copytree(vendor / "workbench", staging / "LICENSES/workbench",
-                        ignore=shutil.ignore_patterns("workbench.gz"))
+            shutil.copy2(vendor / name / filename, licenses / filename)
         shutil.copy2(vendor / "README.md", staging / "LICENSES/README.md")
         if target.endswith("-apple-darwin"):
             archive = output / row.filename(tag, "disk-image")

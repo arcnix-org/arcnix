@@ -604,26 +604,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn restore_protects_code_and_office_across_workspace_switches() {
+    fn restore_protects_office_across_workspace_switches() {
         let mut state = State::new(AppConfig::default(), String::new(), String::new());
         state.connected = true;
         assert!(available(&state));
-        state.code.dirty = true;
-        assert!(!available(&state));
         let mut other = ServerSession::new(String::new());
         state.swap_session(&mut other);
         state.parked.insert(None, other);
-        assert!(!available(&state));
-
-        let parked = state.parked.get_mut(&None).unwrap();
-        parked.code.dirty = false;
-        parked
-            .code
-            .pending
-            .insert(1, code_workbench::Pending::File(2));
-        assert!(!available(&state));
-        state.parked.get_mut(&None).unwrap().code.pending.clear();
-        assert!(available(&state));
 
         state.office.files.entry(1).or_default().dirty = true;
         assert!(!available(&state));

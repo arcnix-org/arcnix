@@ -11,6 +11,7 @@ use arcnix_core::connection::remote::PendingConnection;
 use arcnix_core::connection::terminal::{Pty, TerminalMode, TerminalSessionOpener};
 use zeroize::Zeroizing;
 
+use super::glitty::Grid;
 use super::terminal_colors::{Colors, Question, Questions};
 use crate::worker::{Response, Update};
 
@@ -18,6 +19,7 @@ pub const OUTPUT_WINDOW: usize = 256 * 1024;
 pub use arcnix_core::desktop::server_apps::TERMINAL_TAB_LIMIT as SESSION_LIMIT;
 pub enum Action {
     Resume {
+        grid: Option<Grid>,
         id: u64,
         columns: u32,
         rows: u32,
@@ -26,18 +28,21 @@ pub enum Action {
     },
     /// `shell` picks an installed local shell; SSH sessions ignore it.
     Open {
+        grid: Option<Grid>,
         id: u64,
         columns: u32,
         rows: u32,
         shell: Option<String>,
     },
     OpenHere {
+        grid: Option<Grid>,
         id: u64,
         columns: u32,
         rows: u32,
         directory: String,
         shell: Option<String>,
     },
+    #[cfg(test)]
     Input {
         id: u64,
         bytes: Vec<u8>,
@@ -69,6 +74,9 @@ pub enum Command {
     Reset,
 }
 pub enum Event {
+    GridChanged {
+        id: u64,
+    },
     Started {
         id: u64,
         input: InputPort,
@@ -173,7 +181,6 @@ impl InputPort {
     pub(super) fn for_test() -> Self {
         Self::new(Arc::default()).0
     }
-    #[cfg(test)]
     pub(super) fn shown_in(&self) -> Option<Colors> {
         *self.colors.lock().unwrap()
     }
@@ -203,7 +210,7 @@ impl InputPort {
         terminal: &mut dyn TerminalIo,
         retry: &mut Option<Vec<u8>>,
         unconsumed: &mut usize,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<(u32, u32)>> {
         let (resize, packet) = {
             let mut pending = self.pending.lock().unwrap();
             *unconsumed = unconsumed.saturating_sub(std::mem::take(&mut pending.consumed));
@@ -222,13 +229,15 @@ impl InputPort {
                 self.notify();
             }
         }
-        Ok(())
+        Ok(resize)
     }
 }
 
 /// What a session's thread keeps between its turns.
 #[derive(Default)]
 struct Turns {
+    grid: Option<Grid>,
+    notify_grid: bool,
     unconsumed: usize,
     retry: Option<Vec<u8>>,
     questions: Questions,
@@ -242,9 +251,27 @@ impl Turns {
         terminal: &mut dyn TerminalIo,
         now: Instant,
     ) -> anyhow::Result<arcnix_core::connection::terminal::Output> {
-        input.flush(terminal, &mut self.retry, &mut self.unconsumed)?;
-        let room = OUTPUT_WINDOW.saturating_sub(self.unconsumed).min(16_384);
+        let resize = input.flush(terminal, &mut self.retry, &mut self.unconsumed)?;
+        // Both engines get the same read budget. Only raw packets use byte
+        // credits. The grid acknowledges frames and never accrues byte debt.
+        let room = OUTPUT_WINDOW.saturating_sub(self.unconsumed).min(PACKET);
         let mut output = terminal.poll(room)?;
+        // Don't sleep for a poll interval after a full local (8 KiB) or SSH
+        // (16 KiB) read. The next turn still flushes input before reading.
+        if output.bytes.len() >= 8192 {
+            input.notify();
+        }
+        if let Some(grid) = &self.grid {
+            self.notify_grid = grid.advance(
+                &output.bytes,
+                resize,
+                output.exit_code.is_some(),
+                now,
+                input,
+            )?;
+            output.bytes.clear();
+            return Ok(output);
+        }
         let answer = |question| input.answer(question);
         let ended = output.exit_code.is_some();
         output.bytes = self.questions.read(&output.bytes, now, answer);
@@ -288,6 +315,7 @@ fn current(credentials: &Credentials, generation: &AtomicU64, stop: &AtomicBool)
     !stop.load(Ordering::Acquire) && credentials.epoch == generation.load(Ordering::Acquire)
 }
 struct OpenRequest {
+    grid: Option<Grid>,
     id: u64,
     columns: u32,
     rows: u32,
@@ -303,6 +331,7 @@ fn spawn_session(
     events: async_channel::Sender<Response>,
 ) -> SessionControl {
     let OpenRequest {
+        grid,
         id,
         columns,
         rows,
@@ -432,7 +461,10 @@ fn spawn_session(
         {
             return;
         }
-        let mut turns = Turns::default();
+        let mut turns = Turns {
+            grid,
+            ..Default::default()
+        };
         while current(&credentials, &generation, &stop) {
             let result: anyhow::Result<()> = (|| {
                 let _ = rx.recv_timeout(Duration::from_millis(12));
@@ -440,6 +472,11 @@ fn spawn_session(
                     return Ok(());
                 }
                 let output = turns.take(&input, terminal.as_mut(), Instant::now())?;
+                if turns.notify_grid
+                    && !publish(&events, credentials.epoch, 0, Event::GridChanged { id })
+                {
+                    anyhow::bail!("Terminal receiver stopped");
+                }
                 if !output.bytes.is_empty() {
                     anyhow::ensure!(
                         publish(
@@ -528,18 +565,27 @@ pub fn start(
                     }
                     match action {
                         Action::Open {
-                            id, columns, rows, ..
+                            id,
+                            columns,
+                            rows,
+                            ref grid,
+                            ..
                         }
                         | Action::OpenHere {
-                            id, columns, rows, ..
+                            id,
+                            columns,
+                            rows,
+                            ref grid,
+                            ..
                         }
                         | Action::Resume {
                             id,
                             columns,
                             rows,
-                            session: _,
-                            directory: _,
+                            ref grid,
+                            ..
                         } => {
+                            let grid = grid.clone();
                             let (directory, persistent, shell) = match action {
                                 Action::OpenHere {
                                     directory, shell, ..
@@ -578,6 +624,7 @@ pub fn start(
                                     id,
                                     spawn_session(
                                         OpenRequest {
+                                            grid,
                                             id,
                                             columns,
                                             rows,
@@ -624,8 +671,9 @@ pub fn start(
                                 session.input.consumed(bytes);
                             }
                         }
+                        #[cfg(test)]
                         Action::Input { id, bytes } => {
-                            // The Code terminal has no retransmission token. If it exceeds
+                            // The raw test transport has no retransmission token. If it exceeds
                             // the hard byte budget, never run a truncated input stream.
                             if let Some(session) = sessions.get(&id)
                                 && !session.input.stop.load(Ordering::Acquire)
@@ -660,6 +708,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakePty {
+        output: VecDeque<u8>,
         blocked: bool,
         received: Vec<u8>,
         sizes: Vec<(u32, u32)>,
@@ -677,9 +726,64 @@ mod tests {
             self.sizes.push((columns, rows));
             Ok(())
         }
-        fn poll(&mut self, _: usize) -> anyhow::Result<arcnix_core::connection::terminal::Output> {
-            unreachable!()
+        fn poll(
+            &mut self,
+            budget: usize,
+        ) -> anyhow::Result<arcnix_core::connection::terminal::Output> {
+            Ok(arcnix_core::connection::terminal::Output {
+                bytes: self.output.drain(..budget.min(self.output.len())).collect(),
+                exit_code: None,
+            })
         }
+    }
+
+    #[test]
+    fn burst_wakes_glitty_and_obeys_raw_transport_credits() -> anyhow::Result<()> {
+        for use_grid in [false, true] {
+            let (port, wake) = InputPort::new(Arc::default());
+            let mut pty = FakePty {
+                output: VecDeque::from(vec![b'x'; OUTPUT_WINDOW + PACKET]),
+                ..Default::default()
+            };
+            let mut turns = Turns {
+                grid: use_grid.then(|| Grid::new(80, 24)),
+                ..Default::default()
+            };
+            for i in 0..OUTPUT_WINDOW / PACKET {
+                let out = turns.take(&port, &mut pty, Instant::now())?;
+                assert_eq!(out.bytes.is_empty(), use_grid);
+                assert_eq!(turns.notify_grid, use_grid && i == 0);
+                assert!(wake.try_recv().is_ok());
+            }
+            turns.take(&port, &mut pty, Instant::now())?;
+            if use_grid {
+                assert!(pty.output.is_empty());
+                assert_eq!(turns.unconsumed, 0);
+            } else {
+                assert_eq!(pty.output.len(), PACKET);
+                assert!(wake.try_recv().is_err());
+                port.consumed(PACKET);
+                turns.take(&port, &mut pty, Instant::now())?;
+                assert!(pty.output.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn grid_answers_without_a_page_and_disables_osc52() -> anyhow::Result<()> {
+        let grid = Grid::new(80, 24);
+        let port = InputPort::for_test();
+        port.show_in(Colors::of(Default::default(), true));
+        let bytes = b"\x1b]52;c;YWJj\x07\x1b]52;c;?\x07\x1b[6n\x1b]10;?\x1b\\\x1b]11;#123456\x07\x1b]11;?\x07\x1b]11;#abcdef\x07";
+        assert!(grid.advance(bytes, None, false, Instant::now(), &port)?);
+        let mut pty = FakePty::default();
+        port.flush(&mut pty, &mut None, &mut 0)?;
+        assert_eq!(
+            pty.received,
+            b"\x1b[1;1R\x1b]10;rgb:dcdc/e4e4/ecec\x1b\\\x1b]11;rgb:1212/3434/5656\x07"
+        );
+        Ok(())
     }
 
     #[test]

@@ -79,7 +79,6 @@ pub(crate) fn app_id(page: WorkspacePage) -> Option<DesktopApp> {
         WorkspacePage::Files(_) => DesktopApp::Files,
         WorkspacePage::Docker => DesktopApp::Docker,
         WorkspacePage::Editor => DesktopApp::Editor,
-        WorkspacePage::Code => DesktopApp::Code,
         WorkspacePage::Player => DesktopApp::Player,
         WorkspacePage::ImageViewer => DesktopApp::ImageViewer,
         WorkspacePage::PdfReader => DesktopApp::PdfReader,
@@ -107,7 +106,7 @@ pub(crate) fn app_page(app: DesktopApp) -> WorkspacePage {
         DesktopApp::Files | DesktopApp::Trash => WorkspacePage::Files(0),
         DesktopApp::Docker => WorkspacePage::Docker,
         DesktopApp::Editor => WorkspacePage::Editor,
-        DesktopApp::Code => WorkspacePage::Code,
+        DesktopApp::Code => WorkspacePage::Editor,
         DesktopApp::Player => WorkspacePage::Player,
         DesktopApp::ImageViewer => WorkspacePage::ImageViewer,
         DesktopApp::PdfReader => WorkspacePage::PdfReader,
@@ -238,11 +237,10 @@ fn focus_window(ui: &Ui, input: &str) {
     }
 }
 
-pub(crate) const APP_LAUNCHERS: [WorkspacePage; 20] = [
+pub(crate) const APP_LAUNCHERS: [WorkspacePage; 19] = [
     WorkspacePage::Files(0),
     WorkspacePage::Terminal,
     WorkspacePage::Editor,
-    WorkspacePage::Code,
     WorkspacePage::Browser,
     WorkspacePage::Player,
     WorkspacePage::ImageViewer,
@@ -274,7 +272,6 @@ fn local_app(s: &State, page: WorkspacePage) -> bool {
     matches!(
         page.base(),
         WorkspacePage::Files(_)
-            | WorkspacePage::Code
             | WorkspacePage::ImageViewer
             | WorkspacePage::Office
             | WorkspacePage::PgAdmin
@@ -313,8 +310,7 @@ pub(crate) fn app_label(page: WorkspacePage) -> &'static str {
         WorkspacePage::Schedule => "Scheduled jobs",
         WorkspacePage::PgAdmin => "pgAdmin",
         WorkspacePage::Files(_) => "文件管理",
-        WorkspacePage::Code => "Code Editor",
-        WorkspacePage::Editor => "Text Editor",
+        WorkspacePage::Editor => "Code Editor",
         WorkspacePage::Player => "Player",
         WorkspacePage::ImageViewer => "Image Viewer",
         WorkspacePage::PdfReader => "PDF Reader",
@@ -340,9 +336,8 @@ fn launcher_page(s: &State, page: WorkspacePage) -> WorkspacePage {
 }
 
 pub(crate) fn can_close_app(s: &State, page: WorkspacePage) -> bool {
-    page == WorkspacePage::Code
-        || (!s.system_task_running
-            && (page.base() != WorkspacePage::Editor || !text_editor::desktop_busy(s)))
+    !s.system_task_running
+        && (page.base() != WorkspacePage::Editor || !code_editor::desktop_busy(s))
 }
 
 pub(crate) fn show_desktop_label(s: &State) -> &'static str {
@@ -384,7 +379,6 @@ pub(crate) fn app_class(page: WorkspacePage) -> &'static str {
         WorkspacePage::Schedule => "app-schedule",
         WorkspacePage::PgAdmin => "app-pgadmin",
         WorkspacePage::Files(_) => "app-files",
-        WorkspacePage::Code => "app-code",
         WorkspacePage::Editor => "app-editor",
         WorkspacePage::Player => "app-player",
         WorkspacePage::ImageViewer => "app-image",
@@ -418,8 +412,7 @@ pub(crate) fn app_icon(page: WorkspacePage) -> Icon {
         WorkspacePage::AppCenter => Icon::AppCenter,
         WorkspacePage::Settings => Icon::Settings,
         WorkspacePage::Files(_) => Icon::Folder,
-        WorkspacePage::Code => Icon::Code,
-        WorkspacePage::Editor => Icon::Edit,
+        WorkspacePage::Editor => Icon::Code,
         WorkspacePage::Player => Icon::Play,
         WorkspacePage::ImageViewer => Icon::Image,
         WorkspacePage::PdfReader => Icon::File,
@@ -866,7 +859,6 @@ impl Ui {
             let page = s.workspace_page;
             (s.workbench.window_visible(page)
                 && can_close_app(s, page)
-                && !(page == WorkspacePage::Code && s.code.confirm)
                 && !(page.base() == WorkspacePage::Editor && s.desktop_editor.confirming_close()))
             .then_some(page)
         }) else {
@@ -900,10 +892,7 @@ impl Ui {
                     self.terminal_close_tab(id);
                 }
             }
-            WorkspacePage::Editor => text_editor::close_selected(self),
-            WorkspacePage::Code => self.state.revise(|s| {
-                s.code.commands.push("workbench.action.closeActiveEditor");
-            }),
+            WorkspacePage::Editor => code_editor::close_selected(self),
             #[cfg(any(windows, target_os = "linux"))]
             WorkspacePage::Browser => self.state.revise(|s| {
                 if let Some(id) = s.web_browser.active {
@@ -929,20 +918,13 @@ impl Ui {
         {
             return;
         }
-        if page.base() == WorkspacePage::Editor && !text_editor::close_desktop(self, page) {
-            return;
-        }
-        if page == WorkspacePage::Code && !code_workbench::close(self) {
+        if page.base() == WorkspacePage::Editor && !code_editor::close_desktop(self, page) {
             return;
         }
         self.finish_desktop_close(page);
     }
 
     pub(crate) fn finish_desktop_close(&self, page: WorkspacePage) {
-        if page == WorkspacePage::Code {
-            crate::code_terminal::close_all(self);
-            self.state.revise(|s| s.code = Default::default());
-        }
         if page == WorkspacePage::PgAdmin {
             self.state.revise(|s| s.pgadmin.reset());
         }
@@ -1235,14 +1217,13 @@ fn app_window(ui: Ui, page: WorkspacePage) -> impl Widget {
             document_tabs::strip(ui.clone(), app_id(page).unwrap(), id),
             tab_overflow(),
         )),
-        WorkspacePage::Code => fragment(code_workbench::title_tools(ui.clone())),
         WorkspacePage::PgAdmin => fragment(pgadmin_ui::title_tools(ui.clone())),
         WorkspacePage::Files(id) => fragment((
             files_ui::sidebar_toggle(ui.clone()),
             files_tabs::tab_strip(ui.clone(), id),
             tab_overflow(),
         )),
-        WorkspacePage::Editor => fragment(text_editor::menubar(ui.clone())),
+        WorkspacePage::Editor => fragment(code_editor::menubar(ui.clone())),
 
         #[cfg(any(windows, target_os = "linux"))]
         WorkspacePage::Browser => fragment(web_browser::address_bar(ui.clone(), id)),
@@ -1297,8 +1278,7 @@ fn app_window(ui: Ui, page: WorkspacePage) -> impl Widget {
         WorkspacePage::Caddy => fragment(caddy_ui::page(ui)),
         WorkspacePage::Firewall => fragment(firewall_ui::page(ui)),
         WorkspacePage::Schedule => fragment(schedule_ui::page(ui)),
-        WorkspacePage::Code => fragment(code_workbench::page(ui)),
-        WorkspacePage::Editor => fragment(text_editor::page(ui, id)),
+        WorkspacePage::Editor => fragment(code_editor::page(ui, id)),
         WorkspacePage::Player => fragment(video_player::panel(ui)),
         WorkspacePage::ImageViewer => fragment(image_viewer::panel(ui)),
         WorkspacePage::PdfReader => fragment(pdf_reader::panel(ui, id)),
@@ -1422,7 +1402,7 @@ fn app_window(ui: Ui, page: WorkspacePage) -> impl Widget {
                                 } else {
                                     "icon-button pdf-open"
                                 })
-                                .enabled(state.map(code_workbench::available))
+                                .enabled(state.map(file_open::can_open))
                                 .on_press(move || {
                                     ui.focus_desktop_app(page);
                                     if page.base() == WorkspacePage::Office {
@@ -1511,7 +1491,6 @@ pub(super) fn window_title(s: &State, page: WorkspacePage) -> Option<String> {
         WorkspacePage::Office => Some(
             arcnix_core::files::file_associations::filename(&s.office.selected(window).path).into(),
         ),
-        WorkspacePage::Code => Some(s.code.folder.clone()),
         WorkspacePage::ImageViewer => {
             Some(arcnix_core::files::file_associations::filename(&s.images.path).into())
         }

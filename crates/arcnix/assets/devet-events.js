@@ -3,6 +3,7 @@
     const mac = /Mac|iPhone|iPad/.test(navigator.platform);
     const primary = mac ? 'Meta+' : 'Control+';
     const shortcuts = new Map([
+        [primary + 'F', '.editor-edit-find'],
         [primary + 'N', '.editor-new'],
         [primary + 'O', '.editor-open'],
         [primary + 'S', '.remote-editor-save'],
@@ -71,7 +72,12 @@
         const command = [...button.classList].find(name => name.startsWith('editor-edit-'))?.slice('editor-edit-'.length);
         if (!input || !command) return;
         input.focus();
-        if (command === 'selectAll') input.select();
+        if (['undo','redo','find'].includes(command)) {
+            const view = sheets.get(input.closest('.editor-sheet'));
+            if (command === 'find') view?.search(button.textContent);
+            else view?.command(command);
+        }
+        else if (command === 'selectAll') input.select();
         else if (command === 'paste') {
             if (!document.execCommand('paste')) {
                 try {
@@ -96,6 +102,17 @@
     document.addEventListener('keydown', event => {
         if (event.isComposing || event.target.closest?.('[inert]')) return;
         const input = event.target;
+        if (input.matches?.('textarea.remote-editor-content') && (mac ? event.metaKey : event.ctrlKey) && !event.altKey) {
+            const view = sheets.get(input.closest('.editor-sheet'));
+            const key = event.key.toLowerCase();
+            if (view && ['f','z','y'].includes(key)) {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                if (key === 'f') view.search(input.closest('.app-editor')?.querySelector('.editor-edit-find')?.textContent);
+                else view.command(key === 'y' || event.shiftKey ? 'redo' : 'undo');
+                return;
+            }
+        }
         if (event.key === 'Enter' && input.matches?.('textarea.remote-editor-content') &&
             !event.ctrlKey && !event.metaKey && !event.altKey) {
             // The shell handles Enter as Submit in capture. Let the textarea perform
@@ -134,11 +151,17 @@
             event.stopImmediatePropagation();
             return;
         }
-        if (event.altKey || event.getModifierState('AltGraph') || (event.ctrlKey && event.metaKey)) return;
+        const desktopSave = !!input.closest?.('.app-editor');
+        const save = desktopSave && arcnixKeys.matches(event, 'code_save', mac ? 'Meta+S' : 'Ctrl+S');
+        if (!save && (event.altKey || event.getModifierState('AltGraph') || (event.ctrlKey && event.metaKey))) return;
         const modified = event.ctrlKey || event.metaKey;
-        if (!modified && event.key !== 'F5') return;
+        if (!save && !modified && event.key !== 'F5') return;
         const chord = (modified ? primary : '') + (event.shiftKey ? 'Shift+' : '') + event.key.toUpperCase();
-        const selector = shortcuts.get(chord);
+        const selector = save ? '.remote-editor-save' : shortcuts.get(chord);
+        if (desktopSave && !save && selector === '.remote-editor-save') {
+            event.preventDefault();
+            return;
+        }
         if (!selector) return;
         // The textarea owns native clipboard and undo shortcuts. Route them through
         // the menu only while it has focus, so its displayed commands also work there.
@@ -168,7 +191,6 @@
     }
     // The textarea owns editing, selection, undo and IME. Only visible lines are painted.
     const sheets = new Map();
-    const checkpointSize = 64;
     const maxTokenLine = 16000;
 
     function decoration(className, parent) {
@@ -177,14 +199,6 @@
         node.setAttribute('aria-hidden', 'true');
         parent.append(node);
         return node;
-    }
-
-    function fileMode(editor) {
-        const name = editor.closest('.desktop-editor')?.querySelector('.editor-tab-item.active .editor-tab-label')?.textContent || '';
-        const syntax = CodeMirror.findModeByFileName(name)
-            || (/^\.env(?:\.|$)/i.test(name) && CodeMirror.findModeByName('Shell'))
-            || (/\.(?:service|socket|timer|ini|conf)$/i.test(name) && CodeMirror.findModeByMIME('text/x-ini'));
-        return syntax && syntax.mode !== 'null' && CodeMirror.modes[syntax.mode] ? syntax : null;
     }
 
     function setText(node, value) {
@@ -233,24 +247,62 @@
             });
         }
 
-        setSyntax(syntax) {
-            if (syntax === this.syntax) return;
-            this.syntax = syntax;
-            this.mode = syntax && CodeMirror.getMode({indentUnit: 4, tabSize: 4}, syntax.mime);
-            this.value = undefined;
+        command(op, query = '') {
+            const bridge = this.host.querySelector('.devet-command');
+            const pos = op === 'previous' ? this.input.selectionStart : this.input.selectionEnd;
+            this.sequence = (this.sequence || 0) + 1;
+            bridge.value = JSON.stringify([op,query,pos,this.sequence]);
+            bridge.dispatchEvent(new Event('input',{bubbles:true}));
+        }
+
+        search(label = 'Find') {
+            if (!this.searchField) {
+                const field = this.searchField = document.createElement('input');
+                field.type = 'search';
+                field.className = 'devet-find';
+                field.placeholder = label;
+                field.setAttribute('aria-label',label);
+                field.addEventListener('keydown', event => {
+                    event.stopPropagation();
+                    if (event.key === 'Enter') {
+                        event.preventDefault();
+                        this.command(event.shiftKey ? 'previous' : 'find', field.value);
+                    } else if (event.key === 'Escape') {
+                        event.preventDefault();
+                        field.hidden = true;
+                        this.input.focus();
+                    }
+                });
+                this.host.append(field);
+            }
+            this.searchField.hidden = false;
+            const selected = this.input.value.slice(this.input.selectionStart,this.input.selectionEnd);
+            if (selected && !selected.includes('\n')) this.searchField.value = selected;
+            this.searchField.focus();
+            this.searchField.select();
+        }
+
+        setSyntax(data) {
+            if (data === this.data) return;
+            this.data = data;
+            const [name, first, rows, selection] = JSON.parse(data || '["",0,[]]');
+            this.mode = name && name !== 'Plain Text';
+            if (selection?.[0] && this.selection !== selection[0]) {
+                this.selection = selection[0];
+                const [,a,b] = selection;
+                this.input.setSelectionRange(Math.min(a,b),Math.max(a,b));
+                const line = this.input.value.slice(0,b).split('\n').length - 1;
+                const height = parseFloat(getComputedStyle(this.input).lineHeight);
+                if (line*height < this.input.scrollTop || (line+2)*height > this.input.scrollTop+this.input.clientHeight)
+                    this.input.scrollTop = line*height - this.input.clientHeight/2;
+            }
+            this.first = first;
+            this.rows = rows;
+            this.range = '';
+            setText(this.editor.querySelector('.editor-mode-name'), name);
         }
 
         index(value) {
-            if (this.value !== undefined) {
-                let keep = 0;
-                const end = Math.min(value.length, this.value.length);
-                while (keep < end && value.charCodeAt(keep) === this.value.charCodeAt(keep)) ++keep;
-                // Retain only complete, unchanged blocks; some modes look ahead a line.
-                const stable = Math.max(0, lineAt(this.starts, keep) - 1);
-                this.states.length = Math.min(this.states.length, 1 + Math.floor(stable / checkpointSize));
-            } else {
-                this.states = this.mode ? [CodeMirror.startState(this.mode)] : [];
-            }
             this.starts = [0];
             this.longLine = false;
             let start = 0;
@@ -270,53 +322,26 @@
             return this.value.slice(this.starts[index], (this.starts[index + 1] ?? this.value.length + 1) - 1);
         }
 
-        tokenize(index, state, row) {
-            const line = this.line(index);
-            if (!line && this.mode.blankLine) this.mode.blankLine(state);
-            const stream = new CodeMirror.StringStream(line, 4, {
-                lookAhead: n => index + n < this.starts.length ? this.line(index + n) : undefined,
-                baseToken: () => {},
-            });
-            let retries = 0;
-            while (!stream.eol()) {
-                const style = this.mode.token(stream, state);
-                // Mixed-language modes may switch lexers before consuming a character.
-                if (stream.pos <= stream.start) {
-                    if (++retries < 8) continue;
-                    stream.next();
-                }
-                retries = 0;
-                if (row) {
-                    if (style) {
-                        const token = document.createElement('span');
-                        token.className = 'cm-' + style.replace(/ +/g, ' cm-');
-                        token.textContent = stream.current();
-                        row.append(token);
-                    } else row.append(stream.current());
-                }
-                stream.start = stream.pos;
-            }
-        }
-
         paint(first, end) {
-            const block = Math.floor(first / checkpointSize);
-            const deadline = performance.now() + 6;
-            // Jumping down a large file can need more lexer state than fits in one frame.
-            while (this.states.length <= block) {
-                const from = (this.states.length - 1) * checkpointSize;
-                const state = CodeMirror.copyState(this.mode, this.states.at(-1));
-                for (let i = from; i < from + checkpointSize; ++i) this.tokenize(i, state);
-                this.states.push(state);
-                if (performance.now() > deadline) return false;
+            const request = JSON.stringify([first,end]);
+            const bridge = this.host.querySelector('.devet-range');
+            if (bridge && bridge.value !== request) {
+                bridge.value = request;
+                bridge.dispatchEvent(new Event('input',{bubbles:true}));
             }
-            const state = CodeMirror.copyState(this.mode, this.states[block]);
+            // Never mask native input with tokens for an earlier document or IME edit.
             const rows = document.createDocumentFragment();
-            for (let i = block * checkpointSize; i < end; ++i) {
-                const row = i >= first ? document.createElement('div') : null;
-                this.tokenize(i, state, row);
-                if (row) rows.append(row);
-                if ((i + 1) % checkpointSize === 0 && this.states.length === (i + 1) / checkpointSize)
-                    this.states.push(CodeMirror.copyState(this.mode, state));
+            for (let i = first; i < end; ++i) {
+                const tokens = this.rows[i - this.first];
+                if (!tokens || tokens.map(t=>t[1]).join('') !== this.line(i)) return false;
+                const row = document.createElement('div');
+                for (const [kind,text] of tokens) {
+                    const span = document.createElement('span');
+                    span.className = kind;
+                    span.textContent = text;
+                    row.append(span);
+                }
+                rows.append(row);
             }
             this.code.replaceChildren(rows);
             return true;
@@ -338,11 +363,10 @@
             const key = first + '/' + end;
             if (this.range !== key) {
                 this.numbers.textContent = Array.from({length: end - first}, (_, i) => first + i + 1).join('\n');
-                const colored = this.mode && !this.longLine;
+                const colored = !this.longLine;
                 const ready = !colored || this.paint(first, end);
                 this.host.classList.toggle('editor-highlighted', Boolean(colored && ready));
-                if (ready) this.range = key;
-                else this.schedule();
+                this.range = key;
             }
             const caret = input.selectionDirection === 'backward' ? input.selectionStart : input.selectionEnd;
             const line = lineAt(this.starts, caret);
@@ -368,7 +392,7 @@
                 sheets.delete(host);
             }
         }
-        for (const editor of document.querySelectorAll('.desktop-editor .remote-editor')) {
+        for (const editor of document.querySelectorAll('.remote-editor')) {
             const host = editor.querySelector('.editor-sheet');
             const input = host?.querySelector('textarea');
             let view = sheets.get(host);
@@ -386,9 +410,7 @@
                 host.classList.toggle('hide-line-numbers', !numbers);
                 view.preferences = prefs;
             }
-            const syntax = fileMode(editor);
-            view?.setSyntax(syntax);
-            setText(editor.querySelector('.editor-mode-name'), syntax?.name || '');
+            view?.setSyntax(host?.querySelector('.devet-syntax')?.textContent || '');
             view?.schedule();
         }
     }

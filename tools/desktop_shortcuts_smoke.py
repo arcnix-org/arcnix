@@ -73,7 +73,7 @@ def main():
 
         app.connect()
         app.application('Terminal')
-        terminal_input = page.locator('.terminal-surface .xterm-helper-textarea')
+        terminal_input = page.locator('.terminal-surface .glitty textarea')
         expect(terminal_input).to_be_visible()
         monitor = page.locator('.desktop-dock-app.app-monitor')
         monitor.hover()
@@ -285,7 +285,7 @@ def main():
         record('Open tab', 'Control+Shift+y')
         eventually(lambda: bindings().get('terminal_new_tab') == 'Ctrl+Shift+Y')
         app.application('Terminal')
-        terminal_input = page.locator('.terminal-surface .xterm-helper-textarea')
+        terminal_input = page.locator('.terminal-surface .glitty textarea')
         terminal_input.focus()
         terminal_tabs = page.locator('.terminal-tab')
         count = terminal_tabs.count()

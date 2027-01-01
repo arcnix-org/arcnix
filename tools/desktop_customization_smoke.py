@@ -317,13 +317,13 @@ def main():
             trigger = menu('Open with')
             submenu = bubble.locator('.file-open-submenu')
             trigger.hover()
-            expect(menu('Text Editor')).to_be_visible()
+            expect(menu('Code Editor')).to_be_visible()
             parent = bubble.bounding_box()
             child = submenu.bounding_box()
             assert (abs(child['x'] - (parent['x'] + parent['width'])) <= 2
                     or abs(parent['x'] - (child['x'] + child['width'])) <= 2), (parent, child)
             trigger.click()
-            expect(menu('Text Editor')).to_be_focused()
+            expect(menu('Code Editor')).to_be_focused()
             p.keyboard.press('Escape')
             expect(submenu).to_be_hidden()
             expect(trigger).to_be_focused()
@@ -339,11 +339,11 @@ def main():
             p.keyboard.press('ArrowUp')
             expect(trigger).to_be_focused()
             p.keyboard.press('ArrowRight')
-            expect(menu('Text Editor')).to_be_focused()
+            expect(menu('Code Editor')).to_be_focused()
             p.keyboard.press('End')
             expect(menu('Choose another app')).to_be_focused()
             p.keyboard.press('ArrowDown')
-            expect(menu('Text Editor')).to_be_focused()
+            expect(menu('Code Editor')).to_be_focused()
             p.keyboard.press('ArrowLeft')
             expect(submenu).to_be_hidden()
             expect(trigger).to_be_focused()
@@ -375,10 +375,10 @@ def main():
             expect(position.get_by_text('Bottom', exact=True)).to_have_css('user-select', 'none')
             expect(settings().locator('.dock-icons-settings').get_by_role('slider', name='Dock icon size', exact=True)).to_be_visible()
             pinned = shortcut_options('System app icons')
-            pinned_order = ['Home', 'Files', 'Terminal', 'Text Editor', 'Code Editor', 'Browser', 'Player',
+            pinned_order = ['Home', 'Files', 'Terminal', 'Code Editor', 'Browser', 'Player',
                             'Image Viewer', 'PDF Reader', 'Office', 'App Center', 'Monitor', 'Settings', 'Trash']
             expect(pinned.locator('.preference-check')).to_have_text(pinned_order)
-            for label in ('Player', 'Text Editor', 'Code Editor'):
+            for label in ('Player', 'Code Editor'):
                 expect(pinned.get_by_role('checkbox', name=label, exact=True)).not_to_be_checked()
             close_dialog(pinned)
             settings().get_by_role('button', name='Desktop', exact=True).click()
@@ -908,7 +908,7 @@ def main():
                     && style.backgroundImage.startsWith('linear-gradient(');
             }''')
     print(json.dumps(dict(output=str(out), checks=[
-        'A default floating window uses the standard inset and can cover shortcuts; login HOME files open in Files or Text Editor',
+        'A default floating window uses the standard inset and can cover shortcuts; login HOME files open in Files or Code Editor',
         'Desktop shortcut visibility is saved per app, supports context-menu hiding and reset, and preserves other hidden apps when showing one from an older all-hidden layout',
         'Shortcut hover surrounds the icon and label at both desktop sizes and clips long names',
         'Wallpaper overrides render after restart and custom picture actions are absent',

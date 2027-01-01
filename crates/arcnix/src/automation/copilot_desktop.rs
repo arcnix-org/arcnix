@@ -7,20 +7,9 @@
 //! generation), the same SSH account, and the identity the connection authenticated equal to the
 //! one saved for the server now. A terminal read must also name one of that server's tabs.
 //!
-//! A terminal read takes the tab's text from its xterm in `terminal.js`, which keeps each tab's
-//! buffer once the tab was shown, even while its window is hidden. The UI puts the request in a
-//! hidden element (`.terminal-capture`); `terminal.js` answers in another
-//! (`.terminal-capture-reply`) with the newest lines and up to 200 lines or 16 KiB before them,
-//! which are the context the lines are redacted with. The UI checks the read's binding and the
-//! tab again before it passes the answer on. A tab never shown has no buffer, and a tab with
-//! output still waiting to be shown would answer without it: both are refused, and the person is
-//! asked to show the tab. Only one capture is asked at a time: a newer one replaces it, and the
-//! older read fails.
-//!
-//! A read the copilot stops waiting for (cancelled, answered or out of time) is abandoned: the UI
-//! answers nothing for it and asks `terminal.js` for nothing, the capture it was waiting for is
-//! dropped, and the request is taken back from `terminal.js`. At most [`QUEUE`] asks wait for the
-//! UI; past that, reads are refused.
+//! Glitty snapshots the live buffer on the UI request, including preceding logical
+//! lines for redaction. No terminal transcript is copied through the WebView.
+//! A bounded queue limits outstanding reads. Abandoned reads receive no answer.
 //!
 //! The context holds structured fields only (design: Context sent with each message): the
 //! server's system, the focused window's kind, and the server's terminal tabs.
@@ -28,17 +17,21 @@
 //! is sent.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::Duration;
 
 use arcnix_core::automation::copilot::args::Args;
 use arcnix_core::automation::copilot::executor::{Fetch, Identity};
 use arcnix_core::automation::copilot::locals::Place;
+#[cfg(test)]
 use arcnix_core::automation::copilot::redaction::{CONTEXT_AFTER, CONTEXT_BEFORE};
 use arcnix_core::automation::copilot::servers;
 use arcnix_core::connection::host::HostOs;
-use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::copilot_local;
@@ -76,21 +69,14 @@ pub(crate) struct Desktop {
     /// Each connected server's tabs, as the UI last reported them, for admission. The UI checks
     /// the tab again when it answers.
     tabs: Mutex<HashMap<String, (u64, Vec<String>)>>,
-    /// The terminal read waiting for `terminal.js`.
+    /// The terminal read waiting for the test fixture.
+    #[cfg(test)]
     pending: Mutex<Option<Pending>>,
+    #[cfg(test)]
     next: AtomicU64,
 }
 
-/// What `terminal.js` is asked to read: the newest `lines` of tab `tab` in the workspace of
-/// `epoch`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct Capture {
-    request: u64,
-    epoch: u64,
-    tab: u64,
-    lines: u64,
-}
-
+#[cfg(test)]
 struct Pending {
     request: u64,
     identity: Identity,
@@ -99,11 +85,12 @@ struct Pending {
     abandoned: Arc<AtomicBool>,
 }
 
-/// `terminal.js`'s answer.
+/// the test fixture's answer.
 #[derive(Debug, Deserialize)]
+#[cfg(test)]
 struct Captured {
     request: u64,
-    /// The tab has no xterm: it was never shown.
+    /// The tab has no buffer: it was never shown.
     #[serde(default)]
     missing: bool,
     #[serde(default)]
@@ -111,9 +98,6 @@ struct Captured {
     /// The lines before them, nearest last; absent when unknown.
     before: Option<Vec<String>>,
 }
-
-/// The longest answer taken from `terminal.js`.
-const REPLY_MAX: usize = 400_000;
 
 pub(crate) fn desktop() -> &'static Desktop {
     static DESKTOP: OnceLock<Desktop> = OnceLock::new();
@@ -130,7 +114,9 @@ impl Desktop {
             asks,
             receiver,
             tabs: Mutex::new(HashMap::new()),
+            #[cfg(test)]
             pending: Mutex::new(None),
+            #[cfg(test)]
             next: AtomicU64::new(1),
         }
     }
@@ -185,9 +171,10 @@ impl Desktop {
         }
     }
 
-    /// Waits for `terminal.js` to capture for `ask`, a terminal read of `tab`, under a new
+    /// Waits for the test fixture to capture for `ask`, a terminal read of `tab`, under a new
     /// request number. A capture still waiting is dropped, and its reader fails. `None` if the
     /// ask was abandoned meanwhile: nothing waits for it then.
+    #[cfg(test)]
     fn begin_capture(&self, ask: Ask, tab: String) -> Option<u64> {
         let request = self.next.fetch_add(1, Ordering::Relaxed);
         let abandoned = Arc::clone(&ask.abandoned);
@@ -207,12 +194,14 @@ impl Desktop {
     }
 
     /// The request of the capture waiting, if any.
+    #[cfg(test)]
     fn waiting(&self) -> Option<u64> {
         let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         pending.as_ref().map(|pending| pending.request)
     }
 
     /// Drops the capture waiting for an ask now abandoned.
+    #[cfg(test)]
     fn drop_abandoned(&self, abandoned: &Arc<AtomicBool>) {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         if pending
@@ -224,6 +213,7 @@ impl Desktop {
     }
 
     /// The capture waiting under `request`, if it is still the one waiting.
+    #[cfg(test)]
     fn take_capture(&self, request: u64) -> Option<Pending> {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         match pending.as_ref() {
@@ -246,9 +236,8 @@ struct Abandon<'a> {
 impl Drop for Abandon<'_> {
     fn drop(&mut self) {
         self.abandoned.store(true, Ordering::Release);
+        #[cfg(test)]
         self.desktop.drop_abandoned(&self.abandoned);
-        // So the UI takes the request back from terminal.js; if the queue is full, the UI looks at
-        // the next message anyway.
         let _ = self.desktop.asks.try_send(Message::Abandoned);
     }
 }
@@ -342,7 +331,7 @@ fn window(page: WorkspacePage) -> &'static str {
         WorkspacePage::Files(_) => "files",
         WorkspacePage::Detached(..) => "app",
         WorkspacePage::Docker => "docker",
-        WorkspacePage::Editor | WorkspacePage::Code => "editor",
+        WorkspacePage::Editor => "editor",
         WorkspacePage::Player | WorkspacePage::ImageViewer | WorkspacePage::PdfReader => "viewer",
         WorkspacePage::Office => "office",
         WorkspacePage::Browser => "browser",
@@ -427,7 +416,8 @@ pub(crate) use arcnix_core::automation::copilot::context_block::Context as Messa
 #[derive(Debug, PartialEq)]
 enum Answer {
     Now(Result<Value, String>),
-    /// Ask `terminal.js` to read this tab of the server's workspace.
+    /// Ask the test fixture to read this tab of the server's workspace.
+    #[cfg(test)]
     Capture {
         epoch: u64,
         tab: u64,
@@ -451,7 +441,7 @@ fn tab_of(s: &State, identity: &Identity, tab: &str) -> Result<(u64, u64), Strin
     Ok((live.epoch, number))
 }
 
-/// The answer to an ask, now. An abandoned ask gets none, and asks `terminal.js` for nothing.
+/// The answer to an ask, now. An abandoned ask gets none, and asks the test fixture for nothing.
 fn answer(s: &State, ask: &Ask) -> Answer {
     if ask.abandoned() {
         return Answer::Now(Err("The read is no longer wanted.".into()));
@@ -459,20 +449,38 @@ fn answer(s: &State, ask: &Ask) -> Answer {
     match &ask.args {
         Args::Context => Answer::Now(context(s, &ask.identity)),
         Args::Terminal { tab, lines } => match tab_of(s, &ask.identity, tab) {
-            Ok((epoch, tab)) => Answer::Capture {
-                epoch,
-                tab,
-                lines: *lines,
-            },
+            Ok((_epoch, tab)) => {
+                if let Ok((live, ..)) = holding(s, &ask.identity)
+                    && let Some(data) = live.terminal.transcript(tab, *lines as usize)
+                {
+                    return Answer::Now(Ok(data));
+                }
+                #[cfg(test)]
+                {
+                    Answer::Capture {
+                        epoch: _epoch,
+                        tab,
+                        lines: *lines,
+                    }
+                }
+                #[cfg(not(test))]
+                {
+                    Answer::Now(Err("This terminal has no output buffer yet.".into()))
+                }
+            }
             Err(error) => Answer::Now(Err(error)),
         },
         _ => Answer::Now(Err("This tool does not read the desktop.".into())),
     }
 }
 
-/// `terminal.js`'s answer to `pending`, checked again: the read's server must still be held as
+/// the test fixture's answer to `pending`, checked again: the read's server must still be held as
 /// it was bound, and the tab still its own with nothing left unshown.
+#[cfg(test)]
 fn captured(s: &State, pending: &Pending, captured: Captured) -> Result<Value, String> {
+    if captured.request != pending.request {
+        return Err("Stale terminal capture".into());
+    }
     tab_of(s, &pending.identity, &pending.tab)?;
     if captured.missing {
         return Err(
@@ -505,32 +513,6 @@ fn connected_tabs(s: &State) -> HashMap<String, (u64, Vec<String>)> {
         .collect()
 }
 
-/// The hidden element holding the capture `terminal.js` is asked for.
-pub(crate) fn capture_request(state: Cage<State>) -> impl Widget {
-    text()
-        .class("terminal-capture hidden")
-        .content(state.map(|s| {
-            s.terminal_capture
-                .as_ref()
-                .and_then(|capture| serde_json::to_string(capture).ok())
-                .unwrap_or_default()
-        }))
-}
-
-/// The hidden input `terminal.js` answers a capture in.
-pub(crate) fn capture_reply(ui: Ui) -> impl Widget {
-    input()
-        .class("terminal-capture-reply hidden")
-        .value("")
-        .on(value_changed, move |event| {
-            if let Event::ValueChanged { value, .. } = event
-                && value.len() <= REPLY_MAX
-            {
-                ui.terminal_captured(&value);
-            }
-        })
-}
-
 impl Ui {
     /// Answers the desktop reads the copilot asks for, until the app goes away. Only the preview
     /// starts it.
@@ -539,7 +521,6 @@ impl Ui {
         let receiver = desktop().receiver.clone();
         let _ = self.scope.spawn(async move {
             while let Ok(message) = receiver.recv().await {
-                ui.take_back_obsolete_capture();
                 if let Message::Ask(ask) = message {
                     ui.answer_desktop_read(*ask);
                 }
@@ -547,60 +528,15 @@ impl Ui {
         });
     }
 
-    /// Takes back from `terminal.js` a capture nobody waits for any more.
-    fn take_back_obsolete_capture(&self) {
-        let waiting = desktop().waiting();
-        let obsolete = self.state.with(|s| {
-            s.terminal_capture
-                .as_ref()
-                .is_some_and(|capture| Some(capture.request) != waiting)
-        });
-        if obsolete {
-            self.state.revise(|s| s.terminal_capture = None);
-        }
-    }
-
     fn answer_desktop_read(&self, ask: Ask) {
         match self.state.with(|s| answer(s, &ask)) {
             Answer::Now(result) => {
                 let _ = ask.reply.send(result);
             }
-            Answer::Capture { epoch, tab, lines } => {
-                let Args::Terminal { tab: name, .. } = ask.args.clone() else {
-                    return;
-                };
-                let Some(request) = desktop().begin_capture(ask, name) else {
-                    return;
-                };
-                self.state.revise(|s| {
-                    s.terminal_capture = Some(Capture {
-                        request,
-                        epoch,
-                        tab,
-                        lines,
-                    });
-                });
+            #[cfg(test)]
+            Answer::Capture { .. } => {
+                let _ = ask.reply.send(Err("No terminal buffer".into()));
             }
-        }
-    }
-
-    /// `terminal.js` answered a capture.
-    fn terminal_captured(&self, value: &str) {
-        let Ok(answer) = serde_json::from_str::<Captured>(value) else {
-            return;
-        };
-        let pending = desktop().take_capture(answer.request);
-        self.state.revise(|s| {
-            if s.terminal_capture
-                .as_ref()
-                .is_some_and(|capture| capture.request == answer.request)
-            {
-                s.terminal_capture = None;
-            }
-        });
-        if let Some(pending) = pending {
-            let result = self.state.with(|s| captured(s, &pending, answer));
-            let _ = pending.reply.send(result);
         }
     }
 
@@ -610,9 +546,7 @@ impl Ui {
     }
 }
 
-/// The UI's side of desktop reads for the full-app smoke test, through the functions the UI uses:
-/// [`Ui::answer_desktop_read`] and [`Ui::terminal_captured`] without the state they keep for
-/// `terminal.js`, whose reply the test gives.
+/// Test-only transport for synthetic terminal snapshots.
 #[cfg(all(test, feature = "copilot-preview"))]
 pub(crate) mod smoke {
     use super::*;
@@ -624,8 +558,8 @@ pub(crate) mod smoke {
     }
 
     /// Answers the next ask waiting, if one comes within `within`. A terminal read is answered with
-    /// what `terminal` replies for its tab number: the JSON `terminal.js` puts in the reply input.
-    /// Returns the tool it answered.
+    /// what `terminal` replies for its tab number: the JSON the test fixture puts in the reply
+    /// input. Returns the tool it answered.
     pub(crate) fn answer_next(
         state: &State,
         within: Duration,
@@ -863,7 +797,7 @@ mod tests {
     }
 
     /// A terminal read of one of the server's tabs, all of whose output was shown, asks
-    /// `terminal.js` for that tab of the server's workspace. Another tab is refused at once.
+    /// the test fixture for that tab of the server's workspace. Another tab is refused at once.
     #[test]
     fn a_terminal_read_asks_for_a_shown_tab_of_its_server() {
         let (state, identity) = connected();
@@ -903,7 +837,7 @@ mod tests {
         }
     }
 
-    /// What `terminal.js` captured is checked again when it comes back, then passed on with its
+    /// What the test fixture captured is checked again when it comes back, then passed on with its
     /// context; the newest line is the end.
     #[test]
     fn a_capture_is_checked_again_when_it_comes_back() {
@@ -945,6 +879,7 @@ mod tests {
     /// A key block the capture cuts through is redacted with its context, as for any content.
     #[test]
     fn a_capture_is_redacted_with_its_context() {
+        #[cfg(test)]
         use arcnix_core::automation::copilot::redaction::Redactor;
         let (state, identity) = connected();
         let body = "SYNTHETICTERMINALMARKERONLYXYZ0";
@@ -996,7 +931,7 @@ mod tests {
         let mut older = ask(&identity, terminal("1"));
         older.reply = first;
         let older = desktop.begin_capture(older, "1".into()).unwrap();
-        let (second, _second_answer) = mpsc::channel();
+        let (second, second_answer) = mpsc::channel();
         let mut newer = ask(&identity, terminal("2"));
         newer.reply = second;
         let newer = desktop.begin_capture(newer, "2".into()).unwrap();
@@ -1006,7 +941,10 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
         assert!(desktop.take_capture(older).is_none());
-        assert_eq!(desktop.take_capture(newer).map(|p| p.tab), Some("2".into()));
+        let pending = desktop.take_capture(newer).unwrap();
+        assert_eq!(pending.tab, "2");
+        pending.reply.send(Ok(json!("second"))).unwrap();
+        assert_eq!(second_answer.recv().unwrap().unwrap(), json!("second"));
         assert!(desktop.take_capture(newer).is_none(), "taken once");
     }
 
@@ -1093,7 +1031,7 @@ mod tests {
     }
 
     /// Review 3, P2 (the reviewer's probe): a read cancelled while its ask waits for the UI asks
-    /// `terminal.js` for nothing once the UI gets to it, and leaves nothing waiting.
+    /// the test fixture for nothing once the UI gets to it, and leaves nothing waiting.
     #[test]
     fn a_read_cancelled_before_the_ui_takes_it_captures_nothing() {
         let (state, identity) = connected();
@@ -1112,7 +1050,7 @@ mod tests {
         ));
     }
 
-    /// A read abandoned while its capture waits for `terminal.js` drops it, so the UI takes the
+    /// A read abandoned while its capture waits for the test fixture drops it, so the UI takes the
     /// request back; it never drops a newer capture that replaced it.
     #[test]
     fn an_abandoned_capture_is_dropped_and_never_displaces_a_newer_one() {

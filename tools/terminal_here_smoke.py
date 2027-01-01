@@ -30,8 +30,8 @@ def main():
             app.connect()
             menu = page.locator('.file-context-menu')
             screen = page.locator('.terminal-surface')
-            reader = screen.locator('.xterm-accessibility-tree')
-            keyboard = screen.locator('.xterm-helper-textarea')
+            reader = screen.locator('.glitty-lines')
+            keyboard = screen.locator('.glitty textarea')
             tabs = page.locator('.terminal-tabs .terminal-tab')
             status = page.locator('.terminal-status')
 
@@ -187,7 +187,7 @@ def main():
             checks.append('A folder shortcut on the desktop opens its own remote directory in Terminal')
 
             # Leave a partial line in the first window, then drop onto it while
-            # a different window owns the live xterm surface.
+            # a different window owns the live Glitty surface.
             keyboard.focus()
             page.keyboard.type('echo ')
             app.application('Files')
@@ -211,15 +211,15 @@ def main():
                 source.drag_to(first.locator('.terminal-module'), target_position=dict(x=75, y=65))
 
             drop_path('other.txt')
-            expect(first.locator('.xterm-helper-textarea')).to_be_focused()
-            expect(first.locator('.xterm-accessibility-tree')).to_contain_text("echo '/other.txt'")
+            expect(first.locator('.glitty textarea')).to_be_focused()
+            expect(first.locator('.glitty-lines')).to_contain_text("echo '/other.txt'")
             page.keyboard.type('-suffix')
             page.keyboard.press('Enter')
-            expect(first.locator('.xterm-accessibility-tree')).to_contain_text("'/other.txt'-suffix")
-            expect(second.locator('.xterm-accessibility-tree')).not_to_contain_text('other.txt')
+            expect(first.locator('.glitty-lines')).to_contain_text("'/other.txt'-suffix")
+            expect(second.locator('.glitty-lines')).not_to_contain_text('other.txt')
             drop_path(literal_name)
             quoted = "'/" + literal_name.replace("'", "'\\''") + "'"
-            expect(first.locator('.xterm-accessibility-tree')).to_contain_text(quoted)
+            expect(first.locator('.glitty-lines')).to_contain_text(quoted)
             checks.append('Dropping a file or folder pastes its quoted path at the cursor, focuses the target shell and preserves the other terminal session')
 
     result = dict(passed=len(checks), checks=checks, output=str(output))

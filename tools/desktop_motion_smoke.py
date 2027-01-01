@@ -57,7 +57,7 @@ def main():
             opened=motion('open',0)
             entrance=next(a for a in opened['animations'] if a['name']=='desktop-window-enter')
             assert 'scale(0.88)' in entrance['frames'][0]['transform'],entrance
-            reader=p.locator('.terminal-surface .xterm-accessibility-tree');keyboard=p.locator('.terminal-surface .xterm-helper-textarea')
+            reader=p.locator('.terminal-surface .glitty-lines');keyboard=p.locator('.terminal-surface .glitty textarea')
             expect(reader).to_contain_text('Arcnix terminal fixture')
             keyboard.focus();p.keyboard.type('echo MOTION_SESSION_RETAINED');p.keyboard.press('Enter');expect(reader).to_contain_text('MOTION_SESSION_RETAINED')
             surface=p.locator('.terminal-owned-surface').element_handle()

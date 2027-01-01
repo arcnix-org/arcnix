@@ -1,27 +1,13 @@
-//! Answers a program that asks for the terminal's text and background colours (OSC 10 and 11).
-//!
-//! Programs ask once, wait briefly and go on: Octoscode 0.3.1 waits 100 ms. It then reads a later
-//! answer as typing. An answer from xterm passes through the interface twice, with a frame and an
-//! input queue in between, and can be later than that. So the session's own thread answers, as soon
-//! as the question arrives from the server.
-//!
-//! - **One answer.** A question answered here does not go on to xterm, which would answer it again.
-//! - **xterm keeps the rest.** Once a program sets either colour, only xterm knows it, so xterm
-//!   answers in that session from then on. It also answers while no colours are known here, and
-//!   whatever is not exactly one of the two questions.
-//! - **Only output is read.** What the person types or pastes never comes here.
-//!
-//! What stays is the way to the server: over a connection slower than the program waits, any
-//! terminal's answer is late.
+//! Glitty palette and OSC color replies for raw transport tests.
 use std::time::{Duration, Instant};
 
 use arcnix_core::desktop::server_apps::TerminalPalette;
 
-/// The colours a session's xterm shows, as red, green and blue.
+/// The colours a session shows, as red, green and blue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Colors {
-    foreground: [u8; 3],
-    background: [u8; 3],
+    pub(super) foreground: [u8; 3],
+    pub(super) background: [u8; 3],
 }
 
 impl Colors {
@@ -36,6 +22,32 @@ impl Colors {
         Self {
             foreground,
             background,
+        }
+    }
+
+    pub(super) fn palette(self) -> glitty_core::theme::Palette {
+        let slots: [u32; 16] = match self.background {
+            [0x19, 0x21, 0x2b] => [
+                0x323e4c, 0xee8080, 0x87c997, 0xdfbc76, 0x81ade3, 0xc799d4, 0x79c4ca, 0xc1ccd6,
+                0x8796a6, 0xffa2a0, 0xa7deb1, 0xf3d49a, 0xa4caff, 0xdfb6e9, 0x9adee2, 0xedf3fa,
+            ],
+            [0xed, 0xf1, 0xf5] => [
+                0x283340, 0xa23435, 0x286438, 0x805711, 0x275f9e, 0x823e88, 0x216771, 0xa8b1ba,
+                0x526170, 0xb4323a, 0x237545, 0x916415, 0x256db3, 0x954b9b, 0x147484, 0xdce2e8,
+            ],
+            _ => [
+                0x073642, 0xdc322f, 0x859900, 0xb58900, 0x268bd2, 0xd33682, 0x2aa198, 0xeee8d5,
+                0x002b36, 0xcb4b16, 0x586e75, 0x657b83, 0x839496, 0x6c71c4, 0x93a1a1, 0xfdf6e3,
+            ],
+        };
+        glitty_core::theme::Palette {
+            foreground: self.foreground,
+            background: self.background,
+            ansi: slots.map(|v| {
+                let [_, r, g, b] = v.to_be_bytes();
+                [r, g, b]
+            }),
+            ..Default::default()
         }
     }
 

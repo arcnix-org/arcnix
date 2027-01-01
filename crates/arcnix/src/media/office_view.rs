@@ -54,11 +54,11 @@ fn resource(
             ),
             ("GET", "/writer-surface.js", Some(_)) => (
                 "text/javascript",
-                Cow::Borrowed(syntra_office_ui::WRITER_SURFACE_JS),
+                Cow::Borrowed(super::office_ui::WRITER_SURFACE_JS),
             ),
             ("GET", "/embedded-writer.js", Some(_)) => (
                 "text/javascript",
-                Cow::Borrowed(syntra_office_ui::EMBEDDED_WRITER_JS),
+                Cow::Borrowed(super::office_ui::EMBEDDED_WRITER_JS),
             ),
             ("GET", "/model.json", Some(model)) => {
                 ("application/json", Cow::Owned(model.as_bytes().to_vec()))
@@ -142,7 +142,7 @@ impl View {
         let (send, messages) = mpsc::channel();
         let editing = draft.is_some();
         let limit = syntra_doc_engine::MAX_DOCUMENT_CONTENT_BYTES;
-        let menus = syntra_office_ui::embedded_menus(document.kind);
+        let menus = super::office_ui::embedded_menus(document.kind);
         let (chinese, dirty, remote, editable) = ui.state.with(|s| {
             let reader = &s.office.files[&id];
             (
@@ -157,14 +157,14 @@ impl View {
             "editable":editable,"limit":limit,"dirty":dirty,"remote":remote});
         let css = serde_json::to_string(&format!(
             "{}\n{}",
-            syntra_office_ui::COMMAND_BAR_CSS,
+            super::office_ui::COMMAND_BAR_CSS,
             include_str!("../../assets/office-theme.css")
         ))?;
         let palette = serde_json::to_string(&theme.css)?;
         let reader = if editing {
             ""
         } else {
-            syntra_office_ui::READER_JS
+            super::office_ui::READER_JS
         };
         let script = format!(
             "window.officeOptions = {options}; window.officePalette = {palette};\n{}\n{reader}\n(() => {{
@@ -185,7 +185,7 @@ impl View {
             }})(); addEventListener('keydown', e => {{
                 if (e.key === 'F5' || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'r')) e.preventDefault();
             }}); addEventListener('pointerdown', () => window.ipc.postMessage('focus'), true);",
-            syntra_office_ui::COMMAND_BAR_JS
+            super::office_ui::COMMAND_BAR_JS
         );
         let entry = if editing { "/edit" } else { "/document" };
         let url = format!("{ORIGIN}{entry}");

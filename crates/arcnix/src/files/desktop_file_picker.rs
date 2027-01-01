@@ -15,7 +15,6 @@ pub(crate) enum Purpose {
     TextEditor,
     SaveText(u64),
     SaveOffice(u64),
-    Code,
 }
 
 #[derive(Clone, Copy)]
@@ -143,8 +142,7 @@ fn confirm(ui: &Ui, path: &str) {
         Purpose::Wallpaper => wallpaper_ui::select,
         Purpose::Pdf => pdf_reader::open,
         Purpose::Office => office_reader::open,
-        Purpose::TextEditor => text_editor::open,
-        Purpose::Code => code_workbench::open,
+        Purpose::TextEditor => code_editor::open,
     };
     ui.close_dialog();
     if !ui
@@ -287,7 +285,7 @@ fn chosen_path(s: &State) -> Option<String> {
 
 fn submit_save(ui: &Ui, id: u64, path: &str) {
     let ready = ui.state.revise(|s| {
-        if text_editor::open_in_another_tab(s, id, path) {
+        if code_editor::open_in_another_tab(s, id, path) {
             s.dialog_error = i18n::translate("This file is open in another tab.");
             return None;
         }
@@ -311,7 +309,7 @@ fn submit_save(ui: &Ui, id: u64, path: &str) {
     });
     if let Some(replace) = ready {
         ui.close_dialog();
-        text_editor::save_as(ui, id, path.to_owned(), replace);
+        code_editor::save_as(ui, id, path.to_owned(), replace);
     }
 }
 

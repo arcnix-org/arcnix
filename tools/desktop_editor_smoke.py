@@ -74,17 +74,17 @@ def main():
             apps = app.apps()
             search_apps = apps.get_by_role('textbox', name='Search apps', exact=True)
             search_apps.focus()
-            page_last_app = apps.locator('.desktop-app-catalog-item').last
+            page_last_app = apps.locator('button:enabled:visible').last
             search_apps.press('Shift+Tab')
             expect(page_last_app).to_be_focused()
             page_last_app.press('Tab')
             expect(search_apps).to_be_focused()
-            expect(apps.locator('.modal-footer')).to_be_hidden()
-            assert apps.evaluate('''dialog => dialog.getBoundingClientRect().bottom
-                - dialog.querySelector('.desktop-app-catalog').getBoundingClientRect().bottom < 2''')
+            expect(apps.locator('.modal-footer').get_by_role('button',name='Power options')).to_be_visible()
+            assert apps.evaluate('''dialog => dialog.querySelector('.modal-footer').getBoundingClientRect().top
+                >= dialog.querySelector('.desktop-app-catalog').getBoundingClientRect().bottom - 1''')
             check_modal_resize(p, apps)
-            expect(apps.locator('.modal-footer')).to_be_hidden()
-            launcher = apps.get_by_role('button', name='Text Editor', exact=True)
+            expect(apps.locator('.modal-footer').get_by_role('button',name='Power options')).to_be_visible()
+            launcher = apps.get_by_role('button', name='Code Editor', exact=True)
             editor_icon = launcher.locator('.desktop-app-icon')
             assert editor_icon.evaluate("icon => getComputedStyle(icon, '::before').maskImage") != 'none'
             p.keyboard.press('Escape')
@@ -109,7 +109,7 @@ def main():
             shortcuts.evaluate('el => el.scrollLeft = 0')
             app.screenshot('desktop-icon-columns.png')
             p.set_viewport_size(dict(width=1440, height=980))
-            app.application('Text Editor')
+            app.application('Code Editor')
             window = p.locator('.desktop-window.app-editor')
             titlebar = window.locator('.desktop-window-titlebar')
             editor = p.locator('.desktop-editor')
@@ -230,7 +230,7 @@ def main():
             choose_file('drag.html', double=True)
             expect(contents).to_have_value('<p>dragged from Files</p>')
             paint = editor.locator('.editor-code-lines')
-            expect(paint.locator('.cm-tag:not(.cm-bracket)').first).to_have_text('p')
+            expect(paint.locator('.tok-plain').first).to_have_text('p')
             expect(paint.locator('p')).to_have_count(0)
             expect(editor.locator('.editor-mode-name')).to_have_text('HTML')
             expect(p.locator('.desktop-window.app-browser')).to_have_count(0)
@@ -247,17 +247,17 @@ def main():
             expect(contents).to_have_value(python_source)
             contents.press('Control+End')
             expect(editor.locator('.editor-line-value')).to_have_text('305')
-            expect(paint.locator('.cm-string').filter(has_text='last comment')).to_have_count(1)
+            expect(paint.locator('.tok-string').filter(has_text='last comment')).to_have_count(1)
             assert contents.evaluate('el => el.scrollTop > 0 && el.scrollLeft > 0')
             strip.get_by_role('button', name='Close file tab example.py', exact=True).click()
             choose_file('plain.txt')
             expect(contents).to_have_value('plain text from SSH')
-            expect(editor.locator('.editor-plain-label')).to_be_visible()
-            expect(paint).not_to_be_visible()
+            expect(editor.locator('.editor-mode-name')).to_have_text('Plain Text')
+            expect(paint).to_contain_text('plain text from SSH')
             p.locator('.desktop-window.active .window-minimize').click()
             app.show_desktop()
             p.locator('.desktop-shortcuts').get_by_role('button', name='Notes.md', exact=True).dblclick()
-            expect(p.locator('.desktop-window.active .desktop-window-title')).to_have_text('Text Editor')
+            expect(p.locator('.desktop-window.active .desktop-window-title')).to_have_text('Code Editor')
             preview = editor.locator('.markdown-preview')
             actions = titlebar.locator('.desktop-window-actions button')
             assert actions.evaluate_all("nodes => nodes.map(node => node.getAttribute('aria-label'))") == [
@@ -294,7 +294,7 @@ def main():
             notes_tab.click()
             expect(preview.get_by_text('Saved notes', exact=True)).to_be_visible()
             p.locator('.desktop-window.active .window-minimize').click()
-            app.application('Text Editor')
+            app.application('Code Editor')
             expect(preview.get_by_text('Saved notes', exact=True)).to_be_visible()
             command('View', 'Edit source')
             contents.press('Control+s')
@@ -329,7 +329,7 @@ def main():
             expect(p.locator('.desktop-window.app-editor')).to_have_count(0)
             assert b'Unsaved draft' not in notes.read_bytes()
 
-            app.application('Text Editor')
+            app.application('Code Editor')
             app.application('Files')
             # Keep both drop surfaces and the desktop shortcuts exposed at this viewport.
             placement = p.add_style_tag(content="""
@@ -369,7 +369,7 @@ def main():
             assert not errors, errors
     print(json.dumps(dict(output=str(out), checks=[
         'Desktop icons fill a column before growing right, with no vertical scroll or visible scrollbar',
-        'The shared picker confirms selection and opens HTML directly in Text Editor',
+        'The shared picker confirms selection and opens HTML directly in Code Editor',
         'The source view tracks the caret, both scroll axes, multiline tokens and undoable auto-indent',
         'Enter inserts blank lines, replaces a selection, and saves typed line breaks with the original BOM and CRLF',
         'File, Edit and View menus work above the tab strip, with a scrollable tab picker when space runs out',

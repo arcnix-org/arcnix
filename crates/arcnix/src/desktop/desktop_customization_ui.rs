@@ -194,13 +194,14 @@ pub(super) fn shortcut_visible(s: &State, app: DesktopApp) -> bool {
 
 fn default_app_shortcut(s: &State, app: DesktopApp) -> bool {
     match app {
-        DesktopApp::Code | DesktopApp::Player | DesktopApp::ImageViewer | DesktopApp::PdfReader => {
-            s.local_desktop.is_some()
-        }
+        DesktopApp::Editor
+        | DesktopApp::Player
+        | DesktopApp::ImageViewer
+        | DesktopApp::PdfReader => s.local_desktop.is_some(),
         // Save newer app names only when explicitly pinned, so older versions
         // can still read the default desktop settings.
-        DesktopApp::Editor
-        | DesktopApp::PgAdmin
+        DesktopApp::Code => false,
+        DesktopApp::PgAdmin
         | DesktopApp::Nginx
         | DesktopApp::Redis
         | DesktopApp::Fail2ban
@@ -689,13 +690,13 @@ fn gesture(ui: &Ui, value: &str) {
             let file = ui.state.with(|s| {
                 find_file(s, &name)
                     .filter(|entry| {
-                        text_editor::accepts_drop(s, window) && !entry.is_dir && !entry.is_symlink
+                        code_editor::accepts_drop(s, window) && !entry.is_dir && !entry.is_symlink
                     })
                     .map(|entry| entry.path.clone())
             });
             if let Some(path) = file {
-                ui.focus_desktop_app(text_editor::window_page(window));
-                text_editor::open(ui, &path);
+                ui.focus_desktop_app(code_editor::window_page(window));
+                code_editor::open(ui, &path);
             }
         }
         Gesture::RemoveFile {
@@ -940,7 +941,7 @@ fn open_documents(s: &State, app: DesktopApp) -> Vec<DockDocument> {
                     }
                 }
             }
-            WorkspacePage::ImageViewer | WorkspacePage::Player | WorkspacePage::Code => {
+            WorkspacePage::ImageViewer | WorkspacePage::Player => {
                 if let Some(title) = server_desktop::window_title(s, page) {
                     push(None, title, true);
                 }

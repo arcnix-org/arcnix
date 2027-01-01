@@ -1423,7 +1423,7 @@ fn parts(text: &str) -> Vec<Part> {
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
     let prose = |source: &str| {
         (!source.trim().is_empty()).then(|| {
-            let html = crate::editor::text_editor::render_markdown(source).map(|h| h.to_string());
+            let html = crate::editor::code_editor::render_markdown(source).map(|h| h.to_string());
             Part::Prose(html.unwrap_or_else(|| {
                 // Too large to render: shown as text.
                 let mut escaped = String::new();
@@ -1438,7 +1438,7 @@ fn parts(text: &str) -> Vec<Part> {
     let mut parts = Vec::new();
     let (mut from, mut depth) = (0, 0usize);
     let mut code: Option<String> = None;
-    let options = crate::editor::text_editor::MARKDOWN_OPTIONS;
+    let options = crate::editor::code_editor::MARKDOWN_OPTIONS;
     for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
         match event {
             Event::Start(Tag::CodeBlock(_)) if depth == 0 => {

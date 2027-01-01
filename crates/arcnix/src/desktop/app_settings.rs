@@ -122,8 +122,8 @@ pub(crate) fn drawer(ui: &Ui, page: WorkspacePage) -> impl Widget + use<> {
             fragment(settings::files_rows(ui)),
         ),
         WorkspacePage::Editor => (
-            "Text Editor settings",
-            "Close Text Editor settings",
+            "Code Editor settings",
+            "Close Code Editor settings",
             fragment((
                 choice(
                     ui,

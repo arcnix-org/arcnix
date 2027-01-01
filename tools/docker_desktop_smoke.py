@@ -151,8 +151,8 @@ def main():
             checks.append('Start, stop and restart use reviewed full container IDs; configuration rejects shell input and applies restart policy plus CPU/memory limits')
 
             app.application('Terminal')
-            reader = page.locator('.terminal-surface .xterm-accessibility-tree')
-            keyboard = page.locator('.terminal-surface .xterm-helper-textarea')
+            reader = page.locator('.terminal-surface .glitty-lines')
+            keyboard = page.locator('.terminal-surface .glitty textarea')
             expect(reader).to_contain_text('Arcnix terminal fixture')
             keyboard.focus()
             page.keyboard.type('echo THEME_SESSION_PRESERVED')

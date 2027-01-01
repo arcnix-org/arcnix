@@ -1,4 +1,4 @@
-// Locally bundled xterm owns only this surface's child DOM. Rust owns all SSH,
+// Each terminal owns only its surface child DOM. Rust owns all SSH,
 // session identities and queues. No remote scripts, websockets or CDN requests.
 (() => {
     let engine = null, scheduled = false, token = 0, pending = null, queue = [];
@@ -8,23 +8,15 @@
     const palettes = {
         light: {
             background:'#edf1f5', foreground:'#253341', cursor:'#245e94', cursorAccent:'#edf1f5', selectionBackground:'#38628a', selectionForeground:'#ffffff',
-            black:'#283340', red:'#a23435', green:'#286438', yellow:'#805711', blue:'#275f9e', magenta:'#823e88', cyan:'#216771', white:'#a8b1ba',
-            brightBlack:'#526170', brightRed:'#b4323a', brightGreen:'#237545', brightYellow:'#916415', brightBlue:'#256db3', brightMagenta:'#954b9b', brightCyan:'#147484', brightWhite:'#dce2e8'
         },
         dark: {
             background:'#19212b', foreground:'#dce4ec', cursor:'#8cc4ff', cursorAccent:'#19212b', selectionBackground:'#8cb8dd', selectionForeground:'#102334',
-            black:'#323e4c', red:'#ee8080', green:'#87c997', yellow:'#dfbc76', blue:'#81ade3', magenta:'#c799d4', cyan:'#79c4ca', white:'#c1ccd6',
-            brightBlack:'#8796a6', brightRed:'#ffa2a0', brightGreen:'#a7deb1', brightYellow:'#f3d49a', brightBlue:'#a4caff', brightMagenta:'#dfb6e9', brightCyan:'#9adee2', brightWhite:'#edf3fa'
         }
     };
     // Ethan Schoonover's Solarized ANSI mapping, https://ethanschoonover.com/solarized/
-    const solarizedAnsi = {
-        black:'#073642', red:'#dc322f', green:'#859900', yellow:'#b58900', blue:'#268bd2', magenta:'#d33682', cyan:'#2aa198', white:'#eee8d5',
-        brightBlack:'#002b36', brightRed:'#cb4b16', brightGreen:'#586e75', brightYellow:'#657b83', brightBlue:'#839496', brightMagenta:'#6c71c4', brightCyan:'#93a1a1', brightWhite:'#fdf6e3'
-    };
     const solarized = {
-        light: {...solarizedAnsi, background:'#fdf6e3', foreground:'#657b83', cursor:'#586e75', cursorAccent:'#fdf6e3', selectionBackground:'#526d73', selectionForeground:'#fffdf6'},
-        dark: {...solarizedAnsi, background:'#002b36', foreground:'#839496', cursor:'#93a1a1', cursorAccent:'#002b36', selectionBackground:'#aabbbb', selectionForeground:'#002b36'}
+        light: {background:'#fdf6e3', foreground:'#657b83', cursor:'#586e75', cursorAccent:'#fdf6e3', selectionBackground:'#526d73', selectionForeground:'#fffdf6'},
+        dark: {background:'#002b36', foreground:'#839496', cursor:'#93a1a1', cursorAccent:'#002b36', selectionBackground:'#aabbbb', selectionForeground:'#002b36'}
     };
     function applyPalette(current, surface, {dark, palette: name}) {
         const scheme = dark ? 'dark' : 'light';
@@ -117,40 +109,16 @@
         const wrapper = document.createElement("div");
         wrapper.className="terminal-owned-surface";
         surface.appendChild(wrapper);
-        // Keep shell-supplied foregrounds readable, including ANSI bright black on Solarized Dark.
-        const term = new Terminal({minimumContrastRatio:5,fontFamily:metadata.font_family,fontSize:metadata.font_size,cursorStyle:metadata.cursor_style,cursorBlink:metadata.cursor_blink,scrollback:5000,convertEol:false,screenReaderMode:true,allowProposedApi:false,disableStdin:true,rightClickSelectsWord:false,linkHandler:{activate:()=>{}}});
-        const addon = new FitAddon.FitAddon();
-        term.loadAddon(addon);
-        term.open(wrapper);
-        term.onRender(() => {
-            wrapper.classList.toggle("has-scrollback", term.buffer.active.baseY > 0);
-        });
-        term.parser.registerOscHandler(52,()=>true); // Remote output cannot write the clipboard.
-        const id=metadata.id, epoch=metadata.epoch,key=`${epoch}:${id}`;
+        const options = {fontFamily:metadata.font_family,fontSize:metadata.font_size,cursorStyle:metadata.cursor_style,cursorBlink:metadata.cursor_blink,disableStdin:true};
+        const id=metadata.id, epoch=metadata.epoch,key=`${metadata.epoch}:${id}`;
+        const {term, fit:addon} = glittyView(wrapper, options, delta => {
+                if (engine?.key === key) emit({kind:'scroll', id, delta});
+            });
         const current={id,epoch,key,term,fit:addon,wrapper,surface,lastPacket:0,ackPacket:0,sentAckPacket:0,clear:metadata.clear,paste:0,visible:false,status:null,selected:false,outbound:[],commandRevision:0,commandAck:0};
         current.resize=new ResizeObserver(()=>{if(engine?.key===key)fit();});
         current.resize.observe(surface);
         engines.set(key,current);
         term.onData(text=>{if(engine?.key===key && engine.status==="running") data(text,id);});
-        // In screen-reader mode xterm handles keyboard and composition events,
-        // but skips text committed by the input service without a key event.
-        let keyProducedInput = false;
-        term.onKey(() => { keyProducedInput = true; });
-        for (const type of ['keydown', 'keyup', 'blur']) {
-            wrapper.addEventListener(type, () => { keyProducedInput = false; }, true);
-        }
-        term.textarea.addEventListener('beforeinput', event => {
-            if (event.inputType !== 'insertText' || event.isComposing || !event.data ||
-                !event.cancelable || engine !== current || current.status !== 'running') return;
-            if (keyProducedInput) {
-                keyProducedInput = false;
-                return;
-            }
-            // Prevent a second delivery from xterm's deferred keyCode 229 textarea check.
-            event.preventDefault();
-            term.input(event.data);
-        });
-        term.onBinary(text=>{if(engine?.key===key && engine.status==="running") emit({kind:"binary",id,data:btoa(text)});});
         term.onResize(size=>{if(engine?.key===key)emit({kind:"resize",id,columns:size.cols,rows:size.rows});});
         term.onSelectionChange(()=>{
             if (engine?.key!==key) return;
@@ -236,7 +204,7 @@
         const box=origin.getBoundingClientRect();
         let x=keyboard ? box.left+16 : event.clientX, y=keyboard ? box.bottom : event.clientY;
         if(keyboard && !tab && engine){
-            const screen=origin.querySelector('.xterm-screen')?.getBoundingClientRect() || box;
+            const screen=origin.querySelector('.glitty-lines')?.getBoundingClientRect() || box;
             const cursor=engine.term.buffer.active;
             x=screen.left+(cursor.cursorX+.5)*screen.width/engine.term.cols;
             y=screen.top+(cursor.cursorY+1)*screen.height/engine.term.rows;
@@ -378,7 +346,7 @@
             event.preventDefault();event.stopImmediatePropagation();
         }
     },true);
-    // Keep right-click from changing xterm's selection or sending a mouse event
+    // Keep right-click from changing the selection or sending a mouse event
     // to the remote foreground program before the custom menu snapshots it.
     document.addEventListener('mousedown',event=>{
         if(event.button===2 && terminalTarget(event.target)){
@@ -409,61 +377,14 @@
             const packet = JSON.parse(element.textContent);
             if (packet.id <= current.lastPacket) continue;
             current.lastPacket = packet.id;
-            const bytes = Uint8Array.from(atob(packet.data), c => c.charCodeAt(0));
-            current.term.write(bytes, () => {
-                if (engines.get(current.key) !== current) return;
-                current.ackPacket = Math.max(current.ackPacket, packet.id);
-                acknowledge(current);
-            });
+            current.term.draw(JSON.parse(packet.data));
+            current.ackPacket = packet.id;
         }
         acknowledge(current);
     }
-    let lastCapture=0;
-    // The copilot's read of a tab's text, asked by Rust in .terminal-capture and answered in
-    // .terminal-capture-reply: the newest lines (64 KiB at most), and up to 200 lines or 16 KiB
-    // before them, which Rust redacts the lines with. Wrapped rows are joined into their lines.
-    // Context is left out when unknown: nothing before fits, or scrollback may have dropped lines.
-    function capture() {
-        const source=document.querySelector(".terminal-capture"),reply=document.querySelector(".terminal-capture-reply");
-        if(!source||!reply)return;
-        let request;
-        try{request=JSON.parse(source.textContent||"null");}catch(_){return;}
-        if(!request||!(request.request>lastCapture))return;
-        lastCapture=request.request;
-        const current=engines.get(`${request.epoch}:${request.tab}`);
-        let answer={request:request.request,missing:true};
-        if(current){
-            const buffer=current.term.buffer.active,rows=[],size=text=>new TextEncoder().encode(text).length+1;
-            for(let i=0;i<buffer.length;i++){
-                const line=buffer.getLine(i);
-                if(!line)continue;
-                const text=line.translateToString(true);
-                if(line.isWrapped&&rows.length)rows[rows.length-1]+=text;else rows.push(text);
-            }
-            let end=rows.length;
-            while(end>0&&rows[end-1].trim()==="")end--;
-            let start=Math.max(0,end-request.lines),bytes=0;
-            for(let i=start;i<end;i++)bytes+=size(rows[i]);
-            while(start<end&&bytes>65536)bytes-=size(rows[start++]);
-            const before=[];
-            bytes=0;
-            for(let i=start-1;i>=0&&before.length<200;i--){
-                bytes+=size(rows[i]);
-                if(bytes>16384)break;
-                before.unshift(rows[i]);
-            }
-            const trimmed=buffer.length>=current.term.options.scrollback+current.term.rows;
-            answer={request:request.request,lines:rows.slice(start,end)};
-            if(before.length>0||(start===0&&!trimmed))answer.before=before;
-        }
-        reply.value=JSON.stringify(answer);
-        reply.dispatchEvent(new Event("input",{bubbles:true}));
-        // The bridge read it while the event was dispatched: the tab's text stays in no element.
-        reply.value="";
-    }
     function scan() {
         scheduled=false;
-        capture();
+
         const source=document.querySelector(".terminal-state"),surface=document.querySelector(".terminal-surface");
         const epochs=JSON.parse(document.querySelector(".terminal-workspace-epochs")?.textContent || "[]");
         for(const current of engines.values())if(!epochs.includes(current.epoch))dispose(current);
@@ -519,7 +440,7 @@
                 || focused?.closest('.desktop-dock-app.app-terminal,.desktop-shortcut.app-terminal')))term.focus();
         engine.visible=visible;
         engine.active=active;
-        if(engine.clear!==metadata.clear){engine.clear=metadata.clear;term.clear();}
+        if(engine.clear!==metadata.clear){engine.clear=metadata.clear;term.clear?.();}
         if(metadata.paste_revision>engine.paste){
             engine.paste=metadata.paste_revision;
             if(metadata.paste&&metadata.status==="running"){
@@ -549,8 +470,8 @@
     new MutationObserver(records=>{
         // Answered at once, not on the next frame: a hidden window (locked screen, minimized,
         // another Space) gets no frames, and the copilot's read would only time out.
-        capture();
-        if(records.some(record=>!(record.target instanceof Element ? record.target : record.target.parentElement)?.closest(".xterm")))schedule();
+
+        if(records.some(record=>!(record.target instanceof Element ? record.target : record.target.parentElement)?.closest(".glitty")))schedule();
     }).observe(document,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:["class"]});
     window.addEventListener("resize",schedule);
     schedule();

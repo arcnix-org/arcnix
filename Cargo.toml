@@ -12,6 +12,8 @@ repository = "https://github.com/arcnix-org/arcnix"
 homepage = "https://arcnix.org"
 
 [workspace.dependencies]
+glitty-core = { git = "https://github.com/taidge/glitty", branch = "main", default-features = false }
+devet-editor = { git = "https://github.com/taidge/devet", branch = "main" }
 anyhow = "1"
 arcnix-core = { version = "0.9.0", path = "crates/arcnix-core" }
 async-channel = "2"
@@ -24,12 +26,12 @@ flate2 = "1.1.11"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 getrandom = "0.3"
 gif = "0.14.2"
-glory = { version = "0.14.2", default-features = false }
+glory = { version = "0.15.0", default-features = false }
 gtk = "0.19"
 hayro = "0.9"
 image = { version = "0.25.10", default-features = false }
 image-webp = "0.2.4"
-kartis = "0.14.1"
+kartis = "0.15.0"
 keyring = "3.6.3"
 keyring-core = "1.0.1"
 libc = "0.2"
@@ -46,7 +48,7 @@ portable-pty = "0.9"
 pulldown-cmark = { version = "=0.13.6", default-features = false }
 reqwest = { version = "0.12", default-features = false }
 rustix = "1"
-sapid = "0.14.0"
+sapid = "0.15.1"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -54,10 +56,8 @@ sys-locale = "0.3"
 sha2 = "0.10"
 similar = "3.2.1"
 ssh2 = { git = "https://github.com/glory-rs/ssh2-rs.git", branch = "master" }
-syntra-doc-engine = { git = "https://github.com/taidge/syntra", rev = "ba75d6eb9614711a8826c5ea550d082800f241a1" }
-syntra-export = { git = "https://github.com/taidge/syntra", rev = "ba75d6eb9614711a8826c5ea550d082800f241a1" }
-# Syntra removed the embedded UI in 0bd8685. Keep its last revision for the desktop reader.
-syntra-office-ui = { git = "https://github.com/taidge/syntra", rev = "84ac415640cf8bc336dec07f8103e46ec1e5d3e6" }
+syntra-doc-engine = { git = "https://github.com/taidge/syntra", branch = "main" }
+syntra-export = { git = "https://github.com/taidge/syntra", branch = "main" }
 tao = "0.38"
 tempfile = "3"
 time = "0.3"

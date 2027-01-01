@@ -1,4 +1,4 @@
-"""Open and save root-owned SSH text through both real desktop editors."""
+"""Open and save root-owned SSH text through the Devet editor."""
 import codecs
 import shlex
 import tempfile
@@ -55,48 +55,36 @@ def exercise(out):
             authorize('Open as administrator')
             text = app.page.get_by_role('textbox', name='File contents', exact=True)
             expect(text).to_have_value('original\n')
-            text.fill('Text Editor change\n')
+            text.fill('Code Editor change\n')
             expect(app.page.locator('.editor-feedback:visible')).to_have_text('Unsaved changes')
             text.press('Control+s')
             expect(prompt).to_be_visible()
             prompt.get_by_role('button', name='Cancel').click()
-            expect(text).to_have_value('Text Editor change\n')
+            expect(text).to_have_value('Code Editor change\n')
             verify('text.txt', b'original')
             text.press('Control+s')
             authorize('Retry as administrator')
             expect(app.page.locator('.editor-feedback:visible')).to_have_text('Remote file saved')
-            verify('text.txt', b'Text Editor change')
+            verify('text.txt', b'Code Editor change')
 
-            app.application('Code Editor')
-            code = app.code()
             def open_code(name):
-                code.get_by_role('treeitem', name=name, exact=True).dblclick()
-            lines = code.locator('.monaco-editor:visible .view-lines').last
+                app.application('Files')
+                app.file(name).dblclick()
+
             open_code('public.txt')
-            expect(lines).to_contain_text('original')
+            expect(text).to_have_value('original\n')
             expect(prompt).to_have_count(0)
             open_code('code.txt')
             expect(prompt).to_contain_text(denied)
             authorize('Open as administrator')
-            expect(lines).to_contain_text('original')
-            area = app.replace_code('Code Editor change\n')
-            area.press('Control+s')
+            expect(text).to_have_value('original\n')
+            app.replace_code('Code Editor change\n').press('Control+s')
             authorize('Retry as administrator')
-            expect(code.locator('.tabs-container .tab.active.dirty')).to_have_count(0)
+            expect(app.page.locator('.editor-feedback:visible')).to_have_text('Remote file saved')
             verify('code.txt', b'Code Editor change')
-
             open_code('empty.txt')
             authorize('Open as administrator')
-            expect(code.locator('.tabs-container .tab.active')).to_contain_text('empty.txt')
-            expect(lines).not_to_contain_text('original')
-            open_code('large.log')
-            expect(prompt).to_contain_text(denied)
-            authorize('Open as administrator')
-            viewer = code.locator('.arcnix-paged-file')
-            expect(viewer.locator('.paged-row code').first).to_contain_text('protected line')
-            viewer.locator('.paged-lines').press('Control+End')
-            expect(viewer).to_contain_text('final record', timeout=30000)
-            expect(prompt).to_have_count(0)
+            expect(text).to_have_value('')
 
             # Listing is permitted; only the /usr/bin/id command can run as root.
             policy = 'Defaults listpw=never,timestamp_timeout=0\n' + peer.data['username'] + ' ALL=(root) NOPASSWD: /usr/bin/id\n'
@@ -106,21 +94,21 @@ def exercise(out):
             menu = app.page.locator('.file-context-menu:visible')
             menu.get_by_role('button', name='Open with', exact=True).hover()
             menu.locator('.file-open-submenu').get_by_role('button', name='Code Editor', exact=True).click()
-            expect(code.locator('.notifications-toasts')).to_contain_text(denied)
-            expect(code.locator('.notifications-toasts')).to_contain_text('server declined')
+            expect(failure).to_contain_text(denied)
+            expect(failure).to_contain_text('server declined')
             expect(prompt).to_have_count(0)
             verify('denied.txt', b'original')
 
             # An already-open document must keep its draft when save policy changes.
-            app.application('Text Editor')
-            expect(text).to_have_value('Text Editor change\n')
+            open_code('text.txt')
+            expect(text).to_have_value('Code Editor change\n')
             text.fill('unpublished edit\n')
             expect(app.page.locator('.editor-feedback:visible')).to_have_text('Unsaved changes')
             text.press('Control+s')
             expect(app.page.locator('.editor-feedback:visible')).to_contain_text('You do not have permission to save this file.')
             expect(prompt).to_have_count(0)
             expect(text).to_have_value('unpublished edit\n')
-            verify('text.txt', b'Text Editor change')
+            verify('text.txt', b'Code Editor change')
 
             passwordless = peer.data['username'] + ' ALL=(root) NOPASSWD: ALL\n'
             wsl('printf %s ' + q(passwordless) + ' > ' + q(peer.root + '/private/sudoers'))
@@ -137,4 +125,4 @@ def exercise(out):
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='arcnix-editor-auth-', ignore_cleanup_errors=True) as tmp:
         exercise(Path(tmp))
-    print('SSH Text Editor and Code Editor authorization passed.')
+    print('SSH Code Editor authorization passed.')

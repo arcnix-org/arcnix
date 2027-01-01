@@ -9,7 +9,6 @@ use crate::*;
 
 const APPS: &[FileApp] = if cfg!(any(windows, target_os = "linux")) {
     &[
-        FileApp::TextEditor,
         FileApp::Code,
         FileApp::Player,
         FileApp::ImageViewer,
@@ -19,7 +18,6 @@ const APPS: &[FileApp] = if cfg!(any(windows, target_os = "linux")) {
     ]
 } else {
     &[
-        FileApp::TextEditor,
         FileApp::Code,
         FileApp::Player,
         FileApp::ImageViewer,
@@ -30,8 +28,7 @@ const APPS: &[FileApp] = if cfg!(any(windows, target_os = "linux")) {
 
 fn label(app: FileApp) -> &'static str {
     match app {
-        FileApp::TextEditor => "Text Editor",
-        FileApp::Code => server_desktop::app_label(WorkspacePage::Code),
+        FileApp::Code => "Code Editor",
         FileApp::Player => "Player",
         FileApp::PdfReader => server_desktop::app_label(WorkspacePage::PdfReader),
         FileApp::Office => server_desktop::app_label(WorkspacePage::Office),
@@ -42,8 +39,7 @@ fn label(app: FileApp) -> &'static str {
 
 fn icon(app: FileApp) -> Icon {
     match app {
-        FileApp::TextEditor => Icon::Edit,
-        FileApp::Code => Icon::Code,
+        FileApp::Code => Icon::Edit,
         FileApp::Player => Icon::Play,
         FileApp::ImageViewer => Icon::Image,
         FileApp::PdfReader => Icon::File,
@@ -53,13 +49,13 @@ fn icon(app: FileApp) -> Icon {
 }
 
 const BROWSER_EXTENSIONS: &[&str] = &["htm", "html", "xhtml"];
-// HTML keeps the browser default. Text formats, including TypeScript, use Text Editor.
+// HTML keeps the browser default. Text formats, including TypeScript, use Code Editor.
 const SUGGESTED_ORDER: &[FileApp] = &[
     FileApp::Browser,
     FileApp::ImageViewer,
     FileApp::PdfReader,
     FileApp::Office,
-    FileApp::TextEditor,
+    FileApp::Code,
     FileApp::Player,
 ];
 
@@ -150,7 +146,7 @@ static BUILT_IN: LazyLock<BTreeMap<&'static str, BTreeSet<FileApp>>> = LazyLock:
         .iter()
         .chain(SOURCE_EXTENSIONS)
         .copied()
-        .flat_map(|ext| [(FileApp::TextEditor, ext), (FileApp::Code, ext)])
+        .map(|ext| (FileApp::Code, ext))
         .chain([(FileApp::PdfReader, "pdf")])
         .chain(
             office_reader::EXTENSIONS
@@ -184,12 +180,12 @@ fn known_text_name(path: &str) -> bool {
 }
 
 fn known(path: &str, app: FileApp) -> bool {
-    (matches!(app, FileApp::TextEditor | FileApp::Code) && known_text_name(path))
+    (matches!(app, FileApp::Code) && known_text_name(path))
         || extension(path).is_some_and(|ext| built_in(&ext, app))
 }
 
 pub(crate) fn is_text_file(path: &str) -> bool {
-    known(path, FileApp::TextEditor)
+    known(path, FileApp::Code)
 }
 
 fn explicit_default(settings: &AppSettings, ext: &str) -> Option<FileApp> {
@@ -215,7 +211,7 @@ fn default_app(s: &State, path: &str) -> Option<FileApp> {
     {
         return Some(app);
     }
-    known_text_name(path).then_some(FileApp::TextEditor)
+    known_text_name(path).then_some(FileApp::Code)
 }
 
 fn default_for_extension(s: &State, ext: &str) -> Option<FileApp> {
@@ -247,7 +243,7 @@ pub(crate) fn menu(
     file_list: bool,
 ) -> impl Widget {
     let state = ui.state;
-    let available = state.map(|s| s.file_pending.is_none() && code_workbench::available(s));
+    let available = state.map(|s| s.file_pending.is_none() && file_open::can_open(s));
     when(
         state.map({
             let path = path.clone();
@@ -419,17 +415,14 @@ fn set_default(ui: &Ui, ext: &str, app: Option<FileApp>) {
 }
 
 pub(crate) fn launch(ui: &Ui, path: &str, app: FileApp) {
-    if ui.state.with(|s| office_sync::uploading(s, path))
-        || !ui.state.with(code_workbench::available)
-    {
+    if ui.state.with(|s| office_sync::uploading(s, path)) || !ui.state.with(file_open::can_open) {
         return;
     }
     if !ui.state.with(|s| available_app(s, app)) {
         return;
     }
     match app {
-        FileApp::TextEditor => text_editor::open(ui, path),
-        FileApp::Code => code_workbench::open(ui, path),
+        FileApp::Code => code_editor::open(ui, path),
         FileApp::Player => ui.player.open(ui, path),
         FileApp::ImageViewer => image_viewer::open(ui, path),
         FileApp::PdfReader => pdf_reader::open(ui, path),
@@ -450,7 +443,7 @@ pub(crate) fn open(ui: &Ui, path: &str) {
 }
 
 pub(crate) fn choose(ui: &Ui, path: &str) {
-    if !ui.state.with(code_workbench::available) {
+    if !ui.state.with(file_open::can_open) {
         return;
     }
     let selected = ui.state.with(|s| default_app(s, path));
@@ -967,4 +960,8 @@ pub(crate) fn settings_dialog(ui: Ui) -> impl Widget {
             )
         },
     )
+}
+
+pub(crate) fn can_open(s: &State) -> bool {
+    s.connected && s.sftp_available && s.dialog.is_none() && !s.system_task_running
 }

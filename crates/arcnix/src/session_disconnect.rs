@@ -31,7 +31,7 @@ impl SessionMut<'_> {
         if *self.system_task_running {
             return Err("系统软件任务正在执行，请等待完成后断开连接");
         }
-        text_editor::cancel(self);
+        code_editor::cancel(self);
         file_context::cancel_deletion(self.deletion.as_ref());
         file_properties::cancel(self.properties.as_ref());
         Ok(())
@@ -105,7 +105,6 @@ impl SessionMut<'_> {
         *self.remote_request = 0;
         self.trash[1] = Default::default();
         self.reset_connection_apps();
-        *self.code = Default::default();
         *self.metrics = Default::default();
         *self.system_logs = Default::default();
         self.session_rules.clear();
@@ -156,7 +155,7 @@ impl SessionMut<'_> {
         *self.connecting_with_saved_credential = false;
         self.file_browser.reset_session();
         *self.software = Default::default();
-        text_editor::disconnect(self);
+        code_editor::disconnect(self);
         *self.operations = Default::default();
         self.clear_connection();
         self.workbench.reset_open_windows();

@@ -69,7 +69,13 @@ fn tools() -> Result<()> {
         python(&["tools/file_helper_check.py"])?;
         python(&["-B", "tools/apt_mirror_test.py"])?;
     }
-    run("node", &["--test", "tools/monaco/requests.test.js"])
+    for script in ["glitty.js", "terminal.js", "devet-events.js"] {
+        run(
+            "node",
+            &["--check", &format!("crates/arcnix/assets/{script}")],
+        )?;
+    }
+    Ok(())
 }
 
 fn task(args: &[&str]) -> Result<()> {

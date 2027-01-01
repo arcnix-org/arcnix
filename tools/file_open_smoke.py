@@ -72,6 +72,10 @@ def main():
                 expect(apps).to_be_hidden()
                 expect(associated_app(association, app_name)).to_contain_text('Added manually')
 
+            def close_editor():
+                page.get_by_role('dialog', name='Code Editor', exact=True).get_by_role(
+                    'button', name='Close dialog', exact=True).click()
+
             def right_click(name):
                 app.workspace('Transfer files')
                 app.file(name).click(button='right')
@@ -93,7 +97,7 @@ def main():
             video = player.locator('video')
             eventually(lambda: video.evaluate('video => video.readyState >= 2 && video.videoWidth === 320'))
             eventually(lambda: associations().get('webm', {}).get('opened_with') == ['player'])
-            expect(page.locator('.desktop-window.app-code')).to_have_count(0)
+            expect(page.locator('.desktop-window.app-editor')).to_have_count(0)
 
             app.workspace('Transfer files')
             app.file('native.avi').dblclick()
@@ -104,8 +108,9 @@ def main():
             expect(submenu.get_by_role('button', name='Code Editor', exact=True)).to_have_count(0)
             app.action('Choose another app')
             select_app('Code Editor')
-            expect(app.code().locator('.view-lines')).to_contain_text('Unrecognized extension')
+            expect(app.code().locator('.editor-code-lines')).to_contain_text('Unrecognized extension')
             eventually(lambda: associations().get('customnote', {}).get('opened_with') == ['code'])
+            close_editor()
             right_click('notes.customnote')
             show_submenu()
             expect(submenu.get_by_role('button', name='Code Editor', exact=True)).to_be_visible()
@@ -115,7 +120,8 @@ def main():
             app.file('unknown-name').dblclick()
             expect(chooser.get_by_role('button', name='Set as default and open', exact=True)).to_have_count(0)
             select_app('Code Editor')
-            expect(app.code().locator('.view-lines')).to_contain_text('No extension')
+            expect(app.code().locator('.editor-code-lines')).to_contain_text('No extension')
+            close_editor()
             right_click('unknown-name')
             show_submenu()
             expect(submenu.get_by_role('button', name='Code Editor', exact=True)).to_have_count(0)
@@ -127,11 +133,10 @@ def main():
 
             right_click('source.ts')
             show_submenu()
-            expect(submenu.get_by_role('button', name='Text Editor', exact=True)).to_be_visible()
             expect(submenu.get_by_role('button', name='Code Editor', exact=True)).to_be_visible()
             expect(submenu.get_by_role('button', name='Player', exact=True)).to_be_visible()
-            app.action('Text Editor')
-            contents = page.get_by_role('dialog', name='Text Editor', exact=True).get_by_role(
+            app.action('Code Editor')
+            contents = page.get_by_role('dialog', name='Code Editor', exact=True).get_by_role(
                 'textbox', name='File contents', exact=True)
             expect(contents).to_have_value(re.compile('const greeting'))
             contents.press('Control+End')
@@ -140,7 +145,7 @@ def main():
             contents.press('Control+s')
             eventually(lambda: (peer.root / 'source.ts').read_bytes() ==
                        b'const greeting: string = "hello";\n// second line')
-            page.get_by_role('dialog', name='Text Editor', exact=True).get_by_role(
+            page.get_by_role('dialog', name='Code Editor', exact=True).get_by_role(
                 'button', name='Close dialog', exact=True,
             ).click()
 
@@ -184,7 +189,7 @@ def main():
             expect(associated_app(association, 'Player')).to_contain_text('Built-in support')
             association.get_by_role('button', name='Add another app', exact=True).click()
             apps = association.get_by_role('group', name='Apps to add', exact=True)
-            expect(apps.get_by_role('button')).to_have_text(['Text Editor', 'Code Editor', 'Image Viewer', 'PDF Reader', 'Office', 'Browser'])
+            expect(apps.get_by_role('button')).to_have_text(['Code Editor', 'Image Viewer', 'PDF Reader', 'Office', 'Browser'])
             apps.get_by_role('button', name='Code Editor', exact=True).click()
             association.get_by_role('button', name='Cancel', exact=True).click()
             expect(apps).to_be_hidden()
@@ -193,12 +198,11 @@ def main():
             eventually(lambda: associations().get('m2ts') == {'added_apps': ['code']})
             expect(associated_app(association, 'Player')).to_contain_text('Default app')
             association.get_by_role('button', name='Add another app', exact=True).click()
-            expect(apps.get_by_role('button')).to_have_text(['Text Editor', 'Image Viewer', 'PDF Reader', 'Office', 'Browser'])
+            expect(apps.get_by_role('button')).to_have_text(['Image Viewer', 'PDF Reader', 'Office', 'Browser'])
             association.get_by_role('button', name='Close dialog', exact=True).click()
             search_extensions('.HTML')
             expect(extension_row('html').locator('.file-association-current')).to_have_text('Browser')
             expect(extension_row('html').locator('.file-association-other-apps')).to_contain_text('Code Editor')
-            expect(extension_row('html').locator('.file-association-other-apps')).to_contain_text('Text Editor')
             extension_row('html').click()
             associated_app(association, 'Code Editor').get_by_role('button', name='Use as default', exact=True).click()
             eventually(lambda: associations().get('html', {}).get('default') == 'code')
@@ -231,8 +235,9 @@ def main():
             page.keyboard.press('Escape')
             app.workspace('Transfer files')
             app.file('page.html').dblclick()
-            expect(page.locator('.desktop-window.app-code.active')).to_be_visible()
-            expect(app.code().locator('.view-lines')).to_contain_text('Rendered HTML')
+            expect(page.locator('.remote-editor-modal')).to_be_visible()
+            expect(app.code().locator('.editor-code-lines')).to_contain_text('Rendered HTML')
+            close_editor()
             right_click('page.html')
             show_submenu().get_by_role('button', name='Choose another app', exact=True).click()
             select_app('Browser')
@@ -316,7 +321,8 @@ def main():
             association = page.get_by_role('dialog', name='File association', exact=True)
             app.connect()
             app.file('page.html').dblclick()
-            expect(page.locator('.desktop-window.app-code.active')).to_be_visible()
+            expect(page.locator('.remote-editor-modal')).to_be_visible()
+            close_editor()
             app.application('Settings')
             page.locator('.desktop-settings-page').get_by_role('button', name='Default apps', exact=True).click()
             search_extensions('reportdoc')

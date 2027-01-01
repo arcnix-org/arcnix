@@ -209,7 +209,7 @@ const arcnixKeys = (() => {
         }
 
         if (target === canvas && chord === 'Enter') {
-            const terminal = desktop.querySelector('.desktop-window.active .terminal-module:not(.hidden) .xterm-helper-textarea');
+            const terminal = desktop.querySelector('.desktop-window.active .terminal-module:not(.hidden) .glitty textarea');
             if (terminal) {
                 event.preventDefault();
                 event.stopImmediatePropagation();

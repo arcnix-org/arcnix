@@ -152,7 +152,7 @@ class EditorMetricsTests(unittest.TestCase):
     def test_same_host_cycles_preserve_the_first_two_opens_and_signed_idle_deltas(self):
         app, probe, code = Mock(), Mock(), Mock()
         probe.read_bytes.return_value = metrics.SOURCE
-        code.is_closed.return_value = True
+        code.locator.return_value.count.return_value = 0
 
         def point(size):
             return dict(host_bytes=size, webview_bytes=size * 2, tree_bytes=size * 3)
@@ -182,9 +182,10 @@ class EditorMetricsTests(unittest.TestCase):
 
     def test_snapshots_count_only_live_editor_pages_and_reject_incomplete_reads(self):
         app = Mock()
+        app.page.locator.return_value.count.return_value = 1
         app.browser.contexts = [
-            Mock(pages=[Mock(url="http://arcnixcode.localhost/", is_closed=lambda: False),
-                        Mock(url="http://arcnixcode.localhost/old", is_closed=lambda: True)]),
+            Mock(pages=[Mock(url="http://arcnix.localhost/", is_closed=lambda: False),
+                        Mock(url="http://arcnix.localhost/old", is_closed=lambda: True)]),
             Mock(pages=[Mock(url="http://arcnix.localhost/", is_closed=lambda: False)]),
         ]
 
@@ -203,7 +204,7 @@ class EditorMetricsTests(unittest.TestCase):
     def test_idle_page_retention_is_recorded_before_waiting_for_final_close(self):
         app, probe, code = Mock(), Mock(), Mock()
         probe.read_bytes.return_value = metrics.SOURCE
-        code.is_closed.side_effect = [False, False, True, True]
+        code.locator.return_value.count.side_effect = [1, 0]
         row = dict(host_bytes=1, webview_bytes=2, tree_bytes=3)
         opened = (code, dict(webview_count=2, inaccessible_samples=0))
         with (patch.object(metrics, "snapshot", return_value=row),
@@ -211,7 +212,7 @@ class EditorMetricsTests(unittest.TestCase):
               patch.object(metrics, "close_editor")):
             report = metrics.editor_cycles(app, probe, Mock(), cycles=2)
         self.assertEqual([item["editor_page_closed"] for item in report["cycles"]], [False, True])
-        code.wait_for_event.assert_called_once_with("close", timeout=10000)
+        self.assertEqual(code.locator.return_value.wait_for.call_count, 2)
 
     def test_cli_rejects_invalid_retention_settings_before_starting_the_desktop(self):
         for args in (["--cycles", "1"], ["--idle-ms", "20"], ["--cycles", "3", "--idle-ms", "0"]):
