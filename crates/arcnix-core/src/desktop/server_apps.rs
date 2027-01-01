@@ -47,7 +47,7 @@ pub struct Applications {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct DesktopPreferences {
     pub version: u8,
     pub theme: Theme,
@@ -74,18 +74,23 @@ pub struct DesktopPreferences {
     pub browser_bookmarks: Vec<crate::desktop::browser::Bookmark>,
     #[serde(skip_serializing_if = "crate::desktop::desktop_customization::Appearance::is_default")]
     pub appearance: crate::desktop::desktop_customization::Appearance,
+    // Keep additive fields from newer clients across read/modify/write cycles.
+    #[serde(flatten)]
+    pub extensions: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DesktopAppSettings {
     pub terminal: TerminalAppearance,
     pub editor: EditorSettings,
     pub player: PlayerSettings,
+    #[serde(flatten)]
+    pub extensions: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TerminalAppearance {
     #[serde(skip_serializing_if = "system_theme")]
     pub theme: Theme,
@@ -101,6 +106,8 @@ pub struct TerminalAppearance {
     pub cursor_blink: bool,
     #[serde(skip_serializing_if = "enabled")]
     pub suggestions: bool,
+    #[serde(flatten)]
+    pub extensions: BTreeMap<String, serde_json::Value>,
 }
 
 fn system_theme(theme: &Theme) -> bool {
@@ -167,6 +174,7 @@ impl Default for TerminalAppearance {
             cursor_style: CursorStyle::Block,
             cursor_blink: true,
             suggestions: true,
+            extensions: BTreeMap::new(),
         }
     }
 }
@@ -205,8 +213,8 @@ impl TabWidth {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EditorSettings {
     #[serde(skip_serializing_if = "is_default")]
     pub theme: EditorTheme,
@@ -221,6 +229,8 @@ pub struct EditorSettings {
     pub breadcrumbs: bool,
     pub font_size: u8,
     pub line_numbers: bool,
+    #[serde(flatten)]
+    pub extensions: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for EditorSettings {
@@ -234,15 +244,18 @@ impl Default for EditorSettings {
             auto_indent: true,
             active_line: true,
             breadcrumbs: true,
+            extensions: BTreeMap::new(),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PlayerSettings {
     pub volume: u8,
     pub speed: u16,
+    #[serde(flatten)]
+    pub extensions: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for PlayerSettings {
@@ -250,6 +263,7 @@ impl Default for PlayerSettings {
         Self {
             volume: 100,
             speed: 100,
+            extensions: BTreeMap::new(),
         }
     }
 }
@@ -347,7 +361,7 @@ impl DesktopApp {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default)]
 pub struct DesktopWindow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounds: Option<WindowBounds>,
@@ -356,7 +370,6 @@ pub struct DesktopWindow {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct WindowBounds {
     pub x: i32,
     pub y: i32,
@@ -367,7 +380,6 @@ pub struct WindowBounds {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct WindowWorkArea {
     pub width: u32,
     pub height: u32,
@@ -390,7 +402,7 @@ impl WindowBounds {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default)]
 pub struct FilesPreferences {
     #[serde(default)]
     pub sidebar_hidden: bool,
@@ -400,6 +412,8 @@ pub struct FilesPreferences {
     pub colors: BTreeMap<String, FolderColor>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub folder_icons: BTreeMap<String, String>,
+    #[serde(flatten)]
+    pub extensions: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -440,6 +454,7 @@ impl FilesPreferences {
             && self.favorites.is_empty()
             && self.colors.is_empty()
             && self.folder_icons.is_empty()
+            && self.extensions.is_empty()
     }
     pub fn validate_path(path: &str) -> Result<()> {
         ensure!(
@@ -500,14 +515,13 @@ impl FilesPreferences {
     }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default)]
 pub struct TerminalLayout {
     pub tabs: Vec<TerminalTab>,
     pub active: String,
     pub maximized: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TerminalTab {
     pub id: String,
     pub name: Option<String>,
@@ -566,6 +580,7 @@ impl Default for DesktopPreferences {
             files: Default::default(),
             browser_bookmarks: Vec::new(),
             appearance: Default::default(),
+            extensions: BTreeMap::new(),
         }
     }
 }
@@ -1101,6 +1116,43 @@ mod tests {
     }
 
     #[test]
+    fn additive_settings_survive_edits_and_missing_fields_use_defaults() -> Result<()> {
+        let mut prefs = parse_preferences(
+            r#"{
+            "theme":"Dark", "future":42,
+            "app_settings":{
+                "editor":{"font_size":16,"future_option":{"enabled":true}},
+                "terminal":{"later":true}, "player":{"later":false}
+            },
+            "terminal":{}, "files":{"later":1}
+        }"#,
+        )?;
+        assert_eq!(prefs.theme, Theme::Dark);
+        assert_eq!(prefs.app_settings.editor.font_size, 16);
+        assert!(prefs.app_settings.editor.line_numbers);
+        assert_eq!(
+            prefs.app_settings.editor.font_family,
+            TerminalFont::Automatic
+        );
+        assert_eq!(prefs.app_settings.player.volume, 100);
+        prefs.resource_interval_seconds = Some(5);
+        let saved = serde_json::to_value(&prefs)?;
+        assert_eq!(saved["future"], 42);
+        assert_eq!(
+            saved["app_settings"]["editor"]["future_option"]["enabled"],
+            true
+        );
+        assert_eq!(saved["files"]["later"], 1);
+        assert_eq!(parse_preferences(&saved.to_string())?, prefs);
+        let packet = crate::desktop::desktop_storage::encode(&prefs)?;
+        let loaded = crate::desktop::desktop_storage::decode(&packet)?;
+        assert_eq!(loaded.app_settings, prefs.app_settings);
+        assert_eq!(loaded.files, prefs.files);
+        assert_eq!(loaded.extensions, prefs.extensions);
+        Ok(())
+    }
+
+    #[test]
     fn preferences_require_a_known_schema_and_closed_theme() {
         for empty in ["null", "{}"] {
             assert_eq!(
@@ -1117,7 +1169,7 @@ mod tests {
         for invalid in [
             r#"{"version":2,"theme":"Dark"}"#,
             r#"{"version":1,"theme":"$(echo bad)"}"#,
-            r#"{"theme":"Dark","unknown":true}"#,
+            r#"{"app_settings":{"editor":{"font_size":0}}}"#,
         ] {
             assert!(parse_preferences(invalid).is_err());
         }

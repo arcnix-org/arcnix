@@ -285,7 +285,7 @@ impl Preset {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Profile {
     overrides: BTreeMap<Action, Option<String>>,
     additions: BTreeMap<Action, Vec<String>>,
@@ -293,13 +293,17 @@ pub struct Profile {
     disabled: BTreeSet<Action>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     paste_alias_removed: bool,
+    #[serde(flatten)]
+    extensions: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct Profiles {
     windows: Profile,
     macos: Profile,
+    #[serde(flatten)]
+    extensions: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -313,8 +317,9 @@ impl<'de> Deserialize<'de> for Shortcuts {
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum Stored {
-            Profiles(Profiles),
+            // A defaulted profile would also accept the legacy action map.
             Legacy(BTreeMap<Action, Option<String>>),
+            Profiles(Profiles),
         }
         Ok(Self(match Stored::deserialize(deserializer)? {
             Stored::Profiles(profiles) => profiles,
@@ -326,6 +331,7 @@ impl<'de> Deserialize<'de> for Shortcuts {
                 Profiles {
                     windows: profile.clone(),
                     macos: profile,
+                    ..Default::default()
                 }
             }
         }))

@@ -1620,7 +1620,7 @@ pub(crate) fn window_page(ui: Ui, window: u32) -> impl Widget {
 fn preview(state: Cage<State>) -> impl Widget {
     col()
         .class(state.map(|s| {
-            let prefs = server_apps_ui::current(s).app_settings.terminal;
+            let prefs = &server_apps_ui::current(s).app_settings.terminal;
             let scheme = if prefs.theme.is_dark(s.system_dark) {
                 "theme-dark"
             } else {
@@ -1634,7 +1634,7 @@ fn preview(state: Cage<State>) -> impl Widget {
             format!("terminal-module terminal-preview {scheme}{palette}")
         }))
         .style(state.map(|s| {
-            let prefs = server_apps_ui::current(s).app_settings.terminal;
+            let prefs = &server_apps_ui::current(s).app_settings.terminal;
             use glory::style::{Family, Style};
             let families = prefs.font_family.css().split(',').filter_map(|family| {
                 let family = family.trim().trim_matches('"');
