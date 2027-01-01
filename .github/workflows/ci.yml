@@ -300,7 +300,10 @@ jobs:
 
   copilot:
     name: Copilot release build (Apple silicon)
-    runs-on: macos-15
+    runs-on: >-
+      ${{ github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+          vars.MACOS_ARM64_RUNNER || 'macos-15' }}
     timeout-minutes: 90
     env:
       MACOSX_DEPLOYMENT_TARGET: '13.0'
