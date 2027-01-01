@@ -12,7 +12,7 @@
         let max = Math.min(server ? 480 : 420, Math.floor(body.clientWidth * (server ? 0.45 : 0.48)));
         // A docked copilot panel and the workspace keep 660 px between them (style.css): the
         // server sidebar may grow only into what the main panel has beyond that.
-        const main = server && body.querySelector(':scope > .main-panel');
+        const main = server ? body.querySelector(':scope > .main-panel') : null;
         const panel = main?.querySelector('.copilot-panel');
         if (panel && getComputedStyle(panel).position !== 'absolute') {
             max = Math.min(max, Math.floor(width + main.getBoundingClientRect().width / scale - 660));
