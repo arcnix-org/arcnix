@@ -50,7 +50,8 @@ def check_default_terminal_profile(app):
     window.get_by_role('button', name='Close terminal settings', exact=True).click()
     window.locator('.terminal-new-tab').click()
     expect(window.locator('.terminal-status')).to_have_text('Command Prompt', timeout=15000)
-    window.locator('.glitty textarea:visible').first.focus()
+    window.locator('.glitty-lines:visible').first.click()
+    expect(window.locator('.glitty textarea:visible').first).to_be_focused()
     page.keyboard.type('echo %COMSPEC%')
     page.keyboard.press('Enter')
     expect(window.locator('.glitty-lines:visible').first).to_contain_text(

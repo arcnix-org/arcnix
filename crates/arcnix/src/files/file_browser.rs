@@ -1220,6 +1220,8 @@ pub(crate) fn accept_children(
             .filter(|d| d.awaiting(serial))
     {
         directory.listed(entries);
+    } else if remote && s.desktop_editor.explorer.awaiting(&parent, serial) {
+        s.desktop_editor.explorer.listed(parent, entries);
     } else if remote && s.workbench.files.awaiting_refresh(serial) {
         s.workbench.files.refreshed(serial, &parent, entries);
     } else {
