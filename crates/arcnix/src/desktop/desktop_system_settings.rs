@@ -215,6 +215,13 @@ fn clock_shows_seconds(s: &State) -> bool {
         .unwrap_or_else(|| !side_dock(s))
 }
 
+fn clock_locale(s: &State) -> &'static str {
+    match language(s) {
+        Language::English => "en-US",
+        Language::SimplifiedChinese => "zh-CN",
+    }
+}
+
 pub(crate) fn clock_options_data(s: &State) -> String {
     let clock = server_apps_ui::current(s).clock;
     let format = if clock_format(s) == ClockFormat::TwelveHour {
@@ -222,10 +229,7 @@ pub(crate) fn clock_options_data(s: &State) -> String {
     } else {
         "h23"
     };
-    let locale = match language(s) {
-        Language::English => "en-US",
-        Language::SimplifiedChinese => "zh-CN",
-    };
+    let locale = clock_locale(s);
     format!(
         "{locale},{format},{},{},{}",
         clock.show_weekday,
@@ -234,13 +238,112 @@ pub(crate) fn clock_options_data(s: &State) -> String {
     )
 }
 
-pub(crate) fn clock_view(class: &'static str) -> impl Widget {
-    col().class(class).name(i18n::bind("Server time")).fill((
-        text().class("desktop-panel-time").content(""),
-        text().class("desktop-panel-weekday").content(""),
-        text().class("desktop-panel-date").content(""),
-        text().class("desktop-clock-tooltip").content(""),
-    ))
+fn clock_text(s: &State, preview: bool) -> [String; 3] {
+    let Some(now) = s.native_tick else {
+        return Default::default();
+    };
+    let Some((_, sample)) = &s.server_apps.clock else {
+        return ["—".into(), String::new(), String::new()];
+    };
+    let elapsed = s
+        .server_apps
+        .clock_received_at
+        .map_or(0, |at| now.saturating_duration_since(at).as_secs() as i64);
+    let seconds = sample
+        .unix_seconds
+        .saturating_add(i64::from(sample.offset_minutes) * 60)
+        .saturating_add(elapsed);
+    let Ok(t) = time::OffsetDateTime::from_unix_timestamp(seconds) else {
+        return Default::default();
+    };
+    let clock = server_apps_ui::current(s).clock;
+    let compact = !preview && side_dock(s);
+    let twelve = clock_format(s) == ClockFormat::TwelveHour;
+    let hour = if twelve {
+        (t.hour() + 11) % 12 + 1
+    } else {
+        t.hour()
+    };
+    let mut label = if compact {
+        format!("{hour:02}:{:02}", t.minute())
+    } else {
+        format!("{hour}:{:02}", t.minute())
+    };
+    if preview || clock_shows_seconds(s) {
+        label.push_str(&format!(":{:02}", t.second()));
+    }
+    if twelve {
+        label.push_str(if t.hour() < 12 { " AM" } else { " PM" });
+    }
+    let (m, d, y) = (t.month() as u8, t.day(), t.year());
+    let zh = language(s) == Language::SimplifiedChinese;
+    let date = if !preview && !clock.show_date {
+        String::new()
+    } else if compact {
+        format!("{m:02}/{d:02}")
+    } else if zh {
+        format!("{y}/{m}/{d}")
+    } else {
+        format!("{m}/{d}/{y}")
+    };
+    let weekday = if !preview && clock.show_weekday {
+        let labels = if zh {
+            ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+        } else {
+            ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+        };
+        labels[t.weekday().number_days_from_monday() as usize].into()
+    } else {
+        String::new()
+    };
+    [label, weekday, date]
+}
+
+pub(crate) fn clock_view(state: Cage<State>, class: &'static str) -> impl Widget {
+    let preview = class.contains("desktop-time-preview");
+    let parts = state.map(move |s| clock_text(s, preview));
+    let part = move |index: usize| state.map(move |_| parts.with(|labels| labels[index].clone()));
+    col()
+        .class(class)
+        .semantics(state.map(|s| {
+            use glory::render::{Direction, Environment, LanguageTag, Semantics};
+            Some(Box::new(Semantics {
+                environment: Some(Environment {
+                    direction: Direction::Ltr,
+                    language: LanguageTag::new(clock_locale(s)).expect("supported clock locale"),
+                }),
+                ..Default::default()
+            }))
+        }))
+        .name(i18n::bind("Server time"))
+        .fill((
+            text().class("desktop-panel-time").content(part(0)),
+            text().class("desktop-panel-weekday").content(part(1)),
+            text().class("desktop-panel-date").content(part(2)),
+            text().class("desktop-clock-tooltip").content(""),
+        ))
+}
+
+#[test]
+fn native_clock_uses_the_server_offset_and_elapsed_time() {
+    let mut s = State::new(AppConfig::default(), String::new(), String::new());
+    s.config.settings.language = Some(Language::SimplifiedChinese);
+    let at = std::time::Instant::now();
+    s.server_apps.clock = Some((
+        1,
+        arcnix_core::desktop::server_apps::ClockSample {
+            unix_seconds: 86399,
+            offset_minutes: 480,
+            zone: None,
+        },
+    ));
+    s.server_apps.clock_received_at = Some(at);
+    assert_eq!(
+        clock_text(&s, true),
+        [String::new(), String::new(), String::new()]
+    );
+    s.native_tick = Some(at + std::time::Duration::from_secs(2));
+    assert_eq!(clock_text(&s, true), ["8:00:01", "", "1970/1/2"]);
 }
 
 fn system_time_zone(s: &State) -> Option<&TimeZones> {
@@ -385,7 +488,7 @@ pub(crate) fn date_time(ui: Ui) -> impl Widget {
                 .fill((
                     settings_row(
                         "Current date and time",
-                        clock_view("desktop-panel-clock desktop-time-preview"),
+                        clock_view(state, "desktop-panel-clock desktop-time-preview"),
                     ),
                     when(state.map(|s| system_time_zone(s).is_some()), move || {
                         settings_row("Time zone", time_zone_controls(choose_zone.clone()))

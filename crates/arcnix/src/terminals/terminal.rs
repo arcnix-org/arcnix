@@ -7,6 +7,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod native;
 use super::glitty::Grid;
 use super::terminal_colors;
 use crate::i18n::desktop as i18n;
@@ -74,6 +75,8 @@ pub struct SessionState {
     paste_revision: u64,
     /// Press Enter after the paste: a quick command run from the panel.
     submit: bool,
+    range: native::Range,
+    preedit: String,
     selected: bool,
     input_ack: u64,
     input_port: Option<terminal_worker::InputPort>,
@@ -90,6 +93,7 @@ pub struct SessionState {
 }
 #[derive(Clone, Default)]
 pub struct TerminalState {
+    native_focus: Option<(glory::render::NodeId, u32)>,
     pub(crate) groups: window_tabs::Groups,
     active: SessionState,
     background: Vec<SessionState>,
@@ -811,6 +815,10 @@ impl Ui {
     pub(crate) fn terminal_ui_command(&self, id: u64, kind: &str) {
         self.state.revise(|s| {
             if s.terminal.id == id && id > 0 {
+                if s.native_tick.is_some() && kind == "select_all" {
+                    s.terminal.active.select_frame(native::Range::all());
+                    return;
+                }
                 s.terminal.command_revision += 1;
                 s.terminal.command = Some(UiCommand {
                     revision: s.terminal.command_revision,
@@ -851,11 +859,9 @@ impl Ui {
     }
     /// Type `text` into the active terminal, and press Enter when `submit`.
     pub(crate) fn stage_terminal_input(&self, text: String, submit: bool) {
-        self.state.revise(|s| {
-            s.terminal.paste_revision += 1;
-            s.terminal.paste = text;
-            s.terminal.submit = submit;
-        });
+        if !self.state.revise(|s| stage_input(s, text, submit)) {
+            self.error("Terminal input buffer is full");
+        }
     }
     fn terminal_paste(&self, id: u64) {
         if !self
@@ -1006,6 +1012,9 @@ impl SessionState {
         if self.packets.is_empty()
             && let Some(data) = self.grid.as_ref().and_then(Grid::take)
         {
+            if self.range != native::Range::default() {
+                self.select_frame(native::Range::default());
+            }
             self.sequence += 1;
             self.packets.push_back(Packet {
                 id: self.sequence,
@@ -1076,6 +1085,58 @@ pub(crate) fn update(s: &mut SessionMut<'_>, event: TerminalEvent) -> Option<(St
         _ => {}
     }
     None
+}
+
+#[cfg(all(windows, feature = "native-desktop"))]
+pub(crate) fn advance_native_frames(ui: &Ui) {
+    native::flush_paste(ui);
+    let frames = ui.state.with(|s| {
+        s.terminal
+            .background
+            .iter()
+            .chain([&s.terminal.active])
+            .filter_map(|session| {
+                let packet = session.packets.front()?;
+                // Only Glitty snapshots mounted in a visible tab can advance here.
+                if packet.bytes != 0 || session.grid.is_none() {
+                    return None;
+                }
+                let window = s.terminal.groups.owner(session.id)?;
+                let page = window_tabs::page(
+                    arcnix_core::desktop::server_apps::DesktopApp::Terminal,
+                    window,
+                );
+                (s.terminal.groups.selected(window) == Some(session.id)
+                    && ((server_desktop::visible(s) && s.workbench.window_visible(page))
+                        || (visible(s) && s.terminal.groups.current == window)))
+                    .then_some((session.id, packet.id))
+            })
+            .collect::<Vec<_>>()
+    });
+    for (id, packet) in frames {
+        consume(ui, id, packet);
+    }
+}
+
+fn stage_input(s: &mut State, text: String, submit: bool) -> bool {
+    // Native key and IME events write directly to the PTY queue. Waiting for
+    // redraw here lets the next Enter overtake a paste or another paste replace it.
+    #[cfg(all(windows, feature = "native-desktop"))]
+    if s.native_tick.is_some() && native::ready_for_paste(s) {
+        let session = &mut s.terminal.active;
+        if !session.paste.is_empty() {
+            let pending = std::mem::take(&mut session.paste);
+            let run = std::mem::take(&mut session.submit);
+            if !native::write_paste(session, &pending, run) {
+                return false;
+            }
+        }
+        return native::write_paste(session, &text, submit);
+    }
+    s.terminal.paste_revision += 1;
+    s.terminal.paste = text;
+    s.terminal.submit = submit;
+    true
 }
 
 fn consume(ui: &Ui, id: u64, packet: u64) {
@@ -1177,6 +1238,10 @@ fn handle_input(ui: &Ui, json: String) {
             session.input_ack = token;
         }
     });
+    dispatch_input(ui, event, current, running);
+}
+
+fn dispatch_input(ui: &Ui, event: Input, current: u64, running: bool) {
     match event {
         Input::Context {
             id,
@@ -1706,6 +1771,9 @@ fn page(ui: Ui, window: u32) -> impl Widget {
             row().class("terminal-body").fill((
                 view()
                     .class("terminal-surface")
+                    .fill(when(state.with(|s| s.native_tick.is_some()), move || {
+                        native::surface(ui.clone(), window)
+                    }))
                     .name(i18n::bind(state.map(|_state| {
                         #[cfg(windows)]
                         if _state.local_wsl_selected() {

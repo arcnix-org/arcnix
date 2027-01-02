@@ -1178,7 +1178,6 @@ fn without_fragment(uri: &str) -> &str {
 
 fn initialize(view: &WebView, events: Events) -> windows::core::Result<()> {
     let core = view.webview();
-    let controller = view.controller();
     let requests = Rc::new(RefCell::new(BTreeMap::new()));
     // The page's own address, so a refused subresource or a request from the
     // previous page is not shown as the certificate that blocked the page.
@@ -1337,10 +1336,23 @@ fn initialize(view: &WebView, events: Events) -> windows::core::Result<()> {
                 &mut 0,
             )?;
         }
+    }
+    on_child_focus(view, move || events.send(BrowserEvent::Focus))
+}
 
+/// A child HWND receives focus independently of its parent, including when the
+/// user clicks a nested document that cannot send the top-level page's IPC.
+pub(crate) fn on_child_focus(
+    view: &WebView,
+    notify: impl Fn() + 'static,
+) -> windows::core::Result<()> {
+    let controller = view.controller();
+    // SAFETY: the live WebView owns this controller on the UI thread. The
+    // registered handler owns its callback and does not retain the controller.
+    unsafe {
         controller.add_GotFocus(
             &FocusChangedEventHandler::create(Box::new(move |_, _| {
-                events.send(BrowserEvent::Focus);
+                notify();
                 Ok(())
             })),
             &mut 0,

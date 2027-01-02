@@ -70,6 +70,8 @@ tempfile = "3"
 time = "0.3"
 tokio = "1"
 trash = "5.4"
+unicode-segmentation = "1"
+unicode-width = "0.2"
 webkit2gtk = "3"
 webview2-com = "=0.39.1"
 windows = "0.62.2"
@@ -89,13 +91,25 @@ opt-level = 2
 [profile.dev.package."sha2:0.10.9"]
 opt-level = 3
 
-# Use one coherent Glory UI stack with native window observers.
+# Use one coherent Glory UI stack with native window observers and SVG painting.
 [patch.crates-io]
-glory-apace = { git = "https://github.com/glory-rs/glory", rev = "3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39" }
-glory-core = { git = "https://github.com/glory-rs/glory", rev = "3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39" }
-glory-html = { git = "https://github.com/glory-rs/glory", rev = "3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39" }
-glory-ui = { git = "https://github.com/glory-rs/glory", rev = "3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39" }
-glory-href = { git = "https://github.com/glory-rs/glory", rev = "3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39" }
-glory-render = { git = "https://github.com/glory-rs/glory", rev = "3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39" }
-glory-runtime-types = { git = "https://github.com/glory-rs/glory", rev = "3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39" }
-glory-style = { git = "https://github.com/glory-rs/glory", rev = "3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39" }
+glory-apace = { git = "https://github.com/glory-rs/glory", rev = "e371fb4f397399ee972cb50786425694359f8627" }
+glory-core = { git = "https://github.com/glory-rs/glory", rev = "e371fb4f397399ee972cb50786425694359f8627" }
+glory-html = { git = "https://github.com/glory-rs/glory", rev = "e371fb4f397399ee972cb50786425694359f8627" }
+glory-ui = { git = "https://github.com/glory-rs/glory", rev = "e371fb4f397399ee972cb50786425694359f8627" }
+glory-href = { git = "https://github.com/glory-rs/glory", rev = "e371fb4f397399ee972cb50786425694359f8627" }
+glory-render = { git = "https://github.com/glory-rs/glory", rev = "e371fb4f397399ee972cb50786425694359f8627" }
+glory-runtime-types = { git = "https://github.com/glory-rs/glory", rev = "e371fb4f397399ee972cb50786425694359f8627" }
+glory-style = { git = "https://github.com/glory-rs/glory", rev = "e371fb4f397399ee972cb50786425694359f8627" }
+# Keep the style engine, atoms and preference store on one revision.
+stylot = { git = "https://github.com/glory-rs/stylot", rev = "e404be51cf5418628def9dd29251980fd9f1d04c" }
+stylot-atoms = { git = "https://github.com/glory-rs/stylot", rev = "e404be51cf5418628def9dd29251980fd9f1d04c" }
+stylot-dom = { git = "https://github.com/glory-rs/stylot", rev = "e404be51cf5418628def9dd29251980fd9f1d04c" }
+stylot-malloc-size-of = { git = "https://github.com/glory-rs/stylot", rev = "e404be51cf5418628def9dd29251980fd9f1d04c" }
+stylot-static-refs = { git = "https://github.com/glory-rs/stylot", rev = "e404be51cf5418628def9dd29251980fd9f1d04c" }
+apace-debug-timing = { git = "https://github.com/glory-rs/apace", rev = "86972fc7e209b464e8d41ecc7d3a3d234dda2792" }
+apace-dom = { git = "https://github.com/glory-rs/apace", rev = "86972fc7e209b464e8d41ecc7d3a3d234dda2792" }
+apace-paint = { git = "https://github.com/glory-rs/apace", rev = "86972fc7e209b464e8d41ecc7d3a3d234dda2792" }
+apace-shell = { git = "https://github.com/glory-rs/apace", rev = "86972fc7e209b464e8d41ecc7d3a3d234dda2792" }
+apace-stylo-takia = { git = "https://github.com/glory-rs/apace", rev = "86972fc7e209b464e8d41ecc7d3a3d234dda2792" }
+apace-traits = { git = "https://github.com/glory-rs/apace", rev = "86972fc7e209b464e8d41ecc7d3a3d234dda2792" }

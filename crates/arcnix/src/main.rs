@@ -260,6 +260,9 @@ fn retries_get_independent_transfer_controls() {
     assert!(!retry.discard.load(Ordering::Relaxed));
 }
 
+type ChartKey = (glory::render::NodeId, Rc<dyn Fn(&str)>);
+type ChartSource = Rc<dyn Fn(Vec<u8>) -> String>;
+
 // Keep the active workspace fields directly on State so existing bindings
 // can borrow them together. The same list defines what moves with a server.
 macro_rules! define_state {
@@ -459,6 +462,9 @@ define_state! {
         backups: backups_ui::BackupState = Default::default(),
         settings: settings::SettingsState = Default::default(),
         system_dark: bool = true,
+        chart_source: Option<ChartSource> = None,
+        chart_key: Option<ChartKey> = None,
+        native_tick: Option<std::time::Instant> = None,
         transfer_details: HashMap<String, transfer_details::Details> = Default::default(),
         file_clipboard: Option<file_actions::Clipboard> = None,
         // Relays that try a direct rsync copy first, by job id; the value
@@ -2614,6 +2620,39 @@ const APP_CSS: &str = concat!(
     include_str!("../assets/source-control.css")
 );
 
+fn wallpaper_assets() -> impl Iterator<Item = (String, &'static [u8])> {
+    use arcnix_core::desktop::desktop_theme::{BUNDLED_WALLPAPER_THUMBNAILS, BUNDLED_WALLPAPERS};
+    BUNDLED_WALLPAPERS
+        .iter()
+        .map(|&(name, bytes)| (format!("/wallpapers/{name}.webp"), bytes))
+        .chain(
+            BUNDLED_WALLPAPER_THUMBNAILS
+                .iter()
+                .map(|&(name, bytes)| (format!("/wallpapers/thumbnails/{name}.webp"), bytes)),
+        )
+}
+
+fn app_css() -> String {
+    format!(
+        // Not `@scope`: WKWebView on macOS 13 is WebKit 16, which drops the whole block.
+        "@layer sapid-settings {{ {} }}\n{}\n{}\n{}\n{}\n{}",
+        scoped_css::scope(
+            sapid::STRUCTURAL_CSS,
+            ".settings-segment-field, .settings-select-field"
+        ),
+        APP_CSS,
+        [
+            syntra_pdf_ui::TEXT_CSS,
+            &media::office_controls::css(),
+            include_str!("../assets/pdf-commands.css")
+        ]
+        .join("\n"),
+        icons::css(),
+        folder_icons::css(),
+        desktop_customization_ui::customization_css(),
+    )
+}
+
 #[derive(Debug)]
 struct UsageError(&'static str);
 
@@ -2755,7 +2794,7 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
     enum MainWindow {
         Web(Box<WindowApp>),
         #[cfg(all(windows, feature = "native-desktop"))]
-        Native(Box<glory::apace::shell::WindowApp>),
+        Native(Box<native_desktop::HostWindow>),
     }
     let web = || MainWindow::Web(Box::default());
     #[cfg(all(windows, feature = "native-desktop"))]
@@ -2772,10 +2811,15 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
             (window.app().scope(), Some(window.renderer().clone()))
         }
         #[cfg(all(windows, feature = "native-desktop"))]
-        MainWindow::Native(window) => (window.app().scope(), None),
+        MainWindow::Native(window) => (window.window.app().scope(), None),
     };
     i18n::init(scope, config.settings.resolved_language());
     let mut initial = State::new(config, local_display(&path), String::new());
+    #[cfg(all(windows, feature = "native-desktop"))]
+    if let MainWindow::Native(host) = &window {
+        initial.chart_source = Some(host.charts.clone());
+        initial.native_tick = Some(std::time::Instant::now());
+    }
     initial.settings.config_diagnostic = diagnostic;
     let state = scope.cage(initial);
     i18n::desktop::init(scope, state);
@@ -2842,6 +2886,9 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
                 }
             }
             polling.observability_tick();
+            if polling.state.with(|s| s.native_tick.is_some() && server_desktop::visible(s) && s.server_apps.clock.is_some()) {
+                polling.state.revise(|s| s.native_tick = Some(std::time::Instant::now()));
+            }
             polling.tick_desktop_clock();
             polling.tick_desktop_sync();
             wallpaper_ui::tick(&polling);
@@ -2857,14 +2904,15 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
             }
         }
     })?;
+    let root = app(ui.clone());
     let window = match window {
         #[cfg(all(windows, feature = "native-desktop"))]
-        MainWindow::Native(window) => return native_desktop::run(*window, ui),
+        MainWindow::Native(window) => return native_desktop::run(*window, ui, root),
         MainWindow::Web(window) => *window,
     };
     // Locale bindings patch the existing document. Remounting it would retire
     // live button identities while their browser activations are still queued.
-    window.mount(app(ui.clone()))?;
+    window.mount(root)?;
     #[cfg(target_os = "linux")]
     gtk::glib::set_prgname(Some("arcnix"));
     let shell = Shell::new();
@@ -2900,21 +2948,10 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
                 #[cfg(windows)]
                 drag_host,
             ))),
-            assets: arcnix_core::desktop::desktop_theme::BUNDLED_WALLPAPERS.iter()
-            .map(|(name, bytes)| {
-                (
-                    format!("/wallpapers/{name}.webp"),
-                    glory::wry::shell::Asset {
-                        mime: "image/webp".into(),
-                        bytes: bytes.to_vec(),
-                    },
-                )
-            })
-            .chain(arcnix_core::desktop::desktop_theme::BUNDLED_WALLPAPER_THUMBNAILS.iter().map(|(name, bytes)| (
-                format!("/wallpapers/thumbnails/{name}.webp"),
+            assets: wallpaper_assets().map(|(path, bytes)| (
+                path,
                 glory::wry::shell::Asset { mime: "image/webp".into(), bytes: bytes.to_vec() },
-            )))
-            .collect(),
+            )).collect(),
             asset_provider: Some(Arc::new(video_player::Assets {
                 player: ui.player.source.clone(),
                 wallpapers: wallpaper_ui::cache_root(&ui),
@@ -2965,20 +3002,7 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
             title: i18n::translate("Arcnix — 服务器管理工作台"),
             width: 1440.,
             height: 980.,
-            css: format!(
-                // Not `@scope`: WKWebView on macOS 13 is WebKit 16, which drops the whole block.
-                "@layer sapid-settings {{ {} }}\n{}\n{}\n{}\n{}\n{}",
-                scoped_css::scope(
-                    sapid::STRUCTURAL_CSS,
-                    ".settings-segment-field, .settings-select-field"
-                ),
-                APP_CSS,
-                [syntra_pdf_ui::TEXT_CSS,&media::office_controls::css(),include_str!("../assets/pdf-commands.css")].join("\n"),
-                icons::css(),
-                folder_icons::css(),
-                desktop_customization_ui::customization_css(),
-
-            ),
+            css: app_css(),
             ..Default::default()
         },
     )?;

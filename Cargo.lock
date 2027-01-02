@@ -173,6 +173,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "anyrender_svg"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "39327debd1bdca190d086c107825a5dc4c665be31e99e5c0854345a050d08cad"
+dependencies = [
+ "anyrender",
+ "image",
+ "kurbo",
+ "peniko",
+ "usvg",
+]
+
+[[package]]
 name = "anyrender_vello_hybrid"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -196,14 +209,12 @@ dependencies = [
 [[package]]
 name = "apace-debug-timing"
 version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ca2fd0316a69236961fabec82e40a506aeaf7d66a0eb4daff94c122355e3291"
+source = "git+https://github.com/glory-rs/apace?rev=86972fc7e209b464e8d41ecc7d3a3d234dda2792#86972fc7e209b464e8d41ecc7d3a3d234dda2792"
 
 [[package]]
 name = "apace-dom"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7aa3cbec6d499c32d2af9466526df34632a3fe1f263f64a3c2379db6bfd2e1f7"
+source = "git+https://github.com/glory-rs/apace?rev=86972fc7e209b464e8d41ecc7d3a3d234dda2792#86972fc7e209b464e8d41ecc7d3a3d234dda2792"
 dependencies = [
  "accesskit",
  "anyrender",
@@ -238,20 +249,22 @@ dependencies = [
  "stylot",
  "stylot-dom",
  "stylot-static-refs",
+ "svgtypes",
  "takia",
  "thin-vec",
  "thread_local",
  "url",
+ "usvg",
  "web-time",
 ]
 
 [[package]]
 name = "apace-paint"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d22681c5e67f5d991c80f6e2b325b4585e3a90c1150dd5716bc3abc7e29b882"
+source = "git+https://github.com/glory-rs/apace?rev=86972fc7e209b464e8d41ecc7d3a3d234dda2792#86972fc7e209b464e8d41ecc7d3a3d234dda2792"
 dependencies = [
  "anyrender",
+ "anyrender_svg",
  "apace-dom",
  "apace-traits",
  "bytemuck",
@@ -264,13 +277,13 @@ dependencies = [
  "smallvec",
  "stylot",
  "takia",
+ "usvg",
 ]
 
 [[package]]
 name = "apace-shell"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b9df905910efcfb8e62a8940b8a48966515026fc5419b25adbf72486c509b1d"
+source = "git+https://github.com/glory-rs/apace?rev=86972fc7e209b464e8d41ecc7d3a3d234dda2792#86972fc7e209b464e8d41ecc7d3a3d234dda2792"
 dependencies = [
  "android-activity",
  "anyrender",
@@ -289,8 +302,7 @@ dependencies = [
 [[package]]
 name = "apace-stylo-takia"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d2a70cd746f1259b43679725bf428615b395419bee4445d9e6eee554cdee28d"
+source = "git+https://github.com/glory-rs/apace?rev=86972fc7e209b464e8d41ecc7d3a3d234dda2792#86972fc7e209b464e8d41ecc7d3a3d234dda2792"
 dependencies = [
  "bitflags 2.13.2",
  "stylot",
@@ -301,8 +313,7 @@ dependencies = [
 [[package]]
 name = "apace-traits"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f282fc81605688ef0bc22e5a87ebb11d8a1c4229259adbb29d306a3b2942d86"
+source = "git+https://github.com/glory-rs/apace?rev=86972fc7e209b464e8d41ecc7d3a3d234dda2792#86972fc7e209b464e8d41ecc7d3a3d234dda2792"
 dependencies = [
  "atomic_refcell",
  "bitflags 2.13.2",
@@ -340,10 +351,12 @@ name = "arcnix"
 version = "0.9.0"
 dependencies = [
  "anyhow",
+ "anyrender",
  "arcnix-core",
  "async-channel",
  "base64 0.22.1",
  "block2",
+ "data-url",
  "devet-editor",
  "devet-explorer",
  "devet-git",
@@ -354,6 +367,7 @@ dependencies = [
  "flate2",
  "glitty-core",
  "glory",
+ "glory-apace",
  "gtk",
  "kartis",
  "keyring",
@@ -381,6 +395,8 @@ dependencies = [
  "tao",
  "tempfile",
  "time",
+ "unicode-segmentation",
+ "unicode-width",
  "webkit2gtk",
  "webview2-com",
  "windows",
@@ -1849,6 +1865,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "fontconfig-parser"
+version = "0.5.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371ed091fc542446597d799cc6fe2839f763edd49b89208b4cad2973674452dd"
+dependencies = [
+ "roxmltree",
+]
+
+[[package]]
+name = "fontdb"
+version = "0.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2660c5e9157bf76d2db1294e4a9feba604ef610819a3b591088d0d8392a3290f"
+dependencies = [
+ "fontconfig-parser",
+ "log",
+ "memmap2",
+ "slotmap",
+ "tinyvec",
+]
+
+[[package]]
 name = "fontique"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2310,9 +2348,9 @@ dependencies = [
  "glory-apace",
  "glory-core",
  "glory-html",
- "glory-render 0.15.0 (git+https://github.com/glory-rs/glory?rev=3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39)",
+ "glory-render 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
  "glory-ssr",
- "glory-style 0.15.0 (git+https://github.com/glory-rs/glory?rev=3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39)",
+ "glory-style 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
  "glory-ui",
  "glory-wry",
 ]
@@ -2320,7 +2358,7 @@ dependencies = [
 [[package]]
 name = "glory-apace"
 version = "0.15.0"
-source = "git+https://github.com/glory-rs/glory?rev=3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39#3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39"
+source = "git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627#e371fb4f397399ee972cb50786425694359f8627"
 dependencies = [
  "anyrender",
  "anyrender_vello_hybrid",
@@ -2331,7 +2369,7 @@ dependencies = [
  "fontique",
  "glory-core",
  "glory-html",
- "glory-render 0.15.0 (git+https://github.com/glory-rs/glory?rev=3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39)",
+ "glory-render 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
  "glory-ui",
  "image",
  "keyboard-types",
@@ -2345,15 +2383,10 @@ dependencies = [
 [[package]]
 name = "glory-core"
 version = "0.15.0"
-source = "git+https://github.com/glory-rs/glory?rev=3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39#3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39"
+source = "git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627#e371fb4f397399ee972cb50786425694359f8627"
 dependencies = [
- "glory-runtime-types 0.15.0 (git+https://github.com/glory-rs/glory?rev=3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39)",
+ "glory-runtime-types 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
 ]
-
-[[package]]
-name = "glory-href"
-version = "0.15.0"
-source = "git+https://github.com/glory-rs/glory?rev=3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39#3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39"
 
 [[package]]
 name = "glory-href"
@@ -2361,23 +2394,18 @@ version = "0.15.0"
 source = "git+https://github.com/glory-rs/glory?rev=4803e99456b1a37d1425521e12af8aa3e274c6dc#4803e99456b1a37d1425521e12af8aa3e274c6dc"
 
 [[package]]
-name = "glory-html"
+name = "glory-href"
 version = "0.15.0"
-source = "git+https://github.com/glory-rs/glory?rev=3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39#3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39"
-dependencies = [
- "glory-href 0.15.0 (git+https://github.com/glory-rs/glory?rev=3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39)",
- "glory-render 0.15.0 (git+https://github.com/glory-rs/glory?rev=3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39)",
- "glory-style 0.15.0 (git+https://github.com/glory-rs/glory?rev=3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39)",
-]
+source = "git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627#e371fb4f397399ee972cb50786425694359f8627"
 
 [[package]]
-name = "glory-render"
+name = "glory-html"
 version = "0.15.0"
-source = "git+https://github.com/glory-rs/glory?rev=3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39#3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39"
+source = "git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627#e371fb4f397399ee972cb50786425694359f8627"
 dependencies = [
- "glory-href 0.15.0 (git+https://github.com/glory-rs/glory?rev=3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39)",
- "glory-runtime-types 0.15.0 (git+https://github.com/glory-rs/glory?rev=3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39)",
- "glory-style 0.15.0 (git+https://github.com/glory-rs/glory?rev=3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39)",
+ "glory-href 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
+ "glory-render 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
+ "glory-style 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
 ]
 
 [[package]]
@@ -2391,14 +2419,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "glory-runtime-types"
+name = "glory-render"
 version = "0.15.0"
-source = "git+https://github.com/glory-rs/glory?rev=3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39#3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39"
+source = "git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627#e371fb4f397399ee972cb50786425694359f8627"
+dependencies = [
+ "glory-href 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
+ "glory-runtime-types 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
+ "glory-style 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
+]
 
 [[package]]
 name = "glory-runtime-types"
 version = "0.15.0"
 source = "git+https://github.com/glory-rs/glory?rev=4803e99456b1a37d1425521e12af8aa3e274c6dc#4803e99456b1a37d1425521e12af8aa3e274c6dc"
+
+[[package]]
+name = "glory-runtime-types"
+version = "0.15.0"
+source = "git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627#e371fb4f397399ee972cb50786425694359f8627"
 
 [[package]]
 name = "glory-ssr"
@@ -2408,14 +2446,9 @@ checksum = "e038e167f4d236c9c4447933e5bec925f472525c4e0fce524e03f9b83cd456ea"
 dependencies = [
  "glory-core",
  "glory-html",
- "glory-render 0.15.0 (git+https://github.com/glory-rs/glory?rev=3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39)",
+ "glory-render 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
  "glory-ui",
 ]
-
-[[package]]
-name = "glory-style"
-version = "0.15.0"
-source = "git+https://github.com/glory-rs/glory?rev=3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39#3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39"
 
 [[package]]
 name = "glory-style"
@@ -2423,13 +2456,18 @@ version = "0.15.0"
 source = "git+https://github.com/glory-rs/glory?rev=4803e99456b1a37d1425521e12af8aa3e274c6dc#4803e99456b1a37d1425521e12af8aa3e274c6dc"
 
 [[package]]
+name = "glory-style"
+version = "0.15.0"
+source = "git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627#e371fb4f397399ee972cb50786425694359f8627"
+
+[[package]]
 name = "glory-ui"
 version = "0.15.0"
-source = "git+https://github.com/glory-rs/glory?rev=3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39#3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39"
+source = "git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627#e371fb4f397399ee972cb50786425694359f8627"
 dependencies = [
  "glory-core",
- "glory-render 0.15.0 (git+https://github.com/glory-rs/glory?rev=3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39)",
- "glory-style 0.15.0 (git+https://github.com/glory-rs/glory?rev=3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39)",
+ "glory-render 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
+ "glory-style 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
 ]
 
 [[package]]
@@ -2441,7 +2479,7 @@ dependencies = [
  "base64 0.23.1",
  "glory-core",
  "glory-html",
- "glory-render 0.15.0 (git+https://github.com/glory-rs/glory?rev=3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39)",
+ "glory-render 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
  "glory-ui",
  "serde",
  "serde_json",
@@ -3310,7 +3348,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f3bbfca0f279b524ae7a9d47102e6d1175997d95ff5093f29cbaa0e266905c83"
 dependencies = [
  "glory",
- "glory-style 0.15.0 (git+https://github.com/glory-rs/glory?rev=3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39)",
+ "glory-style 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
  "libm",
  "spade",
 ]
@@ -6021,8 +6059,7 @@ dependencies = [
 [[package]]
 name = "stylot"
 version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51eacaf8e5a82a010f17bd4748076aaad5b0edf4549a969023f5cd593649c90f"
+source = "git+https://github.com/glory-rs/stylot?rev=e404be51cf5418628def9dd29251980fd9f1d04c#e404be51cf5418628def9dd29251980fd9f1d04c"
 dependencies = [
  "app_units",
  "arrayvec",
@@ -6081,8 +6118,7 @@ dependencies = [
 [[package]]
 name = "stylot-atoms"
 version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7bbfeb80e1609b9da71155e436bb8c7e80a743ee633c4cff20fd67c4c71a84f2"
+source = "git+https://github.com/glory-rs/stylot?rev=e404be51cf5418628def9dd29251980fd9f1d04c#e404be51cf5418628def9dd29251980fd9f1d04c"
 dependencies = [
  "stylo_atoms",
 ]
@@ -6090,8 +6126,7 @@ dependencies = [
 [[package]]
 name = "stylot-dom"
 version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e567ce2d4c975cfb93e4fab07145dd3204f70866d17697cc8cdc042c988f5de1"
+source = "git+https://github.com/glory-rs/stylot?rev=e404be51cf5418628def9dd29251980fd9f1d04c#e404be51cf5418628def9dd29251980fd9f1d04c"
 dependencies = [
  "bitflags 2.13.2",
  "stylot-malloc-size-of",
@@ -6100,8 +6135,7 @@ dependencies = [
 [[package]]
 name = "stylot-malloc-size-of"
 version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fcf2564f2bafa50195614ed4bb0db0ef1dc99bf788fd5a5e08d78d40b36803f9"
+source = "git+https://github.com/glory-rs/stylot?rev=e404be51cf5418628def9dd29251980fd9f1d04c#e404be51cf5418628def9dd29251980fd9f1d04c"
 dependencies = [
  "stylo_malloc_size_of",
 ]
@@ -6109,8 +6143,7 @@ dependencies = [
 [[package]]
 name = "stylot-static-refs"
 version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4d6a26d20babdf1c7968daca9ce26f82fa7fd0504a705ac0ad0f05619a0abb9"
+source = "git+https://github.com/glory-rs/stylot?rev=e404be51cf5418628def9dd29251980fd9f1d04c#e404be51cf5418628def9dd29251980fd9f1d04c"
 dependencies = [
  "toml",
 ]
@@ -6312,8 +6345,7 @@ dependencies = [
 [[package]]
 name = "takia"
 version = "0.17.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85fa3192fecb530d94294e86005136e89d9e7a272633605c1dfb4d0b96ccf643"
+source = "git+https://github.com/glory-rs/takia?rev=141fb0a7b600f4cda153fa3aed380f44529f352a#141fb0a7b600f4cda153fa3aed380f44529f352a"
 dependencies = [
  "serde",
  "slotmap",
@@ -6840,10 +6872,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
 
 [[package]]
+name = "unicode-script"
+version = "0.5.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa04c955db05429d464c74d495c1ee677e1866e783a4c3747f9c0cef7756cabf"
+
+[[package]]
 name = "unicode-segmentation"
 version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
+
+[[package]]
+name = "unicode-vo"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1d386ff53b415b7fe27b50bb44679e2cc4660272694b7b6f3326d8480823a94"
 
 [[package]]
 name = "unicode-width"
@@ -6888,7 +6932,11 @@ version = "0.48.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "977d0a4abdef933f424a99fe09f95576e089b90aebc6f016a3bc813762493e91"
 dependencies = [
+ "base64 0.23.1",
  "data-url",
+ "flate2",
+ "fontdb",
+ "harfrust",
  "imagesize",
  "kurbo",
  "log",
@@ -6896,9 +6944,14 @@ dependencies = [
  "roxmltree",
  "simplecss",
  "siphasher",
+ "skrifa 0.44.0",
  "strict-num",
  "svgtypes",
  "tiny-skia-path",
+ "unicode-bidi",
+ "unicode-script",
+ "unicode-vo",
+ "xmlwriter",
 ]
 
 [[package]]
@@ -8346,6 +8399,12 @@ name = "xml-rs"
 version = "0.8.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
+
+[[package]]
+name = "xmlwriter"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"

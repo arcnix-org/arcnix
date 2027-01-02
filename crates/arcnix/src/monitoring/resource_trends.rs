@@ -1,4 +1,5 @@
 //! Charts consume Rust-owned, session-only samples; they never fetch data.
+mod images;
 mod plot;
 
 use crate::i18n::desktop as i18n;
@@ -17,7 +18,7 @@ pub(super) const GPU_CHARTS: [(&str, &str); 9] = [
     ("shared", "Shared GPU memory"),
 ];
 
-fn payload(s: &State, section: monitor_ui::Section) -> String {
+fn payload(s: &State, section: monitor_ui::Section) -> serde_json::Value {
     let m = &s.metrics;
     let range = match m.window {
         60 | 900 => m.window,
@@ -99,7 +100,7 @@ fn payload(s: &State, section: monitor_ui::Section) -> String {
         "decimals":s.config.settings.display.decimals,
         "grouping":s.config.settings.display.group_digits,
         "locale":if desktop_system_settings::language(s)==arcnix_core::config::model::Language::SimplifiedChinese{"zh-CN"}else{"en-US"},
-    }).to_string()
+    })
 }
 fn cpu_modes(state: Cage<State>) -> impl Widget {
     let choice = |logical, label| {
@@ -142,7 +143,13 @@ pub(crate) fn panel(ui: Ui, section: monitor_ui::Section) -> impl Widget {
     // out the history again when its samples or presentation actually change.
     let cache = std::cell::RefCell::new(None);
     let chart_data = state.map(move |s| {
+        use arcnix_core::desktop::desktop_theme::ColorRole::{Accent, Border};
+        let palette = s.chart_source.as_ref().map(|_| {
+            let colors = desktop_appearance_ui::theme(s).palette(desktop_appearance_ui::dark(s));
+            (colors[&Accent], colors[&Border])
+        });
         let key = (
+            palette,
             s.metrics.completed,
             s.metrics.gpu_id.clone(),
             s.metrics.origin,
@@ -155,9 +162,16 @@ pub(crate) fn panel(ui: Ui, section: monitor_ui::Section) -> impl Widget {
         if let Some((last, value)) = cache.as_ref()
             && *last == key
         {
-            return String::clone(value);
+            return Clone::clone(value);
         }
-        let value = payload(s, section);
+        let data = payload(s, section);
+        let value = match (&s.chart_source, palette) {
+            (Some(publish), Some((accent, line))) => (
+                String::new(),
+                images::render(&data, publish, &accent.to_string(), &line.to_string()),
+            ),
+            _ => (data.to_string(), Vec::new()),
+        };
         *cache = Some((key, value.clone()));
         value
     });
@@ -177,13 +191,14 @@ pub(crate) fn panel(ui: Ui, section: monitor_ui::Section) -> impl Widget {
             }),
         )),
         when(section == monitor_ui::Section::Cpu, move || cpu_modes(state)),
-        text().class("resource-trend-data hidden").content(chart_data),
+        text().class("resource-trend-data hidden").content(state.map(move |_|chart_data.with(|data|data.0.clone()))),
         view().class(match section {
             monitor_ui::Section::Gpu => "resource-trend-plots plot-gpu",
             monitor_ui::Section::Cpu => "resource-trend-plots plot-cpu",
             monitor_ui::Section::Memory => "resource-trend-plots plot-memory",
             monitor_ui::Section::Network => "resource-trend-plots plot-network",
             _ => "resource-trend-plots",
-        }),
+        }).fill(each(state.map(move |_|chart_data.with(|data|data.1.clone())))
+            .key(|v|v.key.clone()).children(move |item| images::view(item.value,state))),
     ))
 }

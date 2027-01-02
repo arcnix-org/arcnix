@@ -1909,8 +1909,27 @@ fn icon_size_control(
 ) -> impl Widget + use<> {
     let state = ui.state;
     let resize_icons = ui.clone();
+    let slider_ui = ui.clone();
     col().class("icon-size-options").fill((
         row().class(class).fill((
+            when(state.with(|s| s.native_tick.is_some()), move || {
+                let apply = slider_ui.clone();
+                row().class("icon-size-control").fill((
+                    sapid::slider(class.replace(' ', "-"))
+                        .class("desktop-size-slider")
+                        .thumb_size(15.)
+                        .min(f64::from(MIN_ICON_SIZE))
+                        .max(f64::from(MAX_ICON_SIZE))
+                        .step(1.)
+                        .name(i18n::bind(label))
+                        .enabled(state.map(server_apps_ui::preferences_ready))
+                        .value(state.map(move |s| f64::from(read(appearance(s)))))
+                        .on_value_commit(move |n| update(&apply, |prefs| write(prefs, n as u8))),
+                    text()
+                        .class("icon-size-value")
+                        .content(state.map(move |s| format!("{} px", read(appearance(s))))),
+                ))
+            }),
             input()
                 .class("icon-size-bridge hidden")
                 .name(i18n::bind(label))

@@ -144,6 +144,10 @@ impl Workbench {
         self.stack.push(page);
     }
 
+    pub(crate) fn slot(&self, page: WorkspacePage) -> usize {
+        self.slots.get(&page).copied().unwrap_or_default()
+    }
+
     #[cfg(all(windows, feature = "native-desktop"))]
     pub(crate) fn stacking_order(&self) -> &[WorkspacePage] {
         &self.stack
@@ -180,28 +184,38 @@ fn save_bounds(ui: &Ui, input: &str) {
     let Ok(event) = serde_json::from_str::<BoundsEvent>(input) else {
         return;
     };
-    if event.bounds.validate().is_err() {
-        return;
-    }
     let page = event.window.map_or_else(
         || app_page(event.app),
         |id| window_tabs::page(event.app, id),
     );
+    commit_bounds(ui, page, event.epoch, event.app, event.bounds);
+}
+
+pub(crate) fn commit_bounds(
+    ui: &Ui,
+    page: WorkspacePage,
+    epoch: u64,
+    app: DesktopApp,
+    bounds: WindowBounds,
+) {
+    if bounds.validate().is_err() {
+        return;
+    }
     let changed = ui.state.revise(|s| {
         if !visible(s)
             || s.dialog.is_some()
-            || s.epoch != event.epoch
+            || s.epoch != epoch
             || s.workbench.overview.is_some()
             || !s.workbench.window_visible(page)
-            || app_id(page) != Some(event.app)
+            || app_id(page) != Some(app)
         {
             return false;
         }
-        let window = window_mut(s, page, event.app);
-        if window.maximized || window.bounds == Some(event.bounds) {
+        let window = window_mut(s, page, app);
+        if window.maximized || window.bounds == Some(bounds) {
             return false;
         }
-        window.bounds = Some(event.bounds);
+        window.bounds = Some(bounds);
         true
     });
     if changed && page.tab_window().is_none_or(|id| id == 0) {
@@ -348,7 +362,7 @@ pub(crate) fn show_desktop_label(s: &State) -> &'static str {
     }
 }
 
-fn window_class(page: WorkspacePage) -> String {
+pub(crate) fn window_class(page: WorkspacePage) -> String {
     match page {
         WorkspacePage::Files(id) => format!("files-window-{id}"),
         _ if page.tab_window().is_some() => format!(
@@ -1544,8 +1558,8 @@ fn desktop_address(s: &State) -> String {
     profile.endpoint()
 }
 
-fn dock_clock() -> impl Widget {
-    desktop_system_settings::clock_view("desktop-panel-clock")
+fn dock_clock(state: Cage<State>) -> impl Widget {
+    desktop_system_settings::clock_view(state, "desktop-panel-clock")
 }
 
 pub(crate) fn desktop(ui: Ui) -> impl Widget {
@@ -1621,7 +1635,7 @@ pub(crate) fn desktop(ui: Ui) -> impl Widget {
                             "window": page.tab_window(),
                             "class": window_class(page),
                             "order": index + 1,
-                            "slot": s.workbench.slots.get(&page).copied().unwrap_or_default(),
+                            "slot": s.workbench.slot(page),
                             "bounds": layout.bounds,
                             "maximized": layout.maximized,
                         }))
@@ -1726,14 +1740,14 @@ pub(crate) fn desktop(ui: Ui) -> impl Widget {
                                     ),
                                     when(
                                         state.map(desktop_customization_ui::panel_mode),
-                                        dock_clock,
+                                        move || dock_clock(state),
                                     ),
                                     when(
                                         state.map(desktop_customization_ui::floating_dock_status),
-                                        || {
+                                        move || {
                                             row().class("desktop-dock-status").fill((
                                                 text().class("desktop-dock-divider").content(""),
-                                                dock_clock(),
+                                                dock_clock(state),
                                             ))
                                         },
                                     ),

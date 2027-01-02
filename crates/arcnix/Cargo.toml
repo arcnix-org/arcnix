@@ -18,7 +18,7 @@ path = "src/main.rs"
 
 [features]
 # Windows prototype selected at runtime with --native-desktop.
-native-desktop = ["glory/apace-shell", "glory/apace-package", "dep:wingy"]
+native-desktop = ["glory/apace-shell", "glory/apace-package", "dep:wingy", "dep:glory-apace", "dep:data-url"]
 # Releases get their features from tools/release_targets.py and nowhere else: the three marked
 # "Released" below, for macOS on Apple silicon. Nothing here is on by default or brings another.
 #
@@ -54,6 +54,8 @@ octoscode = []
 
 [dependencies]
 glitty-core.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
 devet-editor.workspace = true
 devet-pattern.workspace = true
 devet-git.workspace = true
@@ -104,6 +106,8 @@ webkit2gtk = { workspace = true, features = ["v2_40"] }
 keyring = { workspace = true, features = ["sync-secret-service", "crypto-rust", "vendored"] }
 
 [target.'cfg(windows)'.dependencies]
+data-url = { version = "0.3", optional = true }
+glory-apace = { version = "0.15", features = ["svg"], optional = true }
 wingy = { workspace = true, optional = true }
 keyring-core.workspace = true
 windows-native-keyring-store.workspace = true
@@ -120,6 +124,9 @@ windows = { workspace = true, features = ["Win32_Security_Cryptography", "Win32_
 arcnix-core = { workspace = true, features = ["bundled-wallpapers", "test-support"] }
 # Runtime packages for the copilot's download tests.
 zip = { workspace = true, features = ["deflate-flate2"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+anyrender = "0.14"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource.workspace = true

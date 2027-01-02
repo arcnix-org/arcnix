@@ -16,6 +16,9 @@ struct Screen {
     colors: Option<super::terminal_colors::Colors>,
     dirty: bool,
     previous: Vec<Vec<glitty_core::Span>>,
+    cursor: Option<(usize, usize)>,
+    #[cfg(all(windows, feature = "native-desktop"))]
+    scroll_state: (bool, bool),
 }
 
 fn geometry(cols: u32, rows: u32) -> Geometry {
@@ -38,6 +41,9 @@ impl Grid {
             suggestions: None,
             dirty: false,
             previous: vec![],
+            cursor: None,
+            #[cfg(all(windows, feature = "native-desktop"))]
+            scroll_state: (false, false),
         })))
     }
 
@@ -167,6 +173,47 @@ impl Grid {
         result
     }
 
+    /// Project only the most recent frame, never scrollback or pending input.
+    pub(super) fn with_frame(
+        &self,
+        f: impl FnOnce(&[Vec<glitty_core::Span>], Option<(usize, usize)>),
+    ) {
+        let screen = self.0.lock().unwrap();
+        f(&screen.previous, screen.cursor);
+    }
+
+    #[cfg(all(windows, feature = "native-desktop"))]
+    pub(super) fn scroll_state(&self) -> (bool, bool) {
+        self.0.lock().unwrap().scroll_state
+    }
+    #[cfg(all(windows, feature = "native-desktop"))]
+    pub(super) fn bracketed_paste(&self) -> bool {
+        self.0.lock().unwrap().model.input_modes().bracketed_paste
+    }
+    #[cfg(all(windows, feature = "native-desktop"))]
+    pub(super) fn application_cursor(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .model
+            .input_modes()
+            .application_cursor
+    }
+
+    #[cfg(test)]
+    pub(super) fn frame_text(&self) -> String {
+        let screen = self.0.lock().unwrap();
+        let mut output = String::new();
+        for row in &screen.previous {
+            for span in row {
+                output.push_str(&span.text);
+            }
+            output.push('\n');
+        }
+        output.truncate(output.trim_end().len());
+        output
+    }
+
     pub fn take(&self) -> Option<String> {
         let mut s = self.0.lock().unwrap();
         if !std::mem::take(&mut s.dirty) {
@@ -209,6 +256,11 @@ impl Grid {
             "app_cursor":modes.application_cursor,"bracketed":modes.bracketed_paste,
             "mouse":modes.mouse,"sgr_mouse":modes.sgr_mouse,"drag":modes.drag,"motion":modes.motion,
             "focus":modes.focus,"lines":lines});
+        #[cfg(all(windows, feature = "native-desktop"))]
+        {
+            s.scroll_state = (f.alternate, f.scrollback != 0);
+        }
+        s.cursor = f.cursor;
         s.previous = f.lines;
         drop(s);
         Some(packet.to_string())
@@ -229,5 +281,32 @@ fn fragmented_utf8_and_retained_history() -> anyhow::Result<()> {
         1
     );
     assert!(grid.take().is_none());
+    assert!(grid.frame_text().starts_with("中文"));
+    assert!(!grid.frame_text().contains('5'));
+    Ok(())
+}
+
+#[test]
+fn native_frame_keeps_ansi_runs_and_cursor_together() -> anyhow::Result<()> {
+    let grid = Grid::new(80, 4);
+    let port = InputPort::for_test();
+    grid.advance(
+        b"abc\x1b[1;31mRED\x1b[0m",
+        None,
+        false,
+        Instant::now(),
+        &port,
+    )?;
+    grid.take().unwrap();
+    grid.with_frame(|rows, cursor| {
+        assert_eq!(cursor, Some((0, 6)));
+        let red = rows[0].iter().find(|span| span.text == "RED").unwrap();
+        assert_eq!(red.col, 3);
+        assert!(red.bold);
+        assert_ne!(red.color, rows[0][0].color);
+    });
+    grid.advance(b"\x1b[?25l", None, false, Instant::now(), &port)?;
+    grid.take().unwrap();
+    grid.with_frame(|_, cursor| assert_eq!(cursor, None));
     Ok(())
 }
