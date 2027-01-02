@@ -167,6 +167,20 @@ impl Grid {
         result
     }
 
+    /// Project only the most recent frame, never scrollback or pending input.
+    pub(super) fn frame_text(&self) -> String {
+        let screen = self.0.lock().unwrap();
+        let mut output = String::new();
+        for row in &screen.previous {
+            for span in row {
+                output.push_str(&span.text);
+            }
+            output.push('\n');
+        }
+        output.truncate(output.trim_end().len());
+        output
+    }
+
     pub fn take(&self) -> Option<String> {
         let mut s = self.0.lock().unwrap();
         if !std::mem::take(&mut s.dirty) {
@@ -229,5 +243,7 @@ fn fragmented_utf8_and_retained_history() -> anyhow::Result<()> {
         1
     );
     assert!(grid.take().is_none());
+    assert!(grid.frame_text().starts_with("中文"));
+    assert!(!grid.frame_text().contains('5'));
     Ok(())
 }

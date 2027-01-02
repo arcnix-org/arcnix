@@ -39,9 +39,13 @@ fn package_css(css: &str, package: &mut BTreeMap<String, Bytes>) -> std::io::Res
     Ok(out)
 }
 
+mod charts;
+use charts::{ChartImages, ChartProvider};
+
 pub(super) struct HostWindow {
     pub(super) window: WindowApp,
     css: String,
+    pub(super) charts: ChartSource,
 }
 
 pub(super) fn window() -> std::result::Result<HostWindow, Box<dyn std::error::Error>> {
@@ -57,9 +61,11 @@ pub(super) fn window() -> std::result::Result<HostWindow, Box<dyn std::error::Er
         package,
         ..Default::default()
     })?;
+    let images = ChartImages::default();
+    let charts = images.clone();
     let window = WindowApp::with_config(glory::apace::Config {
         base_url: Url::parse("asset://app/")?,
-        provider: Some(Arc::new(loader)),
+        provider: Some(Arc::new(ChartProvider { loader, images })),
         // A packaged 3840 × 2160 RGBA wallpaper needs 31.64 MiB.
         resources: glory::apace::assets::ResourceLimits {
             image_decoded_bytes: 32 * 1024 * 1024,
@@ -69,7 +75,11 @@ pub(super) fn window() -> std::result::Result<HostWindow, Box<dyn std::error::Er
         ..Default::default()
     });
     window.renderer().set_css(&css);
-    Ok(HostWindow { window, css })
+    Ok(HostWindow {
+        window,
+        css,
+        charts: Rc::new(move |svg| charts.publish(svg)),
+    })
 }
 
 struct Signal(async_channel::Sender<()>);
@@ -139,13 +149,55 @@ fn viewport(
 
 // The web host applies these stacking and placement values in desktop-geometry.js.
 // Use the same window identities, saved bounds and cascade slots in Apace.
-fn window_rules(workbench: &server_desktop::Workbench, renderer: &glory_apace::Renderer) -> String {
+fn window_rules(state: &State, renderer: &glory_apace::Renderer) -> String {
     use std::fmt::Write;
     let mut rules = String::new();
-    if workbench.overview.is_some() || workbench.stacking_order().is_empty() {
+    if !server_desktop::visible(state) {
         return rules;
     }
+    let workbench = &state.workbench;
+    let theme = desktop_appearance_ui::theme(state);
+    rules.push_str(".server-desktop,.desktop-modal-backdrop{");
+    for (property, value) in desktop_appearance_ui::palette_variables(state, &theme) {
+        write!(rules, "{property}:{value};").unwrap();
+    }
+    rules.push('}');
+    let prefs = &server_apps_ui::current(state).app_settings.terminal;
+    let colors = terminal_colors::Colors::of(prefs.palette, prefs.theme.is_dark(state.system_dark));
+    let [r, g, b] = colors.background;
+    let [fr, fg, fb] = colors.foreground;
+    write!(
+        rules,
+        concat!(
+            ".terminal-surface{{--terminal-background:rgb({},{},{});",
+            "--terminal-foreground:rgb({},{},{});color:var(--terminal-foreground);",
+            "font-family:{};font-size:{}px;white-space:pre;}}"
+        ),
+        r,
+        g,
+        b,
+        fr,
+        fg,
+        fb,
+        prefs.font_family.css(),
+        prefs.font_size
+    )
+    .unwrap();
+    // Mirror desktop-frame.js even when the launcher is the only open surface.
     renderer.inspect(|doc| {
+        if let Some(rect) = doc.query_selector(".desktop-canvas").ok().flatten()
+            .and_then(|id| doc.get_client_bounding_rect(id))
+        {
+            let vp = doc.viewport();
+            let right = (f64::from(vp.window_size.0) / vp.scale_f64() - rect.x - rect.width).max(0.);
+            let bottom = (f64::from(vp.window_size.1) / vp.scale_f64() - rect.y - rect.height).max(0.);
+            write!(
+                rules,
+                ":root{{--desktop-frame-inset:{}px {right}px {bottom}px {}px;--desktop-frame-width:{}px;--desktop-frame-height:{}px}}",
+                rect.y, rect.x, rect.width, rect.height
+            )
+            .unwrap();
+        }
         for (edge, selector) in [
             ("left", ".desktop-dock-zone.dock-left"),
             ("right", ".desktop-dock-zone.dock-right"),
@@ -162,11 +214,19 @@ fn window_rules(workbench: &server_desktop::Workbench, renderer: &glory_apace::R
                 } else {
                     rect.width
                 };
-                write!(rules, ".desktop-canvas{{--desktop-work-{edge}:{inset}px}}").unwrap();
+                write!(
+                    rules,
+                    ":root{{--desktop-dock-{edge}:{0}px}}.desktop-canvas{{--desktop-work-{edge}:{0}px}}",
+                    inset.round()
+                )
+                .unwrap();
                 break;
             }
         }
     });
+    if workbench.overview.is_some() {
+        return rules;
+    }
     for (index, &page) in workbench.stacking_order().iter().enumerate() {
         let class = server_desktop::window_class(page);
         write!(rules, ".desktop-window.{class}{{z-index:{};", index + 1).unwrap();
@@ -239,7 +299,10 @@ impl Desktop {
         ) {
             return;
         }
-        let rules = state.with(|s| window_rules(&s.workbench, &self.renderer));
+        if matches!(event, WindowEvent::RedrawRequested) {
+            terminal::advance_native_frames(&self.ui);
+        }
+        let rules = state.with(|s| window_rules(s, &self.renderer));
         if self.css[self.base_len..] != rules {
             self.css.truncate(self.base_len);
             self.css.push_str(&rules);
@@ -287,7 +350,9 @@ impl Desktop {
 }
 
 pub(super) fn run(
-    HostWindow { mut window, css }: HostWindow,
+    HostWindow {
+        mut window, css, ..
+    }: HostWindow,
     ui: Ui,
     root: impl Widget,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -338,6 +403,48 @@ mod tests {
         );
         assert_eq!(package.len(), 2);
         assert!(package.values().all(|value| value.as_ref() == b"<svg/>"));
+    }
+
+    #[test]
+    fn settings_use_the_window_content_box_and_reserve_both_scrollbar_edges() {
+        let host = window().unwrap();
+        let renderer = host.window.renderer().clone();
+        renderer.set_viewport(1440, 980, 1.).unwrap();
+        // Keep the viewport fixed. The inset must follow the window container.
+        host.window
+            .mount(
+                col().class("app-settings").fill(
+                    col().class("desktop-window-content").fill(
+                        row().class("desktop-settings-page").fill((
+                            col().class("desktop-settings-sidebar"),
+                            col()
+                                .class("desktop-preferences")
+                                .fill(col().class("desktop-settings-pane")),
+                        )),
+                    ),
+                ),
+            )
+            .unwrap();
+        for width in [972., 840.] {
+            renderer.set_css(&format!("{} .app-settings{{display:flex;flex-direction:column;width:{width}px;height:700px}}",host.css));
+            renderer.paint(&mut anyrender::Scene::new());
+            renderer.inspect(|doc| {
+                let rect = |selector| {
+                    doc.get_client_bounding_rect(doc.query_selector(selector).unwrap().unwrap())
+                        .unwrap()
+                };
+                let window = rect(".desktop-window-content");
+                let sidebar = rect(".desktop-settings-sidebar");
+                let content = rect(".desktop-preferences");
+                let pane = rect(".desktop-settings-pane");
+                assert_eq!((window.x, window.y), (sidebar.x, sidebar.y));
+                assert!((content.x - sidebar.x - sidebar.width).abs() < 1.);
+                let inset = window.width * 0.019;
+                assert!((pane.y - content.y - inset).abs() < 1.);
+                assert!((pane.x - content.x - inset - 6.).abs() < 1.);
+                assert!((content.width - pane.width - 2. * (inset + 6.)).abs() < 1.);
+            });
+        }
     }
 
     #[test]

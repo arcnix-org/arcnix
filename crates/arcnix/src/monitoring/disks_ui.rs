@@ -438,6 +438,7 @@ fn swatch(color: Color) -> Style {
 }
 
 fn disk_ui(ui: Ui, card: Cage<DiskCard>) -> impl Widget {
+    let charts = ui.state.with(|s| s.chart_source.clone());
     col().class("disk-card").fill((
         row().class("disk-card-heading").fill((
             text().class("disk-name").content(card.map(|v| {
@@ -456,9 +457,19 @@ fn disk_ui(ui: Ui, card: Cage<DiskCard>) -> impl Widget {
         row().class("disk-layout").fill((
             col().class("disk-chart").fill((
                 when(card.map(|v| !v.chart.is_empty()), move || {
+                    let charts = charts.clone();
                     glory::ui::image()
                         .class("disk-donut")
-                        .source(card.map(|v| v.chart.clone()))
+                        .source(card.map(move |v| {
+                            if let Some(publish) = &charts
+                                && let Some(data) =
+                                    v.chart.strip_prefix("data:image/svg+xml;base64,")
+                                && let Ok(svg) = STANDARD.decode(data)
+                            {
+                                return publish(svg);
+                            }
+                            v.chart.clone()
+                        }))
                         .alt("")
                 }),
                 col().class("disk-total").fill((

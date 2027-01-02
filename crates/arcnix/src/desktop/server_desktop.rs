@@ -1548,8 +1548,8 @@ fn desktop_address(s: &State) -> String {
     profile.endpoint()
 }
 
-fn dock_clock() -> impl Widget {
-    desktop_system_settings::clock_view("desktop-panel-clock")
+fn dock_clock(state: Cage<State>) -> impl Widget {
+    desktop_system_settings::clock_view(state, "desktop-panel-clock")
 }
 
 pub(crate) fn desktop(ui: Ui) -> impl Widget {
@@ -1730,14 +1730,14 @@ pub(crate) fn desktop(ui: Ui) -> impl Widget {
                                     ),
                                     when(
                                         state.map(desktop_customization_ui::panel_mode),
-                                        dock_clock,
+                                        move || dock_clock(state),
                                     ),
                                     when(
                                         state.map(desktop_customization_ui::floating_dock_status),
-                                        || {
+                                        move || {
                                             row().class("desktop-dock-status").fill((
                                                 text().class("desktop-dock-divider").content(""),
-                                                dock_clock(),
+                                                dock_clock(state),
                                             ))
                                         },
                                     ),

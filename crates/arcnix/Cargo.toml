@@ -123,5 +123,8 @@ arcnix-core = { workspace = true, features = ["bundled-wallpapers", "test-suppor
 # Runtime packages for the copilot's download tests.
 zip = { workspace = true, features = ["deflate-flate2"] }
 
+[target.'cfg(windows)'.dev-dependencies]
+anyrender = "0.14"
+
 [target.'cfg(windows)'.build-dependencies]
 winresource.workspace = true

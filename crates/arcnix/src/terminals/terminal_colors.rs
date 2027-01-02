@@ -6,8 +6,8 @@ use arcnix_core::desktop::server_apps::TerminalPalette;
 /// The colours a session shows, as red, green and blue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Colors {
-    pub(super) foreground: [u8; 3],
-    pub(super) background: [u8; 3],
+    pub(crate) foreground: [u8; 3],
+    pub(crate) background: [u8; 3],
 }
 
 impl Colors {

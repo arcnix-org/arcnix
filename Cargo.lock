@@ -209,14 +209,12 @@ dependencies = [
 [[package]]
 name = "apace-debug-timing"
 version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ca2fd0316a69236961fabec82e40a506aeaf7d66a0eb4daff94c122355e3291"
+source = "git+https://github.com/glory-rs/apace?rev=48fd833b060a1be949976d4c332bbc3ee35bf105#48fd833b060a1be949976d4c332bbc3ee35bf105"
 
 [[package]]
 name = "apace-dom"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7aa3cbec6d499c32d2af9466526df34632a3fe1f263f64a3c2379db6bfd2e1f7"
+source = "git+https://github.com/glory-rs/apace?rev=48fd833b060a1be949976d4c332bbc3ee35bf105#48fd833b060a1be949976d4c332bbc3ee35bf105"
 dependencies = [
  "accesskit",
  "anyrender",
@@ -263,8 +261,7 @@ dependencies = [
 [[package]]
 name = "apace-paint"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d22681c5e67f5d991c80f6e2b325b4585e3a90c1150dd5716bc3abc7e29b882"
+source = "git+https://github.com/glory-rs/apace?rev=48fd833b060a1be949976d4c332bbc3ee35bf105#48fd833b060a1be949976d4c332bbc3ee35bf105"
 dependencies = [
  "anyrender",
  "anyrender_svg",
@@ -286,8 +283,7 @@ dependencies = [
 [[package]]
 name = "apace-shell"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b9df905910efcfb8e62a8940b8a48966515026fc5419b25adbf72486c509b1d"
+source = "git+https://github.com/glory-rs/apace?rev=48fd833b060a1be949976d4c332bbc3ee35bf105#48fd833b060a1be949976d4c332bbc3ee35bf105"
 dependencies = [
  "android-activity",
  "anyrender",
@@ -306,8 +302,7 @@ dependencies = [
 [[package]]
 name = "apace-stylo-takia"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d2a70cd746f1259b43679725bf428615b395419bee4445d9e6eee554cdee28d"
+source = "git+https://github.com/glory-rs/apace?rev=48fd833b060a1be949976d4c332bbc3ee35bf105#48fd833b060a1be949976d4c332bbc3ee35bf105"
 dependencies = [
  "bitflags 2.13.2",
  "stylot",
@@ -318,8 +313,7 @@ dependencies = [
 [[package]]
 name = "apace-traits"
 version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f282fc81605688ef0bc22e5a87ebb11d8a1c4229259adbb29d306a3b2942d86"
+source = "git+https://github.com/glory-rs/apace?rev=48fd833b060a1be949976d4c332bbc3ee35bf105#48fd833b060a1be949976d4c332bbc3ee35bf105"
 dependencies = [
  "atomic_refcell",
  "bitflags 2.13.2",
@@ -357,6 +351,7 @@ name = "arcnix"
 version = "0.9.0"
 dependencies = [
  "anyhow",
+ "anyrender",
  "arcnix-core",
  "async-channel",
  "base64 0.22.1",
@@ -6062,8 +6057,7 @@ dependencies = [
 [[package]]
 name = "stylot"
 version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "51eacaf8e5a82a010f17bd4748076aaad5b0edf4549a969023f5cd593649c90f"
+source = "git+https://github.com/glory-rs/stylot?rev=e404be51cf5418628def9dd29251980fd9f1d04c#e404be51cf5418628def9dd29251980fd9f1d04c"
 dependencies = [
  "app_units",
  "arrayvec",
@@ -6122,8 +6116,7 @@ dependencies = [
 [[package]]
 name = "stylot-atoms"
 version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7bbfeb80e1609b9da71155e436bb8c7e80a743ee633c4cff20fd67c4c71a84f2"
+source = "git+https://github.com/glory-rs/stylot?rev=e404be51cf5418628def9dd29251980fd9f1d04c#e404be51cf5418628def9dd29251980fd9f1d04c"
 dependencies = [
  "stylo_atoms",
 ]
@@ -6131,8 +6124,7 @@ dependencies = [
 [[package]]
 name = "stylot-dom"
 version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e567ce2d4c975cfb93e4fab07145dd3204f70866d17697cc8cdc042c988f5de1"
+source = "git+https://github.com/glory-rs/stylot?rev=e404be51cf5418628def9dd29251980fd9f1d04c#e404be51cf5418628def9dd29251980fd9f1d04c"
 dependencies = [
  "bitflags 2.13.2",
  "stylot-malloc-size-of",
@@ -6141,8 +6133,7 @@ dependencies = [
 [[package]]
 name = "stylot-malloc-size-of"
 version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fcf2564f2bafa50195614ed4bb0db0ef1dc99bf788fd5a5e08d78d40b36803f9"
+source = "git+https://github.com/glory-rs/stylot?rev=e404be51cf5418628def9dd29251980fd9f1d04c#e404be51cf5418628def9dd29251980fd9f1d04c"
 dependencies = [
  "stylo_malloc_size_of",
 ]
@@ -6150,8 +6141,7 @@ dependencies = [
 [[package]]
 name = "stylot-static-refs"
 version = "0.26.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4d6a26d20babdf1c7968daca9ce26f82fa7fd0504a705ac0ad0f05619a0abb9"
+source = "git+https://github.com/glory-rs/stylot?rev=e404be51cf5418628def9dd29251980fd9f1d04c#e404be51cf5418628def9dd29251980fd9f1d04c"
 dependencies = [
  "toml",
 ]
@@ -6353,8 +6343,7 @@ dependencies = [
 [[package]]
 name = "takia"
 version = "0.17.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85fa3192fecb530d94294e86005136e89d9e7a272633605c1dfb4d0b96ccf643"
+source = "git+https://github.com/glory-rs/takia?rev=141fb0a7b600f4cda153fa3aed380f44529f352a#141fb0a7b600f4cda153fa3aed380f44529f352a"
 dependencies = [
  "serde",
  "slotmap",

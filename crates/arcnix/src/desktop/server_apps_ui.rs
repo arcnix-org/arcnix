@@ -19,6 +19,7 @@ pub(crate) struct DesktopState {
     pub clock: Option<(u64, ClockSample)>,
     clock_pending: Option<u64>,
     clock_checked_at: Option<Instant>,
+    pub clock_received_at: Option<Instant>,
     pub time_zone: desktop_system_settings::TimeZoneState,
     pub device: device_info_ui::Runtime,
     pub system_update: system_update_ui::Runtime,
@@ -60,8 +61,11 @@ pub(crate) fn themed(s: &State, base: &str) -> String {
         && s.navigation == navigation::Page::Servers
         && s.workbench.active == server_desktop::Tab::Desktop
     {
+        let theme = desktop_appearance_ui::theme(s);
         format!(
-            "{base} {}",
+            "{base} desktop-icon-style-{} desktop-icon-family-{} {}",
+            theme.icons.slug(),
+            theme.icon_family.slug(),
             if desktop_dark(s) {
                 "theme-dark desktop-dark"
             } else {
@@ -967,6 +971,7 @@ impl State {
             desktop.clock_pending = None;
             desktop.clock_checked_at = Some(Instant::now());
             if let Ok(Reply::Clock(sample)) = result {
+                desktop.clock_received_at = desktop.clock_checked_at;
                 desktop.clock = Some((serial, sample));
             }
             return None;

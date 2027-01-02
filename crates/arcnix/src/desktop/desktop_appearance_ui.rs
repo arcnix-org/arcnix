@@ -29,9 +29,8 @@ pub(crate) fn background(s: &State) -> Wallpaper {
     theme.background(theme.mode.is_dark(client_dark(s))).clone()
 }
 
-pub(crate) fn variables(s: &State) -> String {
+pub(crate) fn palette_variables(s: &State, theme: &DesktopTheme) -> Vec<(&'static str, String)> {
     use ColorRole::{Background, Border, MutedText, Surface, Text};
-    let theme = theme(s);
     let dark = theme.mode.is_dark(client_dark(s));
     let mut vars = std::collections::BTreeMap::new();
     if theme.has_palette(dark) {
@@ -54,10 +53,14 @@ pub(crate) fn variables(s: &State) -> String {
             ("--desktop-active", fill),
         ]);
     }
-    let colors = vars
-        .into_iter()
+    vars.into_iter()
         .map(|(key, value)| (key, value.to_string()))
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+pub(crate) fn variables(s: &State) -> String {
+    let theme = theme(s);
+    let colors = palette_variables(s, &theme);
     serde_json::json!({"epoch": s.epoch, "icons": theme.icons.slug(), "iconFamily": theme.icon_family.slug(), "colors": colors}).to_string()
 }
 
@@ -203,16 +206,22 @@ fn accent_controls(ui: Ui) -> impl Widget {
             };
             let on_blur = apply_color.clone();
             let on_pick = apply_color.clone();
-            sapid::color_input("desktop-accent")
+            // Wry upgrades the left section to an HTML color input in settings-controls.js.
+            // Without that script, let Sapid own the swatch and picker.
+            let native = state.with(|s| s.native_tick.is_some());
+            let editor = sapid::color_input("desktop-accent")
                 .unstyled()
                 .class("theme-custom-color")
                 .name(i18n::bind("Accent color"))
                 .value(draft)
                 .enabled(ready)
-                .show_picker(false)
-                .with_preview(false)
-                .fix_on_blur(false)
-                .left_section(
+                .show_picker(native)
+                .with_preview(native)
+                .fix_on_blur(false);
+            let editor = if native {
+                editor
+            } else {
+                editor.left_section(
                     input()
                         .class("theme-accent-picker")
                         .name(i18n::bind("Choose accent color"))
@@ -224,6 +233,8 @@ fn accent_controls(ui: Ui) -> impl Widget {
                             }
                         }),
                 )
+            };
+            editor
                 .on_value_change(move |value| draft.revise(|text| *text = value))
                 .on_commit(apply_color)
                 .on(glory::render::EventKind::Keyboard, move |event| {

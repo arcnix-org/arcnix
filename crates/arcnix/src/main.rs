@@ -260,6 +260,8 @@ fn retries_get_independent_transfer_controls() {
     assert!(!retry.discard.load(Ordering::Relaxed));
 }
 
+type ChartSource = Rc<dyn Fn(Vec<u8>) -> String>;
+
 // Keep the active workspace fields directly on State so existing bindings
 // can borrow them together. The same list defines what moves with a server.
 macro_rules! define_state {
@@ -459,6 +461,8 @@ define_state! {
         backups: backups_ui::BackupState = Default::default(),
         settings: settings::SettingsState = Default::default(),
         system_dark: bool = true,
+        chart_source: Option<ChartSource> = None,
+        native_tick: Option<std::time::Instant> = None,
         transfer_details: HashMap<String, transfer_details::Details> = Default::default(),
         file_clipboard: Option<file_actions::Clipboard> = None,
         // Relays that try a direct rsync copy first, by job id; the value
@@ -2809,6 +2813,11 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
     };
     i18n::init(scope, config.settings.resolved_language());
     let mut initial = State::new(config, local_display(&path), String::new());
+    #[cfg(all(windows, feature = "native-desktop"))]
+    if let MainWindow::Native(host) = &window {
+        initial.chart_source = Some(host.charts.clone());
+        initial.native_tick = Some(std::time::Instant::now());
+    }
     initial.settings.config_diagnostic = diagnostic;
     let state = scope.cage(initial);
     i18n::desktop::init(scope, state);
@@ -2875,6 +2884,9 @@ fn try_main(arguments: Vec<String>) -> std::result::Result<(), Box<dyn std::erro
                 }
             }
             polling.observability_tick();
+            if polling.state.with(|s| s.native_tick.is_some() && server_desktop::visible(s) && s.server_apps.clock.is_some()) {
+                polling.state.revise(|s| s.native_tick = Some(std::time::Instant::now()));
+            }
             polling.tick_desktop_clock();
             polling.tick_desktop_sync();
             wallpaper_ui::tick(&polling);

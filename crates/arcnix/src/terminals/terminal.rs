@@ -1078,6 +1078,36 @@ pub(crate) fn update(s: &mut SessionMut<'_>, event: TerminalEvent) -> Option<(St
     None
 }
 
+#[cfg(all(windows, feature = "native-desktop"))]
+pub(crate) fn advance_native_frames(ui: &Ui) {
+    let frames = ui.state.with(|s| {
+        s.terminal
+            .background
+            .iter()
+            .chain([&s.terminal.active])
+            .filter_map(|session| {
+                let packet = session.packets.front()?;
+                // Only Glitty snapshots mounted in a visible tab can advance here.
+                if packet.bytes != 0 || session.grid.is_none() {
+                    return None;
+                }
+                let window = s.terminal.groups.owner(session.id)?;
+                let page = window_tabs::page(
+                    arcnix_core::desktop::server_apps::DesktopApp::Terminal,
+                    window,
+                );
+                (s.terminal.groups.selected(window) == Some(session.id)
+                    && ((server_desktop::visible(s) && s.workbench.window_visible(page))
+                        || (visible(s) && s.terminal.groups.current == window)))
+                    .then_some((session.id, packet.id))
+            })
+            .collect::<Vec<_>>()
+    });
+    for (id, packet) in frames {
+        consume(ui, id, packet);
+    }
+}
+
 fn consume(ui: &Ui, id: u64, packet: u64) {
     let bytes = ui.state.revise(|s| {
         let Some(session) = s.terminal.session_mut(id) else {
@@ -1706,6 +1736,19 @@ fn page(ui: Ui, window: u32) -> impl Widget {
             row().class("terminal-body").fill((
                 view()
                     .class("terminal-surface")
+                    .fill(when(state.with(|s| s.native_tick.is_some()), move || {
+                        text()
+                            .class("terminal-owned-surface")
+                            .content(state.map(move |s| {
+                                s.terminal
+                                    .groups
+                                    .selected(window)
+                                    .and_then(|id| s.terminal.session(id))
+                                    .and_then(|session| session.grid.as_ref())
+                                    .map(Grid::frame_text)
+                                    .unwrap_or_default()
+                            }))
+                    }))
                     .name(i18n::bind(state.map(|_state| {
                         #[cfg(windows)]
                         if _state.local_wsl_selected() {
