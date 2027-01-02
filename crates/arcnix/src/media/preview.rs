@@ -16,6 +16,13 @@ pub(super) fn asset(path: &str) -> Option<Arc<dyn AssetSource>> {
     FILES.lock().ok()?.get(path)?.upgrade()
 }
 
+#[cfg(all(windows, feature = "native-desktop"))]
+pub(crate) fn bytes(path: &str) -> Option<Vec<u8>> {
+    let source = asset(path)?;
+    let length = usize::try_from(source.len()).ok()?;
+    source.read_range(0, length).ok()
+}
+
 struct File<L> {
     bytes: Box<[u8]>,
     mime: &'static str,
@@ -52,7 +59,7 @@ pub(crate) struct Preview<L> {
 }
 
 impl Preview<()> {
-    pub(super) fn image(bytes: Vec<u8>, mime: &'static str) -> anyhow::Result<Self> {
+    pub(crate) fn image(bytes: Vec<u8>, mime: &'static str) -> anyhow::Result<Self> {
         Self::new("image", bytes, mime, ())
     }
 }
@@ -89,7 +96,7 @@ impl<L: Send + Sync + 'static> Preview<L> {
         Ok(Self { path, file })
     }
 
-    pub(super) fn path(&self) -> &str {
+    pub(crate) fn path(&self) -> &str {
         &self.path
     }
 
