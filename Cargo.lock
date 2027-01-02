@@ -1445,7 +1445,7 @@ dependencies = [
 [[package]]
 name = "devet-editor"
 version = "0.1.0"
-source = "git+https://github.com/taidge/devet?branch=main#add50f88d3c8b87ea4ec266e37f29c708e0a9406"
+source = "git+https://github.com/taidge/devet?rev=add50f88d3c8b87ea4ec266e37f29c708e0a9406#add50f88d3c8b87ea4ec266e37f29c708e0a9406"
 dependencies = [
  "devet-search-document",
  "regex",
@@ -1457,12 +1457,12 @@ dependencies = [
 [[package]]
 name = "devet-explorer"
 version = "0.1.0"
-source = "git+https://github.com/taidge/devet?branch=main#add50f88d3c8b87ea4ec266e37f29c708e0a9406"
+source = "git+https://github.com/taidge/devet?rev=add50f88d3c8b87ea4ec266e37f29c708e0a9406#add50f88d3c8b87ea4ec266e37f29c708e0a9406"
 
 [[package]]
 name = "devet-git"
 version = "0.1.0"
-source = "git+https://github.com/taidge/devet?branch=main#add50f88d3c8b87ea4ec266e37f29c708e0a9406"
+source = "git+https://github.com/taidge/devet?rev=add50f88d3c8b87ea4ec266e37f29c708e0a9406#add50f88d3c8b87ea4ec266e37f29c708e0a9406"
 dependencies = [
  "dunce",
  "similar 2.7.0",
@@ -1472,7 +1472,7 @@ dependencies = [
 [[package]]
 name = "devet-pattern"
 version = "0.1.0"
-source = "git+https://github.com/taidge/devet?branch=main#add50f88d3c8b87ea4ec266e37f29c708e0a9406"
+source = "git+https://github.com/taidge/devet?rev=add50f88d3c8b87ea4ec266e37f29c708e0a9406#add50f88d3c8b87ea4ec266e37f29c708e0a9406"
 dependencies = [
  "regex",
 ]
@@ -1480,7 +1480,7 @@ dependencies = [
 [[package]]
 name = "devet-search-document"
 version = "0.1.0"
-source = "git+https://github.com/taidge/devet?branch=main#add50f88d3c8b87ea4ec266e37f29c708e0a9406"
+source = "git+https://github.com/taidge/devet?rev=add50f88d3c8b87ea4ec266e37f29c708e0a9406#add50f88d3c8b87ea4ec266e37f29c708e0a9406"
 dependencies = [
  "serde",
 ]
@@ -2327,7 +2327,7 @@ dependencies = [
 [[package]]
 name = "glitty-core"
 version = "0.1.0"
-source = "git+https://github.com/taidge/glitty?branch=main#b9d84da06e5c1a6fcc2314fca03f49c837adb306"
+source = "git+https://github.com/taidge/glitty?rev=b9d84da06e5c1a6fcc2314fca03f49c837adb306#b9d84da06e5c1a6fcc2314fca03f49c837adb306"
 dependencies = [
  "alacritty_terminal",
  "base64 0.23.1",
@@ -3584,7 +3584,7 @@ dependencies = [
 [[package]]
 name = "libssh2-sys"
 version = "0.3.4"
-source = "git+https://github.com/glory-rs/ssh2-rs.git?branch=master#ab87a5a8f0203f798c5f39791ed264f55996aa56"
+source = "git+https://github.com/glory-rs/ssh2-rs.git?rev=ab87a5a8f0203f798c5f39791ed264f55996aa56#ab87a5a8f0203f798c5f39791ed264f55996aa56"
 dependencies = [
  "cc",
  "libc",
@@ -5896,7 +5896,7 @@ dependencies = [
 [[package]]
 name = "ssh2"
 version = "0.9.7"
-source = "git+https://github.com/glory-rs/ssh2-rs.git?branch=master#ab87a5a8f0203f798c5f39791ed264f55996aa56"
+source = "git+https://github.com/glory-rs/ssh2-rs.git?rev=ab87a5a8f0203f798c5f39791ed264f55996aa56#ab87a5a8f0203f798c5f39791ed264f55996aa56"
 dependencies = [
  "bitflags 2.13.2",
  "libc",
@@ -6220,7 +6220,7 @@ dependencies = [
 [[package]]
 name = "syntra-core"
 version = "0.1.0"
-source = "git+https://github.com/taidge/syntra?branch=main#215bf7f624108f91dab3928418dc9663f2b634c1"
+source = "git+https://github.com/taidge/syntra?rev=215bf7f624108f91dab3928418dc9663f2b634c1#215bf7f624108f91dab3928418dc9663f2b634c1"
 dependencies = [
  "chrono",
  "serde",
@@ -6231,7 +6231,7 @@ dependencies = [
 [[package]]
 name = "syntra-doc-engine"
 version = "0.1.0"
-source = "git+https://github.com/taidge/syntra?branch=main#215bf7f624108f91dab3928418dc9663f2b634c1"
+source = "git+https://github.com/taidge/syntra?rev=215bf7f624108f91dab3928418dc9663f2b634c1#215bf7f624108f91dab3928418dc9663f2b634c1"
 dependencies = [
  "chrono",
  "intl",
@@ -6245,7 +6245,7 @@ dependencies = [
 [[package]]
 name = "syntra-export"
 version = "0.1.0"
-source = "git+https://github.com/taidge/syntra?branch=main#215bf7f624108f91dab3928418dc9663f2b634c1"
+source = "git+https://github.com/taidge/syntra?rev=215bf7f624108f91dab3928418dc9663f2b634c1#215bf7f624108f91dab3928418dc9663f2b634c1"
 dependencies = [
  "base64 0.22.1",
  "calamine",
@@ -6269,7 +6269,7 @@ dependencies = [
 [[package]]
 name = "syntra-pdf-core"
 version = "0.1.0"
-source = "git+https://github.com/taidge/syntra?branch=main#215bf7f624108f91dab3928418dc9663f2b634c1"
+source = "git+https://github.com/taidge/syntra?rev=215bf7f624108f91dab3928418dc9663f2b634c1#215bf7f624108f91dab3928418dc9663f2b634c1"
 dependencies = [
  "anyhow",
  "getrandom 0.4.3",
@@ -6284,7 +6284,7 @@ dependencies = [
 [[package]]
 name = "syntra-pdf-ui"
 version = "0.1.0"
-source = "git+https://github.com/taidge/syntra?branch=main#215bf7f624108f91dab3928418dc9663f2b634c1"
+source = "git+https://github.com/taidge/syntra?rev=215bf7f624108f91dab3928418dc9663f2b634c1#215bf7f624108f91dab3928418dc9663f2b634c1"
 dependencies = [
  "glory",
  "serde",
@@ -6294,7 +6294,7 @@ dependencies = [
 [[package]]
 name = "syntra-print"
 version = "0.1.0"
-source = "git+https://github.com/taidge/syntra?branch=main#215bf7f624108f91dab3928418dc9663f2b634c1"
+source = "git+https://github.com/taidge/syntra?rev=215bf7f624108f91dab3928418dc9663f2b634c1#215bf7f624108f91dab3928418dc9663f2b634c1"
 dependencies = [
  "base64 0.22.1",
  "glory-render 0.15.0 (git+https://github.com/glory-rs/glory?rev=4803e99456b1a37d1425521e12af8aa3e274c6dc)",
