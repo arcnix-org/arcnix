@@ -1,7 +1,8 @@
 //! Native counterpart of desktop-geometry.js. Only a completed gesture changes preferences.
-use super::*;
 use arcnix_core::desktop::server_apps::{WindowBounds as Bounds, WindowWorkArea as Area};
 use wingy::event::{ElementState, MouseButton};
+
+use super::*;
 
 #[derive(Clone, Copy)]
 struct Axis {

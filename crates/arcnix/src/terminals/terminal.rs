@@ -859,11 +859,9 @@ impl Ui {
     }
     /// Type `text` into the active terminal, and press Enter when `submit`.
     pub(crate) fn stage_terminal_input(&self, text: String, submit: bool) {
-        self.state.revise(|s| {
-            s.terminal.paste_revision += 1;
-            s.terminal.paste = text;
-            s.terminal.submit = submit;
-        });
+        if !self.state.revise(|s| stage_input(s, text, submit)) {
+            self.error("Terminal input buffer is full");
+        }
     }
     fn terminal_paste(&self, id: u64) {
         if !self
@@ -1118,6 +1116,27 @@ pub(crate) fn advance_native_frames(ui: &Ui) {
     for (id, packet) in frames {
         consume(ui, id, packet);
     }
+}
+
+fn stage_input(s: &mut State, text: String, submit: bool) -> bool {
+    // Native key and IME events write directly to the PTY queue. Waiting for
+    // redraw here lets the next Enter overtake a paste or another paste replace it.
+    #[cfg(all(windows, feature = "native-desktop"))]
+    if s.native_tick.is_some() && native::ready_for_paste(s) {
+        let session = &mut s.terminal.active;
+        if !session.paste.is_empty() {
+            let pending = std::mem::take(&mut session.paste);
+            let run = std::mem::take(&mut session.submit);
+            if !native::write_paste(session, &pending, run) {
+                return false;
+            }
+        }
+        return native::write_paste(session, &text, submit);
+    }
+    s.terminal.paste_revision += 1;
+    s.terminal.paste = text;
+    s.terminal.submit = submit;
+    true
 }
 
 fn consume(ui: &Ui, id: u64, packet: u64) {

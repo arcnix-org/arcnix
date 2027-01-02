@@ -181,6 +181,10 @@ impl InputPort {
     pub(super) fn for_test() -> Self {
         Self::new(Arc::default()).0
     }
+    #[cfg(all(test, windows, feature = "native-desktop"))]
+    pub(super) fn queued_input(&self) -> Vec<u8> {
+        self.pending.lock().unwrap().input.iter().copied().collect()
+    }
     pub(super) fn shown_in(&self) -> Option<Colors> {
         *self.colors.lock().unwrap()
     }

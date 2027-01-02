@@ -255,27 +255,36 @@ fn paste_packet(text: &str, bracketed: bool, submit: bool) -> String {
     value
 }
 #[cfg(all(windows, feature = "native-desktop"))]
+pub(super) fn ready_for_paste(s: &State) -> bool {
+    s.terminal.status == Status::Running
+        && s.terminal_available()
+        && !s.background
+        && s.dialog.is_none()
+        && s.fingerprint.is_none()
+        && surface_visible(s, s.terminal.groups.current)
+        && s.terminal.grid.is_some()
+        && s.terminal.input_port.is_some()
+}
+
+#[cfg(all(windows, feature = "native-desktop"))]
+pub(super) fn write_paste(session: &SessionState, text: &str, submit: bool) -> bool {
+    let (Some(grid), Some(port)) = (&session.grid, &session.input_port) else {
+        return false;
+    };
+    text.is_empty() || port.write(paste_packet(text, grid.bracketed_paste(), submit).as_bytes())
+}
+
+#[cfg(all(windows, feature = "native-desktop"))]
 pub(super) fn flush_paste(ui: &Ui) {
     let packet = ui.state.with(|s| {
         let session = &s.terminal.active;
-        if session.paste.is_empty()
-            || session.status != Status::Running
-            || !s.terminal_available()
-            || s.background
-            || s.dialog.is_some()
-            || !surface_visible(s, s.terminal.groups.current)
-        {
+        if session.paste.is_empty() || !ready_for_paste(s) {
             return None;
         }
-        let data = paste_packet(
-            &session.paste,
-            session.grid.as_ref()?.bracketed_paste(),
-            session.submit,
-        );
         Some((
             session.id,
             session.paste_revision,
-            session.input_port.as_ref()?.write(data.as_bytes()),
+            write_paste(session, &session.paste, session.submit),
         ))
     });
     if let Some((id, revision, ok)) = packet {
@@ -865,6 +874,33 @@ fn selection_tracks_columns_across_wide_and_combining_characters() {
         ]
     );
 }
+#[cfg(all(windows, feature = "native-desktop"))]
+#[test]
+fn native_pastes_and_enter_keep_event_order_without_redraw() {
+    let mut s = State::new(Default::default(), "/".into(), String::new());
+    s.connected = true;
+    s.native_tick = Some(std::time::Instant::now());
+    server_desktop::select_app(&mut s, WorkspacePage::Terminal);
+    let port = terminal_worker::InputPort::for_test();
+    let grid = Grid::new(80, 4);
+    s.terminal.active = SessionState {
+        id: 1,
+        status: Status::Starting,
+        input_port: Some(port.clone()),
+        grid: Some(grid.clone()),
+        ..Default::default()
+    };
+    assert!(stage_input(&mut s, "first".into(), true));
+    assert!(port.queued_input().is_empty());
+    s.terminal.status = Status::Running;
+    assert!(stage_input(&mut s, "sec".into(), false));
+    assert!(stage_input(&mut s, "ond".into(), false));
+    assert!(grid.submit(&port));
+    assert_eq!(port.queued_input(), b"first\rsecond\r");
+    assert!(s.terminal.paste.is_empty());
+    assert!(!s.terminal.submit);
+}
+
 #[test]
 fn bracketed_paste_cannot_end_early_or_submit_by_accident() {
     assert_eq!(paste_packet("a\r\nb\nc", false, false), "a\rb\rc");
