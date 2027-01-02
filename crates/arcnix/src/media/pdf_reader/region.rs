@@ -67,12 +67,12 @@ impl Region {
         [w, h].map(|x| (x * ratio).max(1.) as u16)
     }
 
-    pub(super) fn render<'a>(
+    pub(super) fn rasterize<'a>(
         self,
         page: &'a hayro::hayro_syntax::page::Page<'a>,
-        budget: &resources::Budget,
+        cache: &hayro::RenderCache<'a>,
         active: impl Fn() -> bool,
-    ) -> Option<preview::Preview<resources::Lease>> {
+    ) -> Option<Pixmap> {
         let (pw, ph) = page.render_dimensions();
         let [w, h] = self.resolution();
         let [sx, sy] = [
@@ -89,7 +89,7 @@ impl Region {
         let mut ctx = RenderContext::new(w, h);
         hayro::render_into(
             page,
-            &hayro::RenderCache::new(),
+            cache,
             &Default::default(),
             &Default::default(),
             &mut ctx,
@@ -108,12 +108,35 @@ impl Region {
                 ..Default::default()
             },
         );
+        active().then_some(pixels)
+    }
+
+    pub(super) fn encode(
+        pixels: Pixmap,
+        budget: &resources::Budget,
+        active: impl Fn() -> bool,
+    ) -> Option<preview::Preview<resources::Lease>> {
         if !active() {
             return None;
         }
         let bytes = pixels.into_png().ok()?;
+        if !active() {
+            return None;
+        }
         let lease = budget.page(bytes.len())?;
         preview::Preview::register(bytes, "image/png", lease).ok()
+    }
+
+    #[cfg(test)]
+    pub(super) fn render<'a>(
+        self,
+        page: &'a hayro::hayro_syntax::page::Page<'a>,
+        cache: &hayro::RenderCache<'a>,
+        budget: &resources::Budget,
+        active: impl Fn() -> bool,
+    ) -> Option<preview::Preview<resources::Lease>> {
+        let pixels = self.rasterize(page, cache, &active)?;
+        Self::encode(pixels, budget, active)
     }
 }
 

@@ -90,14 +90,31 @@ fn encode_page(
     })
 }
 
+fn rasterize_page<'a>(
+    page: &'a hayro::hayro_syntax::page::Page<'a>,
+) -> anyhow::Result<(hayro::vello_cpu::Pixmap, f32, PageText)> {
+    let pixels = syntra_pdf_core::preview(page)?;
+    Ok((
+        pixels,
+        page.render_dimensions().0 * (96.0 / 72.0),
+        PageText::from_page(page),
+    ))
+}
+
+fn finish_rendered_page(
+    (pixels, width, text): (hayro::vello_cpu::Pixmap, f32, PageText),
+    budget: &resources::Budget,
+) -> anyhow::Result<RenderedPage> {
+    let mut rendered = encode_page(pixels, width, budget)?;
+    rendered.text = text;
+    Ok(rendered)
+}
+
 fn render<'a>(
     page: &'a hayro::hayro_syntax::page::Page<'a>,
     budget: &resources::Budget,
 ) -> anyhow::Result<RenderedPage> {
-    let pixels = syntra_pdf_core::preview(page)?;
-    let mut rendered = encode_page(pixels, page.render_dimensions().0 * (96.0 / 72.0), budget)?;
-    rendered.text = PageText::from_page(page);
-    Ok(rendered)
+    finish_rendered_page(rasterize_page(page)?, budget)
 }
 
 fn serve(
@@ -137,65 +154,84 @@ fn serve(
     let signed = memchr::memmem::find(data.as_ref(), b"/ByteRange").is_some();
     let mut history = History::new(data, protected || signed);
     publish(Reply::Opened(pages.len(), history.current.clone(), signed));
-    while let Ok(command) = commands.recv_blocking() {
-        let pages = pdf.pages();
-        let number = match command {
-            Command::Change(number, change) => {
-                let _guard = budget.render();
+    loop {
+        let (number, change) = {
+            let pages = pdf.pages();
+            let mut cache = hayro::RenderCache::new();
+            loop {
+                let Ok(command) = commands.recv_blocking() else {
+                    return;
+                };
+                let number = match command {
+                    Command::Change(number, change) => break (number, change),
+                    Command::Page(number) => number,
+                    Command::Detail(Some(region)) => {
+                        let active = || !commands.is_closed() && commands.is_empty();
+                        if !active() {
+                            continue;
+                        }
+                        let rendering = budget.render();
+                        let Some(page) = pages.get(region.page - 1).filter(|_| active()) else {
+                            continue;
+                        };
+                        // Optional refinement must not take down the document worker.
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            region.rasterize(page, &cache, active)
+                        }));
+                        drop(rendering);
+                        let pixels = match result {
+                            Ok(Some(pixels)) => pixels,
+                            Ok(None) => continue,
+                            Err(_) => {
+                                cache = hayro::RenderCache::new();
+                                continue;
+                            }
+                        };
+                        if let Some(strip) = Region::encode(pixels, budget, active)
+                            && active()
+                        {
+                            publish(Reply::Detail(region, strip));
+                        }
+                        continue;
+                    }
+                    Command::Detail(None) => continue,
+                    Command::Password(_) => return,
+                };
                 if commands.is_closed() {
-                    break;
-                }
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    history.apply(&mut pdf, number, change, budget)
-                }))
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("Could not edit this PDF.")));
-                publish(Reply::Changed(
-                    result.map(Box::new).map_err(|e| format!("{e:#}")),
-                ));
-                continue;
-            }
-            Command::Page(number) => number,
-            Command::Detail(Some(region)) => {
-                let active = || !commands.is_closed() && commands.is_empty();
-                if !active() {
-                    continue;
+                    return;
                 }
                 let rendering = budget.render();
-                let Some(page) = pages.get(region.page - 1).filter(|_| active()) else {
-                    continue;
-                };
-                // Optional refinement must not take down the document worker.
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    region.render(page, budget, active)
-                }));
-                drop(rendering);
-                if let Ok(Some(strip)) = result
-                    && active()
-                {
-                    publish(Reply::Detail(region, strip));
+                // The tab may have closed while another document was rendering.
+                if commands.is_closed() {
+                    return;
                 }
-                continue;
+                let raster = number
+                    .checked_sub(1)
+                    .and_then(|i| pages.get(i))
+                    .ok_or_else(|| anyhow::anyhow!("Invalid PDF page number."))
+                    .and_then(rasterize_page);
+                drop(rendering);
+                if commands.is_closed() {
+                    return;
+                }
+                let result = raster.and_then(|raw| finish_rendered_page(raw, budget));
+                if !commands.is_closed() {
+                    publish(Reply::Page(result.map_err(|e| format!("{e:#}"))));
+                }
             }
-            Command::Detail(None) => continue,
-            Command::Password(_) => break,
         };
+        let guard = budget.render();
         if commands.is_closed() {
             break;
         }
-        let rendering = budget.render();
-        // The tab may have closed while another document was rendering.
-        if commands.is_closed() {
-            break;
-        }
-        let result = number
-            .checked_sub(1)
-            .and_then(|i| pages.get(i))
-            .ok_or_else(|| anyhow::anyhow!("Invalid PDF page number."))
-            .and_then(|p| render(p, budget));
-        drop(rendering);
-        if !commands.is_closed() {
-            publish(Reply::Page(result.map_err(|e| format!("{e:#}"))));
-        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            history.apply(&mut pdf, number, change, budget)
+        }))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("Could not edit this PDF.")));
+        drop(guard);
+        publish(Reply::Changed(
+            result.map(Box::new).map_err(|e| format!("{e:#}")),
+        ));
     }
 }
 
@@ -910,12 +946,15 @@ fn pdf_large_documents_release_sources_and_cached_pages() {
 fn detail_uses_page_coordinates_and_releases_its_lease() {
     use hayro::vello_cpu::Pixmap;
     let budget = resources::Budget::default();
+    let cache = hayro::RenderCache::new();
     let pdf = Pdf::new_with_password(PdfData::from(pdf_fixture(0)), "").unwrap();
     let page = &pdf.pages()[0];
     for (y, white) in [(50, false), (910, true)] {
         let region = Region::parse(&format!("1:1440:1920:100:{y}:180:160")).unwrap();
-        assert!(region.render(page, &budget, || false).is_none());
-        let preview = region.render(page, &budget, || true).unwrap();
+        assert!(region.render(page, &cache, &budget, || false).is_none());
+        let pixels = region.rasterize(page, &cache, || true).unwrap();
+        assert!(Region::encode(pixels, &budget, || false).is_none());
+        let preview = region.render(page, &cache, &budget, || true).unwrap();
         let file = asset(preview.path()).unwrap();
         let bytes = file.read_range(0, file.len() as usize).unwrap();
         let decoded = Pixmap::from_png(std::io::Cursor::new(bytes)).unwrap();
