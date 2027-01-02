@@ -221,6 +221,7 @@ SSH / SFTP · 凭据不写入配置	SSH / SFTP · Credentials are not stored
 收起清单	Show fewer items
 已删除 {count} 个项目	Deleted {count} entries
 删除未完成：{message}	Deletion incomplete: {message}
+服务器名称不能为空	Server name cannot be empty.
 主机地址	Host address
 端口	Port
 用户名	Username

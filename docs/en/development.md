@@ -16,15 +16,15 @@ Build with the optional feature and pass the runtime flag to use Glory's Apace s
 
 ```powershell
 cargo run --locked -p arcnix --features native-desktop -- --native-desktop
-cargo test --locked -p arcnix --features native-desktop --bin arcnix native_desktop
+cargo xtask test-native
 cargo test --locked -p arcnix --features native-desktop --bin arcnix apace_child_clips_and_returns_focus -- --ignored --test-threads=1
 ```
 
-Open This computer or a saved SSH server. Launch Files and Monitor from the dock, drag the title bars, resize from the lower right and check that overlapping windows rise on click. Files offers read-only navigation in pages of 100 entries. Monitor shows CPU and memory samples while active. Check the Arcnix process tree for zero WebView2 children.
+Use a separate profile to add and edit an SSH server. Search by group, host and tag, clear the filter and open This computer or a saved SSH server. Launch Files and Monitor from the dock, drag the title bars, resize from the lower right and check that overlapping windows rise on click. Files offers read-only navigation in pages of 100 entries. Check CPU, memory, network rates and disk usage in Monitor. Refresh manually and allow two samples for network rates. Check the Arcnix process tree for zero WebView2 children.
 
 On an SSH session, open pgAdmin and start the PostgreSQL tunnel. Only a running backend creates the child WebView2. Cover it with Files and the application menu, switch sessions, minimize and restore. Repeat across monitors with different DPI. The ignored test requires an interactive Windows desktop with GPU and WebView2. It exercises the child host and clipping using a reserved loopback port. Database login needs a live server.
 
-This preview uses in-memory window positions and the bundled Tide wallpaper. Use the regular desktop for editing profiles, file transfers, Terminal, Code and other apps.
+This preview uses in-memory window positions and the bundled Tide wallpaper. Use the regular desktop for file transfers, Terminal, Code and other apps.
 
 ## Cargo dependencies and licenses
 

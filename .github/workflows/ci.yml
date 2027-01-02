@@ -364,6 +364,7 @@ jobs:
       - run: python -m unittest discover -s tools -p test_copilot_wsl_acceptance.py
       - run: cargo xtask clippy
       - run: cargo xtask test
+      - run: cargo xtask test-native
       - name: Start the GUI from a read-only installation directory
         shell: pwsh
         run: |

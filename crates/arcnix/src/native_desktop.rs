@@ -113,7 +113,7 @@ impl Layout {
                     x: 556.,
                     y: 188.,
                     w: 450.,
-                    h: 310.,
+                    h: 450.,
                 },
                 Rect {
                     x: 292.,
@@ -389,15 +389,33 @@ fn action(label: &'static str, mut f: impl FnMut() + 'static) -> impl Widget {
     button().label(i18n::bind(label)).on(activate, move |_| f())
 }
 
+fn visible_profiles<'a>(
+    config: &'a AppConfig,
+    query: &'a str,
+) -> impl Iterator<Item = &'a ServerProfile> {
+    let query = query.trim();
+    config.available_servers().filter(move |profile| {
+        if query.is_empty() {
+            return true;
+        }
+        let group = profile
+            .group_id
+            .as_ref()
+            .and_then(|id| config.groups.iter().find(|g| &g.id == id))
+            .map_or("", |g| g.name.as_str());
+        arcnix_core::config::server_labels::matches(profile, group, query)
+    })
+}
+
 fn screen(ui: Ui, layout: Cage<Layout>) -> impl Widget {
     let state = ui.state;
     let local = ui.clone();
     let connect = ui.clone();
     let disconnect = ui.clone();
+    let add = ui.clone();
     let sessions = state.map(|s| {
-        s.config
-            .available_servers()
-            .map(|p| (p.id.clone(), p.name.clone()))
+        visible_profiles(&s.config, &s.search)
+            .map(|p| (p.id.clone(), p.name.clone(), s.server_connection(&p.id).0))
             .collect::<Vec<_>>()
     });
     let dock = ui.clone();
@@ -412,19 +430,45 @@ fn screen(ui: Ui, layout: Cage<Layout>) -> impl Widget {
             action("This computer", move || {
                 local.enter_local_desktop(local_desktop::Target::Native)
             }),
-            text().class("section").content(i18n::bind("服务器")),
+            row().class("rail-row").fill((
+                text().class("title").content(i18n::bind("服务器")),
+                action("添加服务器", move || servers::new_server(&add)),
+            )),
+            row().class("rail-row").fill((
+                text().class("section").content(i18n::bind("搜索")),
+                servers::search_input(state),
+            )),
+            when(
+                state.map(|s| visible_profiles(&s.config, &s.search).next().is_none()),
+                || {
+                    text()
+                        .class("section")
+                        .content(i18n::bind("未找到匹配的服务器或分组"))
+                },
+            ),
             col()
                 .class("servers")
                 .fill(each(sessions).key(|p| p.0.clone()).children(move |item| {
                     let value = item.value;
                     let ui = connect.clone();
-                    button()
-                        .label(value.map(|p| p.1.clone()))
-                        .on(activate, move |_| {
-                            if ui.activate_server(value.get().0) {
-                                ui.open_workbench(server_desktop::Tab::Desktop);
-                            }
-                        })
+                    let edit = ui.clone();
+                    row().class("rail-row").fill((
+                        button()
+                            .class(
+                                value.map(|p| {
+                                    if p.2 { "profile online" } else { "profile" }.to_owned()
+                                }),
+                            )
+                            .label(value.map(|p| p.1.clone()))
+                            .on(activate, move |_| {
+                                if ui.activate_server(value.get().0) {
+                                    ui.open_workbench(server_desktop::Tab::Desktop);
+                                }
+                            }),
+                        action("编辑", move || {
+                            servers::edit_server(&edit, &value.get().0)
+                        }),
+                    ))
                 })),
             text()
                 .class("notice")
@@ -440,7 +484,7 @@ fn screen(ui: Ui, layout: Cage<Layout>) -> impl Widget {
             let menu = dock.clone();
             fragment((
                 frame(ui.clone(), layout, 0, files(ui.clone())),
-                frame(ui.clone(), layout, 1, monitor(state)),
+                frame(ui.clone(), layout, 1, monitor(ui.clone())),
                 frame(ui.clone(), layout, 2, pgadmin_ui::page(ui)),
                 when(layout.map(|l| l.menu), move || {
                     let ui = menu.clone();
@@ -637,7 +681,8 @@ fn files(ui: Ui) -> impl Widget {
     })
 }
 
-fn monitor(state: Cage<State>) -> impl Widget {
+fn monitor(ui: Ui) -> impl Widget {
+    let state = ui.state;
     col().class("monitor").fill((
         text().class("stat").content(state.map(|s| {
             s.metrics
@@ -663,6 +708,39 @@ fn monitor(state: Cage<State>) -> impl Widget {
                     },
                 )
         })),
+        text().class("stat").content(state.map(|s| {
+            let usage = s.metrics.usage.as_ref();
+            let rx = usage.and_then(|u| u.receive_bytes_per_second);
+            let tx = usage.and_then(|u| u.transmit_bytes_per_second);
+            if rx.is_none() && tx.is_none() {
+                return i18n::translate("等待下一次采样");
+            }
+            format!("↓ {}   ↑ {}", monitor_ui::rate(rx), monitor_ui::rate(tx))
+        })),
+        text().class("title").content(i18n::bind("磁盘")),
+        col().class("volumes").fill(
+            each(state.map(|s| {
+                s.metrics
+                    .usage
+                    .iter()
+                    .flat_map(|u| &u.snapshot.disks)
+                    .enumerate()
+                    .map(|(index, d)| {
+                        (index, {
+                            format!(
+                                "{}    {} / {}",
+                                d.mount,
+                                size(d.used_bytes),
+                                size(d.total_bytes)
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            }))
+            .key(|line| line.0)
+            .children(|item| text().content(item.value.map(|line| line.1.clone()))),
+        ),
+        action("刷新资源数值", move || ui.metrics_refresh()),
         text().content(state.map(|s| s.metrics.updated.clone())),
         text()
             .class("form-error")
@@ -673,6 +751,33 @@ fn monitor(state: Cage<State>) -> impl Widget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_search_combines_group_host_and_labels_without_changing_profiles() {
+        let mut config = AppConfig::default();
+        config.groups.push(arcnix_core::config::model::ServerGroup {
+            id: "g".into(),
+            name: "West".into(),
+        });
+        config.servers.push(ServerProfile {
+            host: "db.example".into(),
+            group_id: Some("g".into()),
+            tags: vec!["primary".into()],
+            ..Default::default()
+        });
+        config.servers.push(ServerProfile {
+            host: "web.example".into(),
+            ..Default::default()
+        });
+        let hosts = |query: &str| {
+            visible_profiles(&config, query)
+                .map(|p| p.host.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(hosts("  WEST db primary "), ["db.example"]);
+        assert!(hosts("west web").is_empty());
+        assert_eq!(hosts("  "), ["db.example", "web.example"]);
+    }
 
     #[test]
     fn only_front_windows_cut_the_web_surface() {

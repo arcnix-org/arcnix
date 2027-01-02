@@ -121,6 +121,17 @@ fn apply_tree_drop(ui: &Ui, value: &str) {
     }
 }
 
+pub(crate) fn search_input(state: Cage<State>) -> impl Widget {
+    input()
+        .name(i18n::bind("搜索"))
+        .value(state.map(|s| s.search.clone()))
+        .on(value_changed, move |event| {
+            if let Event::ValueChanged { value, .. } = event {
+                state.revise(|s| s.search = value);
+            }
+        })
+}
+
 fn tree_filtered(s: &State) -> bool {
     s.connected_servers_only || !s.search.trim().is_empty()
 }
@@ -365,14 +376,7 @@ pub(crate) fn sidebar(ui: Ui) -> impl Widget {
             )),
         navigation::local_desktop_entry(ui.clone()),
         row().class("server-search").fill((
-            input()
-                .name(i18n::bind("搜索"))
-                .value(state.map(|s| s.search.clone()))
-                .on(value_changed, move |event| {
-                    if let Event::ValueChanged { value, .. } = event {
-                        state.revise(|s| s.search = value);
-                    }
-                }),
+            search_input(state),
             text()
                 .class("action-glyph glyph-search server-search-icon")
                 .content(""),
