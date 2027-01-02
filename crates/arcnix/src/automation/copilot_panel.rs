@@ -1416,51 +1416,67 @@ enum Part {
     Code(String),
 }
 
-/// A reply split at its top-level code blocks, which are shown as text with Copy. Prose goes
-/// through the editor's renderer: a reply cannot load or open anything. A code block inside a
-/// list or quote stays in its prose.
+/// A reply split at its top-level code blocks, which are shown as text with Copy. Prose is
+/// rendered in the same single parser pass with links/images stripped and raw HTML escaped: a
+/// reply cannot load or open anything. A code block inside a list or quote stays in its prose.
 fn parts(text: &str) -> Vec<Part> {
-    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
-    let prose = |source: &str| {
-        (!source.trim().is_empty()).then(|| {
-            let html = crate::editor::code_editor::render_markdown(source).map(|h| h.to_string());
-            Part::Prose(html.unwrap_or_else(|| {
-                // Too large to render: shown as text.
-                let mut escaped = String::new();
-                pulldown_cmark::html::push_html(
-                    &mut escaped,
-                    std::iter::once(Event::Text(source.into())),
-                );
-                escaped
-            }))
-        })
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd, html};
+    const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
+    let flush_prose = |source: &str, events: &mut Vec<Event<'_>>| {
+        if source.trim().is_empty() {
+            events.clear();
+            return None;
+        }
+        let mut rendered = String::new();
+        html::push_html(&mut rendered, events.drain(..));
+        if rendered.len() <= MAX_HTML_BYTES {
+            return Some(Part::Prose(rendered));
+        }
+        // Too large to render: shown as text.
+        let mut escaped = String::new();
+        html::push_html(&mut escaped, std::iter::once(Event::Text(source.into())));
+        Some(Part::Prose(escaped))
     };
     let mut parts = Vec::new();
     let (mut from, mut depth) = (0, 0usize);
     let mut code: Option<String> = None;
+    let mut prose_events: Vec<Event<'_>> = Vec::new();
     let options = crate::editor::code_editor::MARKDOWN_OPTIONS;
     for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
         match event {
             Event::Start(Tag::CodeBlock(_)) if depth == 0 => {
-                parts.extend(prose(&text[from..range.start]));
+                parts.extend(flush_prose(&text[from..range.start], &mut prose_events));
                 code = Some(String::new());
             }
             Event::End(TagEnd::CodeBlock) if code.is_some() => {
                 parts.extend(code.take().map(Part::Code));
                 from = range.end;
             }
-            Event::Text(chunk) => {
+            Event::Text(chunk) if code.is_some() => {
                 if let Some(code) = &mut code {
                     code.push_str(&chunk);
                 }
             }
-            Event::Start(_) => depth += 1,
-            Event::End(_) => depth = depth.saturating_sub(1),
-            _ => {}
+            _ if code.is_some() => {}
+            event => {
+                match &event {
+                    Event::Start(_) => depth += 1,
+                    Event::End(_) => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                match event {
+                    Event::Html(raw) | Event::InlineHtml(raw) => {
+                        prose_events.push(Event::Text(raw));
+                    }
+                    Event::Start(Tag::Link { .. } | Tag::Image { .. })
+                    | Event::End(TagEnd::Link | TagEnd::Image) => {}
+                    other => prose_events.push(other),
+                }
+            }
         }
     }
     if from < text.len() {
-        parts.extend(prose(&text[from..]));
+        parts.extend(flush_prose(&text[from..], &mut prose_events));
     }
     parts
 }
@@ -2215,6 +2231,7 @@ fn row_widget(ui: Ui, row: Cage<(usize, Row)>) -> impl Widget {
         }),
         (kind == 1).then(|| {
             let command = matches!(row.get().1, Row::Answer(Item::Command { .. }));
+            let cached = std::cell::RefCell::new(None::<(Item, Vec<(usize, Part)>)>);
             col()
                 .class(if command {
                     "copilot-answer copilot-command"
@@ -2223,19 +2240,33 @@ fn row_widget(ui: Ui, row: Cage<(usize, Row)>) -> impl Widget {
                 })
                 .fill((
                     command.then(|| {
-                        text().class("copilot-command-reason").content(row.map(
-                            |row| match &row.1 {
+                        text().class("copilot-command-reason").content(
+                            row.map(|row| match &row.1 {
                                 Row::Answer(Item::Command { reason, .. }) => {
                                     format!("{} {reason}", i18n::translate("Suggested command:"))
                                 }
                                 _ => String::new(),
-                            },
-                        ))
+                            })
+                            .with_partial_eq(),
+                        )
                     }),
-                    each(row.map(|row| match &row.1 {
-                        Row::Answer(item) => reply_parts(item),
-                        _ => Vec::new(),
-                    }))
+                    each(
+                        row.map(move |row| match &row.1 {
+                            Row::Answer(item) => {
+                                let mut cache = cached.borrow_mut();
+                                if let Some((previous, parts)) = cache.as_ref()
+                                    && previous == item
+                                {
+                                    return parts.clone();
+                                }
+                                let parts = reply_parts(item);
+                                *cache = Some((item.clone(), parts.clone()));
+                                parts
+                            }
+                            _ => Vec::new(),
+                        })
+                        .with_partial_eq(),
+                    )
                     .key(|(index, part)| (*index, matches!(part, Part::Code(_))))
                     .children(|part| part_widget(part.value)),
                     // Whatever the reply says: a suggestion runs nothing and asks nothing.
@@ -2828,9 +2859,13 @@ pub(crate) fn panel_widget(ui: Ui) -> impl Widget {
             when(state.map(shows_conversation), move || {
                 let conversation = conversation.clone();
                 col().class("copilot-conversation").fill(
-                    each(state.map(|s| view(s).map(rows).unwrap_or_default()))
-                        .key(|(index, row)| (*index, row.kind()))
-                        .children(move |row| row_widget(conversation.clone(), row.value)),
+                    each(
+                        state
+                            .map(|s| view(s).map(rows).unwrap_or_default())
+                            .with_partial_eq(),
+                    )
+                    .key(|(index, row)| (*index, row.kind()))
+                    .children(move |row| row_widget(conversation.clone(), row.value)),
                 )
             }),
             col().class("copilot-cards").fill((
@@ -4430,5 +4465,46 @@ pub(crate) mod tests {
             "{texts:?}"
         );
         assert!(!texts.iter().any(|t| t.starts_with("df -h")), "{texts:?}");
+    }
+
+    #[test]
+    fn single_pass_reply_parts_preserve_nested_code_sanitization_and_top_level_splits() {
+        let reply = concat!(
+            "# Summary\n\n",
+            "Check [runbook](https://example.invalid/r) ![img](https://example.invalid/a.png) ",
+            "and <script>alert(1)</script>.\n\n",
+            "- Nested item:\n\n  ```sh\n  systemctl status nginx\n  ```\n\n",
+            "```bash\njournalctl -u nginx -n 50\n```\n\n",
+            "| Host | State |\n| --- | --- |\n| web-1 | ~~old~~ ok |\n"
+        );
+        let parsed = parts(reply);
+        assert_eq!(parsed.len(), 3, "{parsed:?}");
+        let Part::Prose(first) = &parsed[0] else {
+            panic!("expected leading prose: {parsed:?}");
+        };
+        assert!(first.contains("<h1>Summary</h1>"));
+        assert!(first.contains("Check runbook img and &lt;script&gt;alert(1)&lt;/script&gt;."));
+        assert!(
+            !first.contains("example.invalid") && !first.contains("<script>"),
+            "{first}"
+        );
+        // Nested code block inside a list remains inline prose HTML rather than splitting the
+        // reply.
+        assert!(
+            first
+                .contains("<pre><code class=\"language-sh\">systemctl status nginx\n</code></pre>"),
+            "{first}"
+        );
+        assert_eq!(
+            parsed[1],
+            Part::Code("journalctl -u nginx -n 50\n".to_owned())
+        );
+        let Part::Prose(last) = &parsed[2] else {
+            panic!("expected trailing table prose: {parsed:?}");
+        };
+        assert!(
+            last.contains("<table>") && last.contains("<del>old</del> ok"),
+            "{last}"
+        );
     }
 }
