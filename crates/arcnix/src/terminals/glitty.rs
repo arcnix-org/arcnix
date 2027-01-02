@@ -17,6 +17,8 @@ struct Screen {
     dirty: bool,
     previous: Vec<Vec<glitty_core::Span>>,
     cursor: Option<(usize, usize)>,
+    #[cfg(all(windows, feature = "native-desktop"))]
+    scroll_state: (bool, bool),
 }
 
 fn geometry(cols: u32, rows: u32) -> Geometry {
@@ -40,6 +42,8 @@ impl Grid {
             dirty: false,
             previous: vec![],
             cursor: None,
+            #[cfg(all(windows, feature = "native-desktop"))]
+            scroll_state: (false, false),
         })))
     }
 
@@ -179,6 +183,14 @@ impl Grid {
     }
 
     #[cfg(all(windows, feature = "native-desktop"))]
+    pub(super) fn scroll_state(&self) -> (bool, bool) {
+        self.0.lock().unwrap().scroll_state
+    }
+    #[cfg(all(windows, feature = "native-desktop"))]
+    pub(super) fn bracketed_paste(&self) -> bool {
+        self.0.lock().unwrap().model.input_modes().bracketed_paste
+    }
+    #[cfg(all(windows, feature = "native-desktop"))]
     pub(super) fn application_cursor(&self) -> bool {
         self.0
             .lock()
@@ -244,6 +256,10 @@ impl Grid {
             "app_cursor":modes.application_cursor,"bracketed":modes.bracketed_paste,
             "mouse":modes.mouse,"sgr_mouse":modes.sgr_mouse,"drag":modes.drag,"motion":modes.motion,
             "focus":modes.focus,"lines":lines});
+        #[cfg(all(windows, feature = "native-desktop"))]
+        {
+            s.scroll_state = (f.alternate, f.scrollback != 0);
+        }
         s.cursor = f.cursor;
         s.previous = f.lines;
         drop(s);

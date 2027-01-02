@@ -8,6 +8,7 @@ use wingy::event::WindowEvent;
 use wingy::window::Window;
 
 use super::*;
+mod geometry;
 
 // Only rewrite embedded SVG URLs from the compiled application stylesheet.
 // Keep the loader closed to arbitrary data URLs from runtime content.
@@ -149,7 +150,11 @@ fn viewport(
 
 // The web host applies these stacking and placement values in desktop-geometry.js.
 // Use the same window identities, saved bounds and cascade slots in Apace.
-fn window_rules(state: &State, renderer: &glory_apace::Renderer) -> String {
+fn window_rules(
+    state: &State,
+    renderer: &glory_apace::Renderer,
+    geometry: &mut geometry::Layout,
+) -> String {
     use std::fmt::Write;
     let mut rules = String::new();
     if !server_desktop::visible(state) {
@@ -164,6 +169,13 @@ fn window_rules(state: &State, renderer: &glory_apace::Renderer) -> String {
     rules.push('}');
     let prefs = &server_apps_ui::current(state).app_settings.terminal;
     let colors = terminal_colors::Colors::of(prefs.palette, prefs.theme.is_dark(state.system_dark));
+    let [cursor, selection, selected] =
+        terminal_colors::Colors::interaction(prefs.palette, prefs.theme.is_dark(state.system_dark));
+    write!(
+        rules,
+        ".terminal-native{{--cursor:{cursor};--selection:{selection};--selection-text:{selected}}}"
+    )
+    .unwrap();
     let [r, g, b] = colors.background;
     let [fr, fg, fb] = colors.foreground;
     write!(
@@ -227,14 +239,20 @@ fn window_rules(state: &State, renderer: &glory_apace::Renderer) -> String {
     if workbench.overview.is_some() {
         return rules;
     }
+    geometry.sync(state, renderer);
     for (index, &page) in workbench.stacking_order().iter().enumerate() {
         let class = server_desktop::window_class(page);
         write!(rules, ".desktop-window.{class}{{z-index:{};", index + 1).unwrap();
         let layout = workbench.window(page);
         if layout.maximized {
             rules.push_str("inset:0;");
-        } else if let Some(bounds) = layout.bounds {
-            write!(rules, "inset:min({}px,100% - 18px) auto auto min({}px,100% - 64px);width:min(100%,{}px);height:min(100%,{}px);", bounds.y, bounds.x, bounds.width, bounds.height).unwrap();
+        } else if let Some(bounds) = geometry.bounds(page).or(layout.bounds) {
+            write!(
+                rules,
+                "inset:{}px auto auto {}px;width:{}px;height:{}px;",
+                bounds.y, bounds.x, bounds.width, bounds.height
+            )
+            .unwrap();
         } else {
             let offset = workbench.slot(page) * 26;
             write!(
@@ -256,6 +274,9 @@ fn window_rules(state: &State, renderer: &glory_apace::Renderer) -> String {
 }
 
 struct Desktop {
+    pointer: Option<(f32, f32)>,
+    geometry: geometry::Layout,
+    ime: terminal::native::Composition,
     css: String,
     base_len: usize,
     renderer: glory_apace::Renderer,
@@ -268,6 +289,31 @@ struct Desktop {
 
 impl Desktop {
     fn event(&mut self, window: &dyn Window, event: &WindowEvent) {
+        match event {
+            WindowEvent::PointerMoved {
+                position,
+                primary: true,
+                ..
+            } => {
+                let scale = window.scale_factor();
+                self.pointer = Some(((position.x / scale) as f32, (position.y / scale) as f32));
+            }
+            WindowEvent::PointerLeft { .. } | WindowEvent::Focused(false) => self.pointer = None,
+            WindowEvent::MouseWheel { delta, .. } => {
+                if let Some(at) = self.pointer {
+                    use wingy::event::MouseScrollDelta;
+                    let amount = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => f64::from(*y),
+                        MouseScrollDelta::PixelDelta(pos) => pos.y,
+                        _ => 0.,
+                    };
+                    terminal::native::wheel(&self.ui, &self.renderer, at, amount);
+                }
+            }
+            _ => {}
+        }
+        self.geometry.event(&self.ui, &self.renderer, window, event);
+        self.ime.event(&self.ui, &self.renderer, event);
         let state = self.ui.state;
         let theme = match event {
             WindowEvent::ThemeChanged(theme) => Some(*theme),
@@ -302,7 +348,7 @@ impl Desktop {
         if matches!(event, WindowEvent::RedrawRequested) {
             terminal::advance_native_frames(&self.ui);
         }
-        let rules = state.with(|s| window_rules(s, &self.renderer));
+        let rules = state.with(|s| window_rules(s, &self.renderer, &mut self.geometry));
         if self.css[self.base_len..] != rules {
             self.css.truncate(self.base_len);
             self.css.push_str(&rules);
@@ -364,11 +410,24 @@ pub(super) fn run(
         }
     })?;
     let keys = ui.clone();
-    window
-        .on_focused_view_key(move |from, key, text| terminal::native::key(&keys, from, key, text));
+    window.on_focused_view_key(move |from, key, text| {
+        if matches!(
+            key.key,
+            "Home" | "End" | "ArrowLeft" | "ArrowRight" | "Escape"
+        ) && let Some((id, handler)) = keys.state.with(|s| s.chart_key.clone())
+            && from == id
+        {
+            handler(key.key);
+            return true;
+        }
+        terminal::native::key(&keys, from, key, text)
+    });
     window.mount(root)?;
     servers::detect_default_ssh_import(&ui);
     let mut desktop = Desktop {
+        pointer: None,
+        geometry: geometry::Layout::default(),
+        ime: Default::default(),
         base_len: css.len(),
         css,
         ui,

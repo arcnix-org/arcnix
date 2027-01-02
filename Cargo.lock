@@ -395,6 +395,8 @@ dependencies = [
  "tao",
  "tempfile",
  "time",
+ "unicode-segmentation",
+ "unicode-width",
  "webkit2gtk",
  "webview2-com",
  "windows",

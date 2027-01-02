@@ -199,6 +199,6 @@ pub(crate) fn panel(ui: Ui, section: monitor_ui::Section) -> impl Widget {
             monitor_ui::Section::Network => "resource-trend-plots plot-network",
             _ => "resource-trend-plots",
         }).fill(each(state.map(move |_|chart_data.with(|data|data.1.clone())))
-            .key(|v|v.key.clone()).children(|item| images::view(item.value))),
+            .key(|v|v.key.clone()).children(move |item| images::view(item.value,state))),
     ))
 }

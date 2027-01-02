@@ -184,28 +184,38 @@ fn save_bounds(ui: &Ui, input: &str) {
     let Ok(event) = serde_json::from_str::<BoundsEvent>(input) else {
         return;
     };
-    if event.bounds.validate().is_err() {
-        return;
-    }
     let page = event.window.map_or_else(
         || app_page(event.app),
         |id| window_tabs::page(event.app, id),
     );
+    commit_bounds(ui, page, event.epoch, event.app, event.bounds);
+}
+
+pub(crate) fn commit_bounds(
+    ui: &Ui,
+    page: WorkspacePage,
+    epoch: u64,
+    app: DesktopApp,
+    bounds: WindowBounds,
+) {
+    if bounds.validate().is_err() {
+        return;
+    }
     let changed = ui.state.revise(|s| {
         if !visible(s)
             || s.dialog.is_some()
-            || s.epoch != event.epoch
+            || s.epoch != epoch
             || s.workbench.overview.is_some()
             || !s.workbench.window_visible(page)
-            || app_id(page) != Some(event.app)
+            || app_id(page) != Some(app)
         {
             return false;
         }
-        let window = window_mut(s, page, event.app);
-        if window.maximized || window.bounds == Some(event.bounds) {
+        let window = window_mut(s, page, app);
+        if window.maximized || window.bounds == Some(bounds) {
             return false;
         }
-        window.bounds = Some(event.bounds);
+        window.bounds = Some(bounds);
         true
     });
     if changed && page.tab_window().is_none_or(|id| id == 0) {

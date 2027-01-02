@@ -22,9 +22,13 @@ cargo test --locked -p arcnix --features native-desktop --bin arcnix apace_child
 
 Use a separate profile to compare the server list, search box, settings, icons, wallpaper and dock in both backends. Open Files and Monitor and check window stacking. Check the Arcnix process tree for zero WebView2 children before opening an HTML app.
 
-On an SSH session, open pgAdmin and start the PostgreSQL tunnel. Only a running backend creates the child WebView2. Cover it with Files and the application menu, switch sessions, minimize and restore. Repeat across monitors with different DPI. The ignored test requires an interactive Windows desktop with GPU and WebView2. It exercises the child host and clipping using a reserved loopback port. Database login needs a live server.
+On an SSH session, open pgAdmin and start the PostgreSQL tunnel. Only a running backend creates the child WebView2. Cover it with Files and the application menu, switch sessions, minimize and restore. Repeat across monitors with different DPI. The ignored test requires an interactive Windows desktop with GPU and WebView2. A loopback listener serves no page so the test can verify WebView2 controller focus, clipping, hiding and restoration independently of page scripts. Database login needs a live server.
 
-Both backends mount the same `app(ui)` tree and application stylesheet. Apace loads embedded SVGs and wallpapers from the asset package. Interactions that depend on browser scripts, including window dragging, resizing and terminal input, still need verification in the preview.
+Both backends mount the same `app(ui)` tree and application stylesheet. Apace loads embedded SVGs and wallpapers from the asset package. Compare CSS pixel bounds with the same client area, device scale, theme and language. Check these interactions in both backends.
+
+- Drag the title bar and resize from each edge and corner. Cancel with Escape, then release to save a new placement and reopen the window. Resize the host and check title bar reachability and projection into the new work area.
+- Use a test shell to check IME preedit, candidate position and committed echo. Select multiple lines containing wide characters and ANSI colors. Exercise the configured copy and paste keys and check that Ctrl+C copies a selection or interrupts when none exists. Check scrollback, cursor blinking and PTY size.
+- Tab to a resource chart. Move between samples with the arrow keys, Home and End. Escape and focus loss should dismiss the readout.
 
 ## Cargo dependencies and licenses
 

@@ -25,6 +25,17 @@ impl Colors {
         }
     }
 
+    /// Cursor, selection background and selection text in the Glitty theme.
+    #[cfg(any(test, all(windows, feature = "native-desktop")))]
+    pub(crate) fn interaction(palette: TerminalPalette, dark: bool) -> [&'static str; 3] {
+        match (palette, dark) {
+            (TerminalPalette::Arcnix, false) => ["#245e94", "#38628a", "#ffffff"],
+            (TerminalPalette::Arcnix, true) => ["#8cc4ff", "#8cb8dd", "#102334"],
+            (TerminalPalette::Solarized, false) => ["#586e75", "#526d73", "#fffdf6"],
+            (TerminalPalette::Solarized, true) => ["#93a1a1", "#aabbbb", "#002b36"],
+        }
+    }
+
     pub(super) fn palette(self) -> glitty_core::theme::Palette {
         let slots: [u32; 16] = match self.background {
             [0x19, 0x21, 0x2b] => [
@@ -284,6 +295,18 @@ mod tests {
                     let (_, value) = theme.split_once(&format!("{name}:'#")).unwrap();
                     [0, 2, 4].map(|at| u8::from_str_radix(&value[at..at + 2], 16).unwrap())
                 };
+                for (name, expected) in ["cursor", "selectionBackground", "selectionForeground"]
+                    .into_iter()
+                    .zip(Colors::interaction(palette, dark))
+                {
+                    assert!(
+                        theme
+                            .split('}')
+                            .next()
+                            .unwrap()
+                            .contains(&format!("{name}:'{expected}'"))
+                    );
+                }
                 let shown = Colors {
                     foreground: color("foreground"),
                     background: color("background"),

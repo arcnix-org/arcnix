@@ -260,6 +260,7 @@ fn retries_get_independent_transfer_controls() {
     assert!(!retry.discard.load(Ordering::Relaxed));
 }
 
+type ChartKey = (glory::render::NodeId, Rc<dyn Fn(&str)>);
 type ChartSource = Rc<dyn Fn(Vec<u8>) -> String>;
 
 // Keep the active workspace fields directly on State so existing bindings
@@ -462,6 +463,7 @@ define_state! {
         settings: settings::SettingsState = Default::default(),
         system_dark: bool = true,
         chart_source: Option<ChartSource> = None,
+        chart_key: Option<ChartKey> = None,
         native_tick: Option<std::time::Instant> = None,
         transfer_details: HashMap<String, transfer_details::Details> = Default::default(),
         file_clipboard: Option<file_actions::Clipboard> = None,

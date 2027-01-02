@@ -362,6 +362,8 @@ impl Host {
         let wake = self.wake.clone().context("Desktop not ready")?;
         let (send, receive) = mpsc::channel();
         self.focus = receive;
+        #[cfg(windows)]
+        let native_focus = (send.clone(), wake.clone());
         let allowed = origin.clone();
         let source = origin.clone();
         let (saved, downloads) = mpsc::channel();
@@ -431,6 +433,12 @@ impl Host {
             })
             .with_url(url)
             .build_as_child(window)?;
+        #[cfg(windows)]
+        crate::web_browser_native::on_child_focus(&web, move || {
+            if native_focus.0.send(()).is_ok() {
+                native_focus.1.wake_by_ref();
+            }
+        })?;
         #[cfg(target_os = "macos")]
         let surface = {
             use wry::WebViewExtMacOS;
@@ -551,6 +559,8 @@ impl Host {
             && self.ui.state.with(|s| {
                 server_desktop::visible(s)
                     && s.workbench.window_visible(WorkspacePage::PgAdmin)
+                    && s.workbench.overview.is_none()
+                    && s.fingerprint.is_none()
                     && s.workspace_page != WorkspacePage::PgAdmin
                     && s.dialog.is_none()
             })
@@ -750,13 +760,29 @@ fn apace_child_clips_and_returns_focus() -> Result<()> {
     let url = format!("http://{}/", listener.local_addr()?);
     let result = Rc::new(RefCell::new(None));
     let done = result.clone();
+    let mut pending = None;
     app.mount(text().content("Native parent"))?;
     app.on_window_event(move |window, event| {
         if !matches!(event, WindowEvent::RedrawRequested) || done.borrow().is_some() {
             return;
         }
         let _keep_port = &listener;
-        let view = host.create(&window, &url).unwrap();
+        // The loopback listener never serves a document. Receiving this event
+        // proves activation does not depend on a page or its IPC script.
+        if pending.is_none() {
+            let view = host.create(&window, &url).unwrap();
+            view.web.set_visible(true).unwrap();
+            view.web.focus().unwrap();
+            pending = Some((view, std::time::Instant::now()));
+            window.request_redraw();
+            return;
+        }
+        let (view, start) = pending.as_ref().unwrap();
+        let focused = host.focus.try_recv().is_ok();
+        if !focused && start.elapsed() < std::time::Duration::from_secs(5) {
+            window.request_redraw();
+            return;
+        }
         let area = BoxPx {
             left: 20,
             top: 20,
@@ -772,7 +798,7 @@ fn apace_child_clips_and_returns_focus() -> Result<()> {
             menu_slot: None,
             title_colors: None,
         };
-        position(&view, &port).unwrap();
+        position(view, &port).unwrap();
         let hwnd = view.web.hwnd();
         // SAFETY: The view and its parent are live on this thread. The copy
         // of the window region belongs to this test, not to the system.
@@ -786,11 +812,11 @@ fn apace_child_clips_and_returns_focus() -> Result<()> {
             view.web.focus().unwrap();
             view.web.focus_parent().unwrap();
             port.clip = vec![area];
-            position(&view, &port).unwrap();
+            position(view, &port).unwrap();
             let hidden = !IsWindowVisible(hwnd).as_bool();
             port.clip.clear();
-            position(&view, &port).unwrap();
-            *done.borrow_mut() = Some(ok && hidden && IsWindowVisible(hwnd).as_bool());
+            position(view, &port).unwrap();
+            *done.borrow_mut() = Some(focused && ok && hidden && IsWindowVisible(hwnd).as_bool());
             PostMessageW(
                 Some(parent),
                 WM_CLOSE,

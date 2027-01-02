@@ -37,6 +37,31 @@ fn formatted(key: &str, value: f64) -> String {
 }
 
 impl Chart {
+    fn navigate(&self, position: Option<f64>, key: &str) -> Option<f64> {
+        let h = &self.history;
+        let span = h.end - h.start;
+        if span <= 0. || h.points.is_empty() || key == "Escape" {
+            return None;
+        }
+        let last = h.points.len() - 1;
+        let current = position
+            .and_then(|p| self.inspect(p))
+            .and_then(|(x, _)| {
+                h.points
+                    .iter()
+                    .position(|sample| (sample.0 - h.start) / span == x)
+            })
+            .unwrap_or(last);
+        let index = match key {
+            "Home" => 0,
+            "End" => last,
+            "ArrowLeft" => current.saturating_sub(1),
+            "ArrowRight" => (current + 1).min(last),
+            _ => return position,
+        };
+        Some((h.points[index].0 - h.start) / span)
+    }
+
     fn inspect(&self, fraction: f64) -> Option<(f64, String)> {
         let h = &self.history;
         let span = h.end - h.start;
@@ -213,7 +238,7 @@ pub(super) fn render(data: &Value, publish: &ChartSource, accent: &str, line: &s
     charts
 }
 
-pub(super) fn view(chart: Cage<Chart>) -> impl Widget {
+pub(super) fn view(chart: Cage<Chart>, state: Cage<State>) -> impl Widget {
     col()
         .class(chart.map(|v| format!("resource-trend-chart resource-trend-{}", v.key)))
         .fill((
@@ -249,13 +274,43 @@ pub(super) fn view(chart: Cage<Chart>) -> impl Widget {
                     use glory::render::{EventKind, PlotPointerPhase};
                     use glory::style::{Length, Style};
                     let position = scope.cage(None::<f64>);
+                    let node = scope.cage(None);
+                    let active = scope.cage(false);
                     let inspection = scope
                         .bond(move || position.get().and_then(|x| chart.with(|v| v.inspect(x))));
                     col()
                         .class("resource-trend-series")
+                        .node_ref(node)
+                        .focus(glory::render::FocusMode::TabStop)
+                        .name(chart.map(|c| c.title.clone()))
+                        .on(EventKind::FocusChanged, move |event| {
+                            let Event::FocusChanged(value) = event else {
+                                return;
+                            };
+                            let Some(id) = node.get() else {
+                                return;
+                            };
+                            active.revise(|v| *v = value);
+                            position.revise(|v| *v = value.then_some(1.));
+                            state.revise(|s| {
+                                if value {
+                                    s.chart_key = Some((
+                                        id,
+                                        Rc::new(move |key| {
+                                            let next =
+                                                chart.with(|c| c.navigate(position.get(), key));
+                                            position.revise(|v| *v = next);
+                                        }),
+                                    ));
+                                } else if s.chart_key.as_ref().is_some_and(|(n, _)| *n == id) {
+                                    s.chart_key = None;
+                                }
+                            });
+                        })
                         .on(EventKind::PlotPointer, move |event| {
                             if let Event::PlotPointer { pointer, .. } = event {
                                 let fraction = match pointer.phase {
+                                    PlotPointerPhase::Leave if active.get() => return,
                                     PlotPointerPhase::Leave | PlotPointerPhase::Cancel => None,
                                     _ => Some(pointer.x / pointer.viewport.width),
                                 };
@@ -325,4 +380,8 @@ fn inspection_uses_sample_times_and_keeps_gaps_missing() {
     assert_eq!(chart.inspect(0.7), Some((1., "Latest · CPU: 32.2%".into())));
     assert_eq!(chart.inspect(-1.).unwrap().0, 0.);
     assert!(chart.inspect(f64::NAN).is_none());
+    assert_eq!(chart.navigate(None, "ArrowLeft"), Some(0.1));
+    assert_eq!(chart.navigate(Some(0.1), "ArrowRight"), Some(1.));
+    assert_eq!(chart.navigate(Some(0.1), "Home"), Some(0.));
+    assert_eq!(chart.navigate(Some(0.1), "Escape"), None);
 }

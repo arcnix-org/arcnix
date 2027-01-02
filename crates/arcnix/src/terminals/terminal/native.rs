@@ -7,39 +7,127 @@ use glory::style::{Color, Length, Style};
 use super::*;
 
 #[cfg(all(windows, feature = "native-desktop"))]
+fn focused(s: &State) -> Option<(glory::render::NodeId, u64, u64)> {
+    let (focus, window) = s.terminal.native_focus?;
+    let session = &s.terminal.active;
+    if !s.terminal_available()
+        || s.background
+        || s.fingerprint.is_some()
+        || (server_desktop::visible(s)
+            && (s.workbench.overview.is_some()
+                || s.workbench.stacking_order().last().is_none_or(|page| {
+                    let terminal = window_tabs::page(
+                        arcnix_core::desktop::server_apps::DesktopApp::Terminal,
+                        window,
+                    );
+                    *page != terminal && !(page.base() == WorkspacePage::Editor && docked(s))
+                })))
+        || s.dialog.is_some()
+        || s.terminal.menu.is_some()
+        || s.terminal.groups.selected(window) != Some(session.id)
+        || session.status != Status::Running
+        || !surface_visible(s, window)
+    {
+        return None;
+    }
+    Some((focus, s.epoch, session.id))
+}
+
+#[cfg(all(windows, feature = "native-desktop"))]
 pub(crate) fn key(
     ui: &Ui,
     from: glory::render::NodeId,
     key: KeyboardInput<'_>,
     text: Option<&str>,
 ) -> bool {
-    let accepted = ui.state.with(|s| {
-        let (focus, window) = s.terminal.native_focus?;
-        let session = &s.terminal.active;
-        if focus != from
-            || !s.terminal_available()
-            || s.background
-            || (server_desktop::visible(s)
-                && (s.workbench.overview.is_some()
-                    || s.workbench.stacking_order().last().is_none_or(|page| {
-                        let terminal = window_tabs::page(
-                            arcnix_core::desktop::server_apps::DesktopApp::Terminal,
-                            window,
-                        );
-                        *page != terminal && !(page.base() == WorkspacePage::Editor && docked(s))
-                    })))
-            || s.dialog.is_some()
-            || s.terminal.menu.is_some()
-            || s.terminal.groups.selected(window) != Some(session.id)
-            || session.status != Status::Running
-            || !surface_visible(s, window)
-        {
-            return None;
+    use arcnix_core::desktop::desktop_shortcuts::{Action as Shortcut, Scope as KeyScope};
+    let Some((focus, _, id)) = ui.state.with(focused) else {
+        return false;
+    };
+    if focus != from || key.composing || ui.state.with(|s| !s.terminal.preedit.is_empty()) {
+        return false;
+    }
+    let mut chord = String::new();
+    for (enabled, prefix) in [
+        (key.control, "Ctrl+"),
+        (key.alt, "Alt+"),
+        (key.shift, "Shift+"),
+        (key.meta, "Meta+"),
+    ] {
+        if enabled {
+            chord.push_str(prefix);
         }
-        let grid = session.grid.as_ref()?;
-        let port = session.input_port.as_ref()?;
-        if key.meta || key.composing || key.alt && !key.control {
-            return None;
+    }
+    if key.key.len() == 1 {
+        chord.push_str(&key.key.to_ascii_uppercase());
+    } else {
+        chord.push_str(key.key);
+    }
+    let action = ui
+        .state
+        .with(|s| desktop_shortcuts_ui::keys(s).action(KeyScope::Terminal, &chord));
+    let shortcut = match action {
+        Some(Shortcut::TerminalPaste) => {
+            ui.terminal_paste(id);
+            return true;
+        }
+        Some(Shortcut::TerminalCopy | Shortcut::TerminalInterrupt)
+            if action == Some(Shortcut::TerminalCopy) || ui.state.with(|s| s.terminal.selected) =>
+        {
+            let text = ui.state.with(|s| selected_text(&s.terminal.active));
+            if !text.is_empty() {
+                dispatch_input(ui, Input::Copy { id, text }, id, true);
+            }
+            return true;
+        }
+        Some(Shortcut::TerminalContext) => {
+            let selection = ui.state.with(|s| selected_text(&s.terminal.active));
+            dispatch_input(
+                ui,
+                Input::Context {
+                    id,
+                    too_large: selection.len() > 65536,
+                    selection,
+                    tab: false,
+                },
+                id,
+                true,
+            );
+            return true;
+        }
+        Some(Shortcut::TerminalSelectAll) => {
+            ui.state
+                .revise(|s| s.terminal.active.select_frame(Range::all()));
+            return true;
+        }
+        Some(Shortcut::TerminalNewTab) => Some("new_tab"),
+        Some(Shortcut::TerminalCloseTab) => Some("close_tab"),
+        Some(Shortcut::TerminalNextTab) => Some("next_tab"),
+        Some(Shortcut::TerminalPreviousTab) => Some("previous_tab"),
+        Some(Shortcut::TerminalClear) => Some("clear"),
+        Some(Shortcut::TerminalAssistant) => Some("assistant"),
+        _ => None,
+    };
+    if let Some(name) = shortcut {
+        dispatch_input(
+            ui,
+            Input::Shortcut {
+                id,
+                action: name.into(),
+            },
+            id,
+            true,
+        );
+        return true;
+    }
+    if key.meta || key.alt && !key.control {
+        return false;
+    }
+    let accepted = ui.state.with(|s| {
+        let grid = s.terminal.grid.as_ref()?;
+        let port = s.terminal.input_port.as_ref()?;
+        if action == Some(Shortcut::TerminalInterrupt) {
+            return Some(port.write(b"\x03"));
         }
         if key.key == "Enter" && !key.control && !key.alt {
             return Some(grid.submit(port));
@@ -50,9 +138,153 @@ pub(crate) fn key(
     if accepted == Some(false) {
         ui.error("Terminal input buffer is full");
     }
+    if accepted == Some(true)
+        && ui
+            .state
+            .with(|s| s.terminal.grid.as_ref().is_some_and(|g| g.scroll_state().1))
+    {
+        dispatch_input(ui, Input::Scroll { id, delta: 0 }, id, true);
+    }
+    if accepted.is_some() && ui.state.with(|s| s.terminal.selected) {
+        ui.state
+            .revise(|s| s.terminal.active.select_frame(Range::default()));
+    }
     accepted.is_some()
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct Range {
+    start: (usize, usize),
+    end: (usize, usize),
+}
+impl Range {
+    pub(super) fn all() -> Self {
+        Self {
+            start: (0, 0),
+            end: (usize::MAX, usize::MAX),
+        }
+    }
+    fn contains(self, row: usize, col: usize, width: usize) -> bool {
+        let first = self.start.min(self.end);
+        let last = self.start.max(self.end);
+        first != last && (row, col) < last && (row, col + width) > first
+    }
+}
+impl SessionState {
+    pub(super) fn select_frame(&mut self, range: Range) {
+        self.range = range;
+        self.selected = range.start != range.end;
+        self.copied = false;
+    }
+}
+fn chunks(
+    text: &str,
+    row: usize,
+    start: usize,
+    range: Range,
+    mut emit: impl FnMut(usize, &str, bool),
+) {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+    if range.start == range.end {
+        emit(start, text, false);
+        return;
+    }
+    let mut col = start;
+    let mut piece = None;
+    for (at, g) in text.grapheme_indices(true) {
+        let width = g.width();
+        let selected = range.contains(row, col, width);
+        if let Some((index, left, active)) = piece
+            && active != selected
+        {
+            emit(left, &text[index..at], active);
+            piece = None;
+        }
+        piece.get_or_insert((at, col, selected));
+        col += width;
+    }
+    if let Some((index, left, active)) = piece {
+        emit(left, &text[index..], active);
+    }
+}
+
+#[cfg(any(test, all(windows, feature = "native-desktop")))]
+fn selected_text(session: &SessionState) -> String {
+    use unicode_width::UnicodeWidthStr;
+    let mut result = String::new();
+    let range = session.range;
+    if let Some(grid) = &session.grid {
+        grid.with_frame(|lines, _| {
+            for (row, line) in lines.iter().enumerate() {
+                let first = range.start.min(range.end);
+                if row < first.0 || row > range.start.max(range.end).0 {
+                    continue;
+                }
+                if row > first.0 {
+                    result.push('\n');
+                }
+                let mut next = if row == first.0 { first.1 } else { 0 };
+                for span in line {
+                    chunks(&span.text, row, span.col, range, |col, text, selected| {
+                        if selected {
+                            result.extend(std::iter::repeat_n(' ', col.saturating_sub(next)));
+                            result.push_str(text);
+                            next = col + text.width();
+                        }
+                    });
+                }
+                if result.len() > 65536 {
+                    break;
+                }
+            }
+        });
+    }
+    result.trim_end_matches('\n').to_owned()
+}
+
+#[cfg(any(test, all(windows, feature = "native-desktop")))]
+fn paste_packet(text: &str, bracketed: bool, submit: bool) -> String {
+    let mut value = text.replace("\r\n", "\r").replace('\n', "\r");
+    if bracketed {
+        value = format!("\x1b[200~{}\x1b[201~", value.replace('\x1b', ""));
+    }
+    if submit {
+        value.push('\r');
+    }
+    value
+}
+#[cfg(all(windows, feature = "native-desktop"))]
+pub(super) fn flush_paste(ui: &Ui) {
+    let packet = ui.state.with(|s| {
+        let session = &s.terminal.active;
+        if session.paste.is_empty()
+            || session.status != Status::Running
+            || !s.terminal_available()
+            || s.background
+            || s.dialog.is_some()
+            || !surface_visible(s, s.terminal.groups.current)
+        {
+            return None;
+        }
+        let data = paste_packet(
+            &session.paste,
+            session.grid.as_ref()?.bracketed_paste(),
+            session.submit,
+        );
+        Some((
+            session.id,
+            session.paste_revision,
+            session.input_port.as_ref()?.write(data.as_bytes()),
+        ))
+    });
+    if let Some((id, revision, ok)) = packet {
+        dispatch_input(ui, Input::Pasted { id, revision }, id, true);
+        if !ok {
+            ui.error("Terminal input buffer is full");
+        }
+    }
+}
 fn surface_visible(s: &State, window: u32) -> bool {
     if server_desktop::visible(s) {
         let page = window_tabs::page(
@@ -74,6 +306,7 @@ fn encode(k: KeyboardInput<'_>, text: Option<&str>, app: bool) -> Option<String>
         let c = k.key.as_bytes()[0].to_ascii_uppercase();
         return match c {
             b'@'..=b'_' | b' ' => Some(char::from(c & 31).to_string()),
+            b'/' => Some(String::from("\x1f")),
             b'?' => Some("\x7f".into()),
             _ => None,
         };
@@ -144,13 +377,15 @@ fn color(value: &str) -> Option<Color> {
 }
 
 fn runs(s: &State, window: u32) -> Vec<Run> {
-    let Some(grid) = s
+    let Some(session) = s
         .terminal
         .groups
         .selected(window)
         .and_then(|id| s.terminal.session(id))
-        .and_then(|v| v.grid.as_ref())
     else {
+        return vec![];
+    };
+    let Some(grid) = &session.grid else {
         return vec![];
     };
     let mut runs = Vec::new();
@@ -174,14 +409,30 @@ fn runs(s: &State, window: u32) -> Vec<Run> {
                 if span.ink.is_some_and(|ink| ink.is_dim()) {
                     class.push_str(" term-dim");
                 }
-                runs.push(Run {
+                chunks(
+                    &span.text,
                     row,
-                    col: span.col,
-                    text: span.text.clone(),
-                    class,
-                    fg: color(&span.color),
-                    bg: color(&span.background),
-                });
+                    span.col,
+                    session.range,
+                    |col, value, selected| {
+                        runs.push(Run {
+                            row,
+                            col,
+                            text: value.to_owned(),
+                            class: if selected {
+                                format!("{class} term-selected")
+                            } else {
+                                class.clone()
+                            },
+                            fg: if selected { None } else { color(&span.color) },
+                            bg: if selected {
+                                None
+                            } else {
+                                color(&span.background)
+                            },
+                        });
+                    },
+                );
             }
         }
         if let Some((row, col)) = cursor {
@@ -192,11 +443,27 @@ fn runs(s: &State, window: u32) -> Vec<Run> {
                 CursorStyle::Bar => "bar",
                 CursorStyle::Underline => "underline",
             };
+            if !session.preedit.is_empty() {
+                runs.push(Run {
+                    row,
+                    col,
+                    text: session.preedit.clone(),
+                    class: "terminal-native-run term-preedit".into(),
+                    fg: None,
+                    bg: None,
+                });
+                return;
+            }
+            let blinking = if appearance.cursor_blink {
+                " blinking"
+            } else {
+                ""
+            };
             runs.push(Run {
                 row,
                 col,
                 text: String::new(),
-                class: format!("terminal-native-cursor cursor-{kind}"),
+                class: format!("terminal-native-cursor cursor-{kind}{blinking}"),
                 fg: None,
                 bg: None,
             });
@@ -209,9 +476,65 @@ pub(super) fn surface(ui: Ui, window: u32) -> impl Widget {
     let state = ui.state;
     widget(move |scope| {
         let node = scope.cage(None);
+        let anchor = scope.cage(None);
         let cell = scope.cage((0., 0.));
         let size = scope.cage((0., 0.));
         let last = std::cell::Cell::new(None);
+        let focus_scope = scope.clone();
+        let acquired = std::cell::Cell::new(None);
+        scope.effect(move || {
+            let Some(target) = node.get() else { return };
+            let request = state.with(|s| {
+                let session = &s.terminal.active;
+                if s.dialog.is_some()
+                    || s.fingerprint.is_some()
+                    || s.terminal.menu.is_some()
+                    || s.terminal.groups.selected(window) != Some(session.id)
+                    || !surface_visible(s, window)
+                    || s.background
+                {
+                    return None;
+                }
+                let command = session
+                    .command
+                    .as_ref()
+                    .filter(|c| c.id == session.id && c.kind == "focus")
+                    .map(|c| c.revision);
+                let page = window_tabs::page(
+                    arcnix_core::desktop::server_apps::DesktopApp::Terminal,
+                    window,
+                );
+                if server_desktop::visible(s)
+                    && (s.workbench.overview.is_some()
+                        || s.workspace_page != page
+                            && !(s.workspace_page.base() == WorkspacePage::Editor
+                                && docked(s)
+                                && command.is_some()))
+                {
+                    return None;
+                }
+                Some((s.epoch, session.id, command))
+            });
+            let Some((epoch, id, command)) = request else {
+                return;
+            };
+            if acquired.replace(Some((epoch, id))) != Some((epoch, id)) || command.is_some() {
+                let _ = focus_scope.action(glory::render::Action::Focus(target));
+                if let Some(revision) = command {
+                    state.revise(|s| {
+                        if s.epoch == epoch
+                            && s.terminal.id == id
+                            && s.terminal
+                                .command
+                                .as_ref()
+                                .is_some_and(|c| c.revision == revision)
+                        {
+                            s.terminal.command = None;
+                        }
+                    });
+                }
+            }
+        });
         let resize_ui = ui.clone();
         scope.effect(move || {
             let (w, h): (f64, f64) = size.get();
@@ -249,6 +572,12 @@ pub(super) fn surface(ui: Ui, window: u32) -> impl Widget {
                             s.epoch,
                             session.id,
                             session.sequence,
+                            session.range,
+                            session.preedit.clone(),
+                            server_apps_ui::current(s)
+                                .app_settings
+                                .terminal
+                                .cursor_blink,
                             server_apps_ui::current(s)
                                 .app_settings
                                 .terminal
@@ -262,7 +591,9 @@ pub(super) fn surface(ui: Ui, window: u32) -> impl Widget {
             state.with_untracked(|s| runs(s, window))
         });
         view()
-            .class("terminal-owned-surface terminal-native")
+            .class(format!(
+                "terminal-owned-surface terminal-native terminal-group-{window}"
+            ))
             .focus(FocusMode::TabStop)
             .node_ref(node)
             .name(i18n::bind("Terminal"))
@@ -279,6 +610,47 @@ pub(super) fn surface(ui: Ui, window: u32) -> impl Widget {
                     })
                 }
             })
+            .on(EventKind::PlotPointer, move |event| {
+                use glory::render::PlotPointerPhase as Phase;
+                let Event::PlotPointer { pointer, .. } = event else {
+                    return;
+                };
+                let (w, h): (f64, f64) = cell.get();
+                if w <= 0. || h <= 0. {
+                    return;
+                }
+                let point = (
+                    (pointer.y / h).floor() as usize,
+                    (pointer.x / w).round() as usize,
+                );
+                let Some((epoch, id)) =
+                    state.with(|s| Some((s.epoch, s.terminal.groups.selected(window)?)))
+                else {
+                    return;
+                };
+                if pointer.phase == Phase::Down {
+                    anchor.revise(|a| *a = Some((epoch, id, pointer.pointer_id, point)));
+                }
+                let Some((initial, tab, source, start)) = anchor.get() else {
+                    return;
+                };
+                if source != pointer.pointer_id {
+                    return;
+                }
+                if matches!(pointer.phase, Phase::Up | Phase::Cancel) {
+                    anchor.revise(|a| *a = None);
+                }
+                if (epoch, id) != (initial, tab)
+                    || matches!(pointer.phase, Phase::Cancel | Phase::Leave)
+                {
+                    return;
+                }
+                state.revise(|s| {
+                    if let Some(session) = s.terminal.session_mut(id) {
+                        session.select_frame(Range { start, end: point });
+                    }
+                });
+            })
             .on(EventKind::Resize, move |event| {
                 if let Event::Resize { size: rect, .. } = event {
                     size.revise(|v| *v = (rect.width, rect.height));
@@ -294,7 +666,14 @@ pub(super) fn surface(ui: Ui, window: u32) -> impl Widget {
                     })
                     .fill(text().content("0000000000")),
                 each(frame)
-                    .key(|run| (run.row, run.col, run.text.is_empty()))
+                    .key(|run| {
+                        (
+                            run.row,
+                            run.col,
+                            run.text.is_empty(),
+                            run.class.contains("term-preedit"),
+                        )
+                    })
                     .children(move |item| {
                         let run = item.value;
                         text()
@@ -361,4 +740,222 @@ fn keys_respect_terminal_modes_and_leave_reverse_tab_for_focus() {
         ),
         None
     );
+}
+
+#[cfg(all(windows, feature = "native-desktop"))]
+#[derive(Default)]
+pub(crate) struct Composition {
+    owner: Option<(glory::render::NodeId, u64, u64)>,
+    blurred: bool,
+}
+#[cfg(all(windows, feature = "native-desktop"))]
+impl Composition {
+    pub(crate) fn event(
+        &mut self,
+        ui: &Ui,
+        renderer: &glory_apace::Renderer,
+        event: &wingy::event::WindowEvent,
+    ) {
+        use wingy::event::{Ime, WindowEvent};
+        match event {
+            WindowEvent::Focused(value) => self.blurred = !*value,
+            WindowEvent::Ime(_) | WindowEvent::RedrawRequested => {}
+            _ => return,
+        }
+        let target = ui.state.with(focused).filter(|_| !self.blurred);
+        let actual = renderer.inspect(|doc| {
+            doc.get_focussed_node_id().filter(|&id| {
+                doc.matches_selector(id, ".terminal-native")
+                    .unwrap_or(false)
+            })
+        });
+        let next = target.filter(|_| actual.is_some());
+        if self.owner != next {
+            if let Some((_, epoch, id)) = self.owner.take() {
+                ui.state.revise(|s| {
+                    if s.epoch == epoch
+                        && let Some(session) = s.terminal.session_mut(id)
+                    {
+                        session.preedit.clear();
+                    }
+                });
+                renderer.inspect(|doc| {
+                    // A newly focused editor has already acquired the platform IME.
+                    if doc.get_focussed_node_id().is_none_or(|id| {
+                        !doc.matches_selector(id, "input,textarea,[contenteditable]")
+                            .unwrap_or(false)
+                    }) {
+                        doc.shell_provider.set_ime_enabled(false);
+                    }
+                });
+            }
+            if matches!(event, WindowEvent::Ime(_)) {
+                return;
+            }
+            if next.is_some() {
+                renderer.inspect(|doc| {
+                    doc.shell_provider.invalidate_ime_context();
+                    doc.shell_provider.set_ime_purpose(Default::default());
+                    doc.shell_provider.set_ime_enabled(true);
+                });
+            }
+            self.owner = next;
+        }
+        let Some(id) = actual.filter(|_| self.owner.is_some()) else {
+            return;
+        };
+        match event {
+            WindowEvent::RedrawRequested => renderer.inspect(|doc| {
+                let cursor = doc
+                    .query_selector_in(id, ".term-preedit,.terminal-native-cursor")
+                    .ok()
+                    .flatten()
+                    .unwrap_or(id);
+                if let Some(area) = doc.get_client_bounding_rect(cursor) {
+                    doc.shell_provider.set_ime_cursor_area(
+                        area.x as _,
+                        area.y as _,
+                        area.width as _,
+                        area.height as _,
+                    );
+                }
+            }),
+            WindowEvent::Ime(Ime::Preedit(value, _)) => {
+                ui.state.revise(|s| s.terminal.preedit.clone_from(value))
+            }
+            WindowEvent::Ime(Ime::Disabled) => ui.state.revise(|s| s.terminal.preedit.clear()),
+            WindowEvent::Ime(Ime::Commit(value)) => {
+                let ok = ui.state.revise(|s| {
+                    s.terminal.preedit.clear();
+                    s.terminal.active.select_frame(Range::default());
+                    value.is_empty()
+                        || s.terminal
+                            .input_port
+                            .as_ref()
+                            .is_some_and(|p| p.write(value.as_bytes()))
+                });
+                if !ok {
+                    ui.error("Terminal input buffer is full");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn selection_tracks_columns_across_wide_and_combining_characters() {
+    let mut pieces = vec![];
+    chunks(
+        "a中e\u{301}b",
+        2,
+        3,
+        Range {
+            start: (2, 7),
+            end: (2, 5),
+        },
+        |col, value, active| pieces.push((col, value.to_owned(), active)),
+    );
+    assert_eq!(
+        pieces,
+        [
+            (3, "a".into(), false),
+            (4, "中e\u{301}".into(), true),
+            (7, "b".into(), false)
+        ]
+    );
+}
+#[test]
+fn bracketed_paste_cannot_end_early_or_submit_by_accident() {
+    assert_eq!(paste_packet("a\r\nb\nc", false, false), "a\rb\rc");
+    assert_eq!(
+        paste_packet("x\x1b[201~", true, true),
+        "\x1b[200~x[201~\x1b[201~\r"
+    );
+}
+
+#[cfg(all(windows, feature = "native-desktop"))]
+pub(crate) fn wheel(ui: &Ui, renderer: &glory_apace::Renderer, at: (f32, f32), amount: f64) {
+    if amount == 0. {
+        return;
+    }
+    let target = ui.state.with(|s| {
+        let tab = s.terminal.groups.current;
+        if s.dialog.is_some()
+            || s.fingerprint.is_some()
+            || s.terminal.menu.is_some()
+            || s.background
+            || !surface_visible(s, tab)
+            || s.terminal.groups.selected(tab) != Some(s.terminal.id)
+        {
+            return None;
+        }
+        let over = renderer.inspect(|doc| {
+            doc.element_from_point(at.0, at.1).is_some_and(|id| {
+                doc.closest(id, &format!(".terminal-native.terminal-group-{tab}"))
+                    .ok()
+                    .flatten()
+                    .is_some()
+            })
+        });
+        if !over {
+            return None;
+        }
+        let grid = s.terminal.grid.as_ref()?;
+        if grid.scroll_state().0 {
+            let arrow = if amount > 0. { "A" } else { "B" };
+            let prefix = if grid.application_cursor() {
+                "\x1bO"
+            } else {
+                "\x1b["
+            };
+            if let Some(port) = s.terminal.input_port.as_ref() {
+                port.write(format!("{prefix}{arrow}").as_bytes());
+            }
+            return None;
+        }
+        Some(s.terminal.id)
+    });
+    if let Some(id) = target {
+        dispatch_input(
+            ui,
+            Input::Scroll {
+                id,
+                delta: if amount > 0. { 3 } else { -3 },
+            },
+            id,
+            true,
+        );
+    }
+}
+
+#[test]
+fn copy_uses_the_highlighted_frame_and_clears_on_new_output() -> anyhow::Result<()> {
+    let grid = Grid::new(80, 4);
+    let port = terminal_worker::InputPort::for_test();
+    grid.advance(
+        "a中\x1b[31mred\x1b[0m\r\nnext".as_bytes(),
+        None,
+        false,
+        std::time::Instant::now(),
+        &port,
+    )?;
+    let mut session = SessionState {
+        grid: Some(grid.clone()),
+        ..Default::default()
+    };
+    session.queue_frame();
+    session.select_frame(Range {
+        start: (1, 2),
+        end: (0, 1),
+    });
+    assert_eq!(selected_text(&session), "中red\nne");
+    session.select_frame(Range::all());
+    assert_eq!(selected_text(&session), "a中red\nnext");
+    session.packets.clear();
+    grid.advance(b"!", None, false, std::time::Instant::now(), &port)?;
+    session.queue_frame();
+    assert!(!session.selected);
+    assert!(selected_text(&session).is_empty());
+    Ok(())
 }

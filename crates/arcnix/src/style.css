@@ -67,7 +67,10 @@
 .terminal-native { display:block; position:relative; overflow:hidden; white-space:pre; outline:none; cursor:text; }
 .terminal-native-measure, .terminal-native-run, .terminal-native-cursor { position:absolute; pointer-events:none; width:max-content; white-space:pre; }
 .terminal-native-measure { opacity:0; }
-.terminal-native-cursor { background:currentColor; opacity:.55; }
+.terminal-native:focus .terminal-native-cursor.blinking { animation:glitty-blink 1.2s step-end infinite; }
+.terminal-native .term-selected { background:var(--selection); color:var(--selection-text); }
+.terminal-native .term-preedit { z-index:1; background:var(--terminal-background); text-decoration:underline; }
+.terminal-native-cursor { color:var(--cursor); background:currentColor; opacity:.6; }
 .terminal-native:not(:focus) .terminal-native-cursor { background:none; border:1px solid currentColor; }
 .terminal-native:focus .cursor-underline { background:none; border-bottom:2px solid currentColor; }
 .terminal-native:focus .cursor-bar { background:none; border-left:2px solid currentColor; }

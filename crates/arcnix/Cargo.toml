@@ -54,6 +54,8 @@ octoscode = []
 
 [dependencies]
 glitty-core.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
 devet-editor.workspace = true
 devet-pattern.workspace = true
 devet-git.workspace = true

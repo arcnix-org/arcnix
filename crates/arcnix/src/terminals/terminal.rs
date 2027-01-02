@@ -75,6 +75,8 @@ pub struct SessionState {
     paste_revision: u64,
     /// Press Enter after the paste: a quick command run from the panel.
     submit: bool,
+    range: native::Range,
+    preedit: String,
     selected: bool,
     input_ack: u64,
     input_port: Option<terminal_worker::InputPort>,
@@ -813,6 +815,10 @@ impl Ui {
     pub(crate) fn terminal_ui_command(&self, id: u64, kind: &str) {
         self.state.revise(|s| {
             if s.terminal.id == id && id > 0 {
+                if s.native_tick.is_some() && kind == "select_all" {
+                    s.terminal.active.select_frame(native::Range::all());
+                    return;
+                }
                 s.terminal.command_revision += 1;
                 s.terminal.command = Some(UiCommand {
                     revision: s.terminal.command_revision,
@@ -1008,6 +1014,9 @@ impl SessionState {
         if self.packets.is_empty()
             && let Some(data) = self.grid.as_ref().and_then(Grid::take)
         {
+            if self.range != native::Range::default() {
+                self.select_frame(native::Range::default());
+            }
             self.sequence += 1;
             self.packets.push_back(Packet {
                 id: self.sequence,
@@ -1082,6 +1091,7 @@ pub(crate) fn update(s: &mut SessionMut<'_>, event: TerminalEvent) -> Option<(St
 
 #[cfg(all(windows, feature = "native-desktop"))]
 pub(crate) fn advance_native_frames(ui: &Ui) {
+    native::flush_paste(ui);
     let frames = ui.state.with(|s| {
         s.terminal
             .background
@@ -1209,6 +1219,10 @@ fn handle_input(ui: &Ui, json: String) {
             session.input_ack = token;
         }
     });
+    dispatch_input(ui, event, current, running);
+}
+
+fn dispatch_input(ui: &Ui, event: Input, current: u64, running: bool) {
     match event {
         Input::Context {
             id,
