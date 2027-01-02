@@ -893,10 +893,10 @@ fn native_pastes_and_enter_keep_event_order_without_redraw() {
     assert!(stage_input(&mut s, "first".into(), true));
     assert!(port.queued_input().is_empty());
     s.terminal.status = Status::Running;
-    assert!(stage_input(&mut s, "sec".into(), false));
-    assert!(stage_input(&mut s, "ond".into(), false));
+    assert!(stage_input(&mut s, "part ".into(), false));
+    assert!(stage_input(&mut s, "two".into(), false));
     assert!(grid.submit(&port));
-    assert_eq!(port.queued_input(), b"first\rsecond\r");
+    assert_eq!(port.queued_input(), b"first\rpart two\r");
     assert!(s.terminal.paste.is_empty());
     assert!(!s.terminal.submit);
 }
