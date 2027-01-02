@@ -20,11 +20,11 @@ cargo xtask test-native
 cargo test --locked -p arcnix --features native-desktop --bin arcnix apace_child_clips_and_returns_focus -- --ignored --test-threads=1
 ```
 
-Use a separate profile to add and edit an SSH server. Search by group, host and tag, clear the filter and open This computer or a saved SSH server. Launch Files and Monitor from the dock, drag the title bars, resize from the lower right and check that overlapping windows rise on click. Files offers read-only navigation in pages of 100 entries. Check CPU, memory, network rates and disk usage in Monitor. Refresh manually and allow two samples for network rates. Check the Arcnix process tree for zero WebView2 children.
+Use a separate profile to compare the server list, search box, settings, icons, wallpaper and dock in both backends. Open Files and Monitor and check window stacking. Check the Arcnix process tree for zero WebView2 children before opening an HTML app.
 
 On an SSH session, open pgAdmin and start the PostgreSQL tunnel. Only a running backend creates the child WebView2. Cover it with Files and the application menu, switch sessions, minimize and restore. Repeat across monitors with different DPI. The ignored test requires an interactive Windows desktop with GPU and WebView2. It exercises the child host and clipping using a reserved loopback port. Database login needs a live server.
 
-This preview uses in-memory window positions and the bundled Tide wallpaper. Use the regular desktop for file transfers, Terminal, Code and other apps.
+Both backends mount the same `app(ui)` tree and application stylesheet. Apace loads embedded SVGs and wallpapers from the asset package. Interactions that depend on browser scripts, including window dragging, resizing and terminal input, still need verification in the preview.
 
 ## Cargo dependencies and licenses
 

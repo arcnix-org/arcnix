@@ -109,7 +109,7 @@ mod tests {
             [
                 (
                     "native-desktop",
-                    r#"["glory/apace-shell", "glory/apace-package", "dep:wingy"]"#,
+                    r#"["glory/apace-shell", "glory/apace-package", "dep:wingy", "dep:glory-apace", "dep:data-url"]"#,
                 ),
                 ("copilot-preview", "[]"),
                 ("copilot-tasks", "[]"),

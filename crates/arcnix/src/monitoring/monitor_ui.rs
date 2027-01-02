@@ -311,7 +311,7 @@ fn percent(value: f64) -> String {
     format!("{value:.1}%")
 }
 
-pub(crate) fn rate(value: Option<f64>) -> String {
+fn rate(value: Option<f64>) -> String {
     value
         .map(|value| format!("{}/s", formatting::bytes(value.max(0.0) as u64)))
         .unwrap_or_else(|| i18n::translate("等待下一次采样"))

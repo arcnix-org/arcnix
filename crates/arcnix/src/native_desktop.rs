@@ -1,179 +1,75 @@
-//! Opt-in Windows desktop. The same logical rectangles drive Apace and the
-//! physical child-window region. Parked sessions keep their child views hidden.
+//! Apace platform integration for the shared application tree.
+use std::collections::BTreeMap;
 use std::task::{Wake, Waker};
 
-use WorkspacePage::{Files, Monitor, PgAdmin};
 use glory::apace::shell::{Shell, WindowApp, WindowAttributes};
-use glory::style::Length::Px;
-use glory::style::Style;
-use native_viewport::{BoxPx, Viewport};
-use wingy::event::{ElementState, MouseButton, WindowEvent};
+use glory_apace::assets::{Bytes, LoadConfig, LoadLimits, Loader, Url};
+use wingy::event::WindowEvent;
 use wingy::window::Window;
 
 use super::*;
 
-const APPS: [WorkspacePage; 3] = [Files(0), Monitor, PgAdmin];
-const SIDEBAR: f64 = 208.;
-const DOCK: f64 = 76.;
-const TITLE: f64 = 44.;
-const GRIP: f64 = 18.;
-const MENU: Rect = Rect {
-    x: SIDEBAR + 16.,
-    y: 20.,
-    w: 256.,
-    h: 212.,
-};
+// Only rewrite embedded SVG URLs from the compiled application stylesheet.
+// Keep the loader closed to arbitrary data URLs from runtime content.
+fn package_css(css: &str, package: &mut BTreeMap<String, Bytes>) -> std::io::Result<String> {
+    let mut names = HashMap::new();
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(start) = rest.find("data:image/svg+xml") {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest
+            .find(['"', '\'', ')'])
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        let uri = &rest[..end];
+        if !names.contains_key(uri) {
+            let data =
+                data_url::DataUrl::process(uri).map_err(|_| std::io::ErrorKind::InvalidData)?;
+            let (bytes, _) = data
+                .decode_to_vec()
+                .map_err(|_| std::io::ErrorKind::InvalidData)?;
+            let path = format!("/icons/{}.svg", names.len());
+            package.insert(path.clone(), Bytes::from(bytes));
+            names.insert(uri, path);
+        }
+        out.push_str(&names[uri]);
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
 
-pub(super) fn window() -> std::result::Result<WindowApp, Box<dyn std::error::Error>> {
-    use glory::apace::assets::{Bytes, LoadConfig, Loader, Url};
-    let package = arcnix_core::desktop::desktop_theme::BUNDLED_WALLPAPERS
-        .iter()
-        .filter(|(name, _)| *name == "tide-dark")
-        .map(|(name, bytes)| (format!("/{name}.webp"), Bytes::from_static(bytes)))
+pub(super) struct HostWindow {
+    pub(super) window: WindowApp,
+    css: String,
+}
+
+pub(super) fn window() -> std::result::Result<HostWindow, Box<dyn std::error::Error>> {
+    let mut package = wallpaper_assets()
+        .map(|(path, bytes)| (path, Bytes::from_static(bytes)))
         .collect();
+    let css = package_css(&app_css(), &mut package)?;
     let loader = Loader::new(LoadConfig {
+        limits: LoadLimits {
+            package_entries: package.len(),
+            ..Default::default()
+        },
         package,
         ..Default::default()
     })?;
-    Ok(WindowApp::with_config(glory::apace::Config {
+    let window = WindowApp::with_config(glory::apace::Config {
         base_url: Url::parse("asset://app/")?,
         provider: Some(Arc::new(loader)),
-        // The sole packaged 3840 × 2160 RGBA wallpaper needs 31.64 MiB.
+        // A packaged 3840 × 2160 RGBA wallpaper needs 31.64 MiB.
         resources: glory::apace::assets::ResourceLimits {
             image_decoded_bytes: 32 * 1024 * 1024,
             image_cache_bytes: 32 * 1024 * 1024,
             ..Default::default()
         },
         ..Default::default()
-    }))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Rect {
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-}
-impl Rect {
-    fn fit(mut self, area: Self) -> Self {
-        self.w = self.w.max(320.).min(area.w);
-        self.h = self.h.max(200.).min(area.h);
-        self.x = self.x.clamp(area.x, area.x + (area.w - self.w).max(0.));
-        self.y = self.y.clamp(area.y, area.y + (area.h - self.h).max(0.));
-        self
-    }
-    fn contains(self, x: f64, y: f64) -> bool {
-        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
-    }
-    fn pixels(self, scale: f64) -> BoxPx {
-        let px = |v: f64| (v * scale).round() as i32;
-        BoxPx {
-            left: px(self.x),
-            top: px(self.y),
-            right: px(self.x + self.w),
-            bottom: px(self.y + self.h),
-        }
-    }
-    fn style(self) -> Style {
-        Style::new()
-            .left(Px(self.x))
-            .top(Px(self.y))
-            .width(Px(self.w))
-            .height(Px(self.h))
-    }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-struct Layout {
-    area: Rect,
-    scale: f64,
-    frames: [Rect; 3],
-    menu: bool,
-}
-impl Layout {
-    fn new() -> Self {
-        Self {
-            area: Rect {
-                x: SIDEBAR,
-                y: 0.,
-                w: 1072.,
-                h: 724.,
-            },
-            scale: 1.,
-            menu: false,
-            frames: [
-                Rect {
-                    x: 246.,
-                    y: 58.,
-                    w: 540.,
-                    h: 418.,
-                },
-                Rect {
-                    x: 556.,
-                    y: 188.,
-                    w: 450.,
-                    h: 450.,
-                },
-                Rect {
-                    x: 292.,
-                    y: 90.,
-                    w: 820.,
-                    h: 550.,
-                },
-            ],
-        }
-    }
-    fn rect(&self, index: usize) -> Rect {
-        self.frames[index].fit(self.area)
-    }
-    fn viewport(&self, epoch: u64, stack: &[WorkspacePage]) -> Option<Viewport> {
-        let at = stack.iter().position(|p| *p == PgAdmin)?;
-        let mut body = self.rect(2);
-        body.y += TITLE;
-        body.h -= TITLE + GRIP;
-        if body.h <= 0. || body.w <= 0. {
-            return None;
-        }
-        Some(Viewport {
-            epoch,
-            area: Some(body.pixels(self.scale)),
-            frame: Some(self.area.pixels(self.scale)),
-            clip: stack[at + 1..]
-                .iter()
-                .filter_map(index)
-                .map(|i| self.rect(i).pixels(self.scale))
-                .chain(self.menu.then(|| MENU.pixels(self.scale)))
-                .collect(),
-            menu_slot: None,
-            command_center: None,
-            title_colors: None,
-        })
-    }
-}
-fn index(page: &WorkspacePage) -> Option<usize> {
-    APPS.iter().position(|p| p == page)
-}
-
-struct Drag {
-    index: usize,
-    start: (f64, f64),
-    original: Rect,
-    resize: bool,
-}
-impl Drag {
-    fn update(&self, x: f64, y: f64, area: Rect) -> Rect {
-        let mut r = self.original;
-        let (dx, dy) = (x - self.start.0, y - self.start.1);
-        if self.resize {
-            r.w = (r.w + dx).max(320.).min(area.x + area.w - r.x);
-            r.h = (r.h + dy).max(200.).min(area.y + area.h - r.y);
-        } else {
-            r.x += dx;
-            r.y += dy;
-        }
-        r.fit(area)
-    }
+    });
+    window.renderer().set_css(&css);
+    Ok(HostWindow { window, css })
 }
 
 struct Signal(async_channel::Sender<()>);
@@ -183,58 +79,202 @@ impl Wake for Signal {
     }
 }
 
+fn viewport(
+    renderer: &glory_apace::Renderer,
+    epoch: u64,
+    stack: &[WorkspacePage],
+    scale: f64,
+) -> Option<native_viewport::Viewport> {
+    let index = stack
+        .iter()
+        .position(|page| *page == WorkspacePage::PgAdmin)?;
+    renderer.inspect(|doc| {
+        let bounds = |id| {
+            let r = doc.get_client_bounding_rect(id)?;
+            let px = |v: f64| (v * scale).round() as i32;
+            let rect = native_viewport::BoxPx {
+                left: px(r.x),
+                top: px(r.y),
+                right: px(r.x + r.width),
+                bottom: px(r.y + r.height),
+            };
+            (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
+        };
+        let first = |selector| doc.query_selector(selector).ok().flatten().and_then(bounds);
+        let area = first(concat!(
+            ".desktop-window-layer:not(.window-overview) ",
+            ".desktop-window.app-pgadmin:not(.hidden) .browser-surface"
+        ))?;
+        let frame = first(".desktop-canvas")?;
+        area.intersect(frame)?;
+        let mut selectors = String::from(concat!(
+            ".desktop-dock-zone,.desktop-menubar,.window-tab-preview,.file-context-menu,",
+            ".file-actions-menu,.terminal-context-menu[data-positioned],.desktop-context-menu,",
+            ".desktop-icon-menu,.sapid-tooltip,.desktop-clock-tooltip,",
+            ".window-tabs-menu:popover-open,.editor-menu-popup:popover-open"
+        ));
+        for &page in &stack[index + 1..] {
+            selectors.push_str(",.desktop-window:not(.hidden).");
+            selectors.push_str(&server_desktop::window_class(page));
+        }
+        let clip = doc
+            .query_selector_all(&selectors)
+            .ok()?
+            .into_iter()
+            .filter_map(bounds)
+            .filter_map(|rect| rect.intersect(area))
+            .collect();
+        let port = native_viewport::Viewport {
+            epoch,
+            area: Some(area),
+            frame: Some(frame),
+            clip,
+            menu_slot: None,
+            command_center: None,
+            title_colors: None,
+        };
+        port.valid().then_some(port)
+    })
+}
+
+// The web host applies these stacking and placement values in desktop-geometry.js.
+// Use the same window identities, saved bounds and cascade slots in Apace.
+fn window_rules(workbench: &server_desktop::Workbench, renderer: &glory_apace::Renderer) -> String {
+    use std::fmt::Write;
+    let mut rules = String::new();
+    if workbench.overview.is_some() || workbench.stacking_order().is_empty() {
+        return rules;
+    }
+    renderer.inspect(|doc| {
+        for (edge, selector) in [
+            ("left", ".desktop-dock-zone.dock-left"),
+            ("right", ".desktop-dock-zone.dock-right"),
+            ("bottom", ".desktop-dock-zone"),
+        ] {
+            if let Some(rect) = doc
+                .query_selector(selector)
+                .ok()
+                .flatten()
+                .and_then(|id| doc.get_client_bounding_rect(id))
+            {
+                let inset = if edge == "bottom" {
+                    rect.height
+                } else {
+                    rect.width
+                };
+                write!(rules, ".desktop-canvas{{--desktop-work-{edge}:{inset}px}}").unwrap();
+                break;
+            }
+        }
+    });
+    for (index, &page) in workbench.stacking_order().iter().enumerate() {
+        let class = server_desktop::window_class(page);
+        write!(rules, ".desktop-window.{class}{{z-index:{};", index + 1).unwrap();
+        let layout = workbench.window(page);
+        if layout.maximized {
+            rules.push_str("inset:0;");
+        } else if let Some(bounds) = layout.bounds {
+            write!(rules, "inset:min({}px,100% - 18px) auto auto min({}px,100% - 64px);width:min(100%,{}px);height:min(100%,{}px);", bounds.y, bounds.x, bounds.width, bounds.height).unwrap();
+        } else {
+            let offset = workbench.slot(page) * 26;
+            write!(
+                rules,
+                concat!(
+                    "--w:min(100%,max(480px,min(87%,100% - 150px)));",
+                    "--h:min(100%,max(260px,min(84%,100% - 136px)));",
+                    "inset:min({}px,100% - var(--h)) auto auto min({}px,100% - var(--w));",
+                    "width:var(--w);height:var(--h);"
+                ),
+                19 + offset,
+                22 + offset
+            )
+            .unwrap();
+        }
+        rules.push('}');
+    }
+    rules
+}
+
 struct Desktop {
+    css: String,
+    base_len: usize,
+    renderer: glory_apace::Renderer,
+    initialized: bool,
     ui: Ui,
-    layout: Cage<Layout>,
-    drag: Option<Drag>,
     epoch: Option<u64>,
     hosts: HashMap<u64, pgadmin_native::Host>,
-    parked: HashMap<u64, [Rect; 3]>,
     wake: Waker,
 }
 
 impl Desktop {
-    fn sync(&mut self, window: &dyn Window) {
+    fn event(&mut self, window: &dyn Window, event: &WindowEvent) {
         let state = self.ui.state;
+        let theme = match event {
+            WindowEvent::ThemeChanged(theme) => Some(*theme),
+            _ if !self.initialized => window.theme(),
+            _ => None,
+        };
+        self.initialized = true;
+        if let Some(theme) = theme {
+            let dark = theme == wingy::window::Theme::Dark;
+            if state.with(|s| s.system_dark != dark) {
+                state.revise(|s| s.system_dark = dark);
+            }
+        }
+        if matches!(
+            event,
+            WindowEvent::PointerButton {
+                state: wingy::event::ElementState::Pressed,
+                ..
+            }
+        ) && let Some(host) = self.epoch.and_then(|id| self.hosts.get(&id))
+        {
+            host.focus_parent();
+        }
+        if !matches!(
+            event,
+            WindowEvent::RedrawRequested
+                | WindowEvent::SurfaceResized(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+        ) {
+            return;
+        }
+        let rules = state.with(|s| window_rules(&s.workbench, &self.renderer));
+        if self.css[self.base_len..] != rules {
+            self.css.truncate(self.base_len);
+            self.css.push_str(&rules);
+            self.renderer.set_css(&self.css);
+            window.request_redraw();
+        }
         let epoch = state.with(|s| s.connected.then_some(s.epoch));
         if self.epoch != epoch {
-            self.drag = None;
-            if let Some(old) = self.epoch {
-                self.parked.insert(old, self.layout.get().frames);
-                if let Some(host) = self.hosts.get_mut(&old) {
-                    host.hide();
-                }
+            if let Some(old) = self.epoch
+                && let Some(host) = self.hosts.get_mut(&old)
+            {
+                host.hide();
             }
             self.epoch = epoch;
-            let frames = epoch
-                .and_then(|id| self.parked.remove(&id))
-                .unwrap_or_else(|| Layout::new().frames);
-            self.layout.revise(|l| {
-                l.frames = frames;
-                l.menu = false;
-            });
         }
-        if !self.hosts.is_empty() || !self.parked.is_empty() {
-            state.with(|s| {
-                let live = |id| {
-                    epoch == Some(id)
-                        || s.parked
-                            .values()
-                            .any(|session| session.connected && session.epoch == id)
-                };
-                self.hosts.retain(|&id, _| live(id));
-                self.parked.retain(|&id, _| live(id));
-            });
-        }
+        state.with(|s| {
+            self.hosts.retain(|&id, _| {
+                epoch == Some(id)
+                    || s.parked
+                        .values()
+                        .any(|session| session.connected && session.epoch == id)
+            })
+        });
         let Some(epoch) = epoch else { return };
         if state.with(|s| s.pgadmin.url().is_none()) {
             self.hosts.remove(&epoch);
             return;
         }
         let port = state.with(|s| {
-            self.layout
-                .get()
-                .viewport(epoch, s.workbench.stacking_order())
+            viewport(
+                &self.renderer,
+                epoch,
+                s.workbench.stacking_order(),
+                window.scale_factor(),
+            )
         });
         if state.with(|s| s.pgadmin.viewport != port) {
             state.revise(|s| s.pgadmin.viewport = port);
@@ -244,132 +284,30 @@ impl Desktop {
             .or_insert_with(|| pgadmin_native::Host::new(self.ui.clone(), Some(self.wake.clone())))
             .poll(&window);
     }
-    fn event(&mut self, window: &dyn Window, event: &WindowEvent) {
-        let scale = window.scale_factor();
-        let size = window.surface_size().to_logical::<f64>(scale);
-        let area = Rect {
-            x: SIDEBAR,
-            y: 0.,
-            w: (size.width - SIDEBAR).max(0.),
-            h: (size.height - DOCK).max(0.),
-        };
-        if self.layout.with(|l| l.area != area || l.scale != scale) {
-            self.drag = None;
-            self.layout.revise(|l| {
-                l.area = area;
-                l.scale = scale;
-            });
-        }
-        let ui = &self.ui;
-        match event {
-            WindowEvent::CloseRequested | WindowEvent::Destroyed => {
-                self.hosts.clear();
-                return;
-            }
-            WindowEvent::KeyboardInput { event, .. }
-                if event.logical_key == wingy::keyboard::NamedKey::Escape
-                    && self.layout.get().menu =>
-            {
-                self.layout.revise(|l| l.menu = false);
-                window.request_redraw();
-            }
-            WindowEvent::Focused(false)
-            | WindowEvent::PointerButton {
-                state: ElementState::Released,
-                ..
-            } => self.drag = None,
-            WindowEvent::PointerButton {
-                position,
-                button,
-                primary: true,
-                ..
-            } if button.clone().mouse_button() == Some(MouseButton::Left) => {
-                let (x, y) = (position.x / scale, position.y / scale);
-                if let Some(host) = self.epoch.and_then(|id| self.hosts.get(&id)) {
-                    host.focus_parent();
-                }
-                let layout = self.layout.get();
-                if layout.menu {
-                    if MENU.contains(x, y) {
-                        return;
-                    }
-                    if y < area.h || x < SIDEBAR {
-                        self.layout.revise(|l| l.menu = false);
-                    }
-                }
-                let hit = ui.state.with(|s| {
-                    if !server_desktop::visible(s) || s.dialog.is_some() || s.fingerprint.is_some()
-                    {
-                        return None;
-                    }
-                    s.workbench
-                        .stacking_order()
-                        .iter()
-                        .rev()
-                        .filter_map(index)
-                        .find(|&i| layout.rect(i).contains(x, y))
-                });
-                if let Some(i) = hit {
-                    let r = layout.rect(i);
-                    if ui.state.with(|s| s.workspace_page != APPS[i]) {
-                        ui.focus_desktop_app(APPS[i]);
-                    }
-                    let resizing = x >= r.x + r.w - GRIP && y >= r.y + r.h - GRIP;
-                    if resizing || (y < r.y + TITLE && x < r.x + r.w - 100.) {
-                        self.drag = Some(Drag {
-                            index: i,
-                            start: (x, y),
-                            original: r,
-                            resize: resizing,
-                        });
-                    }
-                }
-            }
-            WindowEvent::PointerMoved {
-                position,
-                primary: true,
-                ..
-            } => {
-                if let Some(d) = &self.drag {
-                    let next = d.update(position.x / scale, position.y / scale, area);
-                    self.layout.revise(|l| l.frames[d.index] = next);
-                    window.request_redraw();
-                }
-            }
-            _ => {}
-        }
-        if matches!(
-            event,
-            WindowEvent::RedrawRequested
-                | WindowEvent::SurfaceResized(_)
-                | WindowEvent::ScaleFactorChanged { .. }
-        ) {
-            self.sync(window);
-        }
-    }
 }
 
 pub(super) fn run(
-    mut window: WindowApp,
+    HostWindow { mut window, css }: HostWindow,
     ui: Ui,
+    root: impl Widget,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let layout = ui.scope.cage(Layout::new());
     let (tx, rx) = async_channel::bounded(1);
     let renderer = window.renderer().clone();
-    renderer.set_css(include_str!("native_desktop.css"));
     ui.scope.spawn(async move {
         while rx.recv().await.is_ok() {
             renderer.invalidate();
         }
     })?;
-    window.mount(screen(ui.clone(), layout))?;
+    window.mount(root)?;
+    servers::detect_default_ssh_import(&ui);
     let mut desktop = Desktop {
+        base_len: css.len(),
+        css,
         ui,
-        layout,
-        drag: None,
+        renderer: window.renderer().clone(),
+        initialized: false,
         epoch: None,
         hosts: HashMap::new(),
-        parked: HashMap::new(),
         wake: Waker::from(Arc::new(Signal(tx))),
     };
     window.on_window_event(move |window, event| desktop.event(window, event));
@@ -378,374 +316,11 @@ pub(super) fn run(
         window,
         WindowAttributes::default()
             .with_title("Arcnix · Native Desktop")
-            .with_surface_size(wingy::dpi::LogicalSize::new(1280., 800.))
+            .with_surface_size(wingy::dpi::LogicalSize::new(1440., 980.))
             .with_min_surface_size(wingy::dpi::LogicalSize::new(820., 520.)),
     );
     shell.run()?;
     Ok(())
-}
-
-fn action(label: &'static str, mut f: impl FnMut() + 'static) -> impl Widget {
-    button().label(i18n::bind(label)).on(activate, move |_| f())
-}
-
-fn visible_profiles<'a>(
-    config: &'a AppConfig,
-    query: &'a str,
-) -> impl Iterator<Item = &'a ServerProfile> {
-    let query = query.trim();
-    config.available_servers().filter(move |profile| {
-        if query.is_empty() {
-            return true;
-        }
-        let group = profile
-            .group_id
-            .as_ref()
-            .and_then(|id| config.groups.iter().find(|g| &g.id == id))
-            .map_or("", |g| g.name.as_str());
-        arcnix_core::config::server_labels::matches(profile, group, query)
-    })
-}
-
-fn screen(ui: Ui, layout: Cage<Layout>) -> impl Widget {
-    let state = ui.state;
-    let local = ui.clone();
-    let connect = ui.clone();
-    let disconnect = ui.clone();
-    let add = ui.clone();
-    let sessions = state.map(|s| {
-        visible_profiles(&s.config, &s.search)
-            .map(|p| (p.id.clone(), p.name.clone(), s.server_connection(&p.id).0))
-            .collect::<Vec<_>>()
-    });
-    let dock = ui.clone();
-    let windows = ui.clone();
-    col().class("native").fill((
-        glory::ui::image()
-            .class("wallpaper")
-            .source("asset://app/tide-dark.webp")
-            .decorative(),
-        col().class("rail").fill((
-            text().class("brand").content("Arcnix"),
-            action("This computer", move || {
-                local.enter_local_desktop(local_desktop::Target::Native)
-            }),
-            row().class("rail-row").fill((
-                text().class("title").content(i18n::bind("服务器")),
-                action("添加服务器", move || servers::new_server(&add)),
-            )),
-            row().class("rail-row").fill((
-                text().class("section").content(i18n::bind("搜索")),
-                servers::search_input(state),
-            )),
-            when(
-                state.map(|s| visible_profiles(&s.config, &s.search).next().is_none()),
-                || {
-                    text()
-                        .class("section")
-                        .content(i18n::bind("未找到匹配的服务器或分组"))
-                },
-            ),
-            col()
-                .class("servers")
-                .fill(each(sessions).key(|p| p.0.clone()).children(move |item| {
-                    let value = item.value;
-                    let ui = connect.clone();
-                    let edit = ui.clone();
-                    row().class("rail-row").fill((
-                        button()
-                            .class(
-                                value.map(|p| {
-                                    if p.2 { "profile online" } else { "profile" }.to_owned()
-                                }),
-                            )
-                            .label(value.map(|p| p.1.clone()))
-                            .on(activate, move |_| {
-                                if ui.activate_server(value.get().0) {
-                                    ui.open_workbench(server_desktop::Tab::Desktop);
-                                }
-                            }),
-                        action("编辑", move || {
-                            servers::edit_server(&edit, &value.get().0)
-                        }),
-                    ))
-                })),
-            text()
-                .class("notice")
-                .content(state.map(|s| s.notice.clone())),
-            when(state.map(|s| s.connected || s.connecting), move || {
-                let ui = disconnect.clone();
-                action("断开连接", move || ui.disconnect())
-            }),
-        )),
-        when(state.map(server_desktop::visible), move || {
-            let ui = windows.clone();
-            let launch = dock.clone();
-            let menu = dock.clone();
-            fragment((
-                frame(ui.clone(), layout, 0, files(ui.clone())),
-                frame(ui.clone(), layout, 1, monitor(ui.clone())),
-                frame(ui.clone(), layout, 2, pgadmin_ui::page(ui)),
-                when(layout.map(|l| l.menu), move || {
-                    let ui = menu.clone();
-                    col().class("app-menu").style(MENU.style()).fill((
-                        text()
-                            .class("title")
-                            .content(state.map(server_desktop::selected_name)),
-                        menu_item(ui.clone(), layout, 0),
-                        menu_item(ui.clone(), layout, 1),
-                        menu_item(ui, layout, 2),
-                    ))
-                }),
-                row().class("dock").fill((
-                    action("Menu", move || layout.revise(|l| l.menu = !l.menu)),
-                    launcher(launch.clone(), layout, 0),
-                    launcher(launch.clone(), layout, 1),
-                    launcher(launch, layout, 2),
-                )),
-            ))
-        })
-        .otherwise(|| {
-            col().class("welcome").fill((
-                text().class("heading").content("Arcnix Desktop"),
-                text().content(i18n::bind("选择服务器，或在本机体验 Arcnix 桌面。")),
-            ))
-        }),
-        servers::dialogs(ui.clone()),
-        fingerprint_dialog(ui),
-    ))
-}
-
-fn menu_item(ui: Ui, layout: Cage<Layout>, i: usize) -> impl Widget {
-    action(server_desktop::app_label(APPS[i]), move || {
-        layout.revise(|l| l.menu = false);
-        ui.open_desktop_app(APPS[i]);
-    })
-}
-
-fn launcher(ui: Ui, layout: Cage<Layout>, i: usize) -> impl Widget {
-    let page = APPS[i];
-    button()
-        .class(ui.state.map(move |s| {
-            if s.workbench.window_visible(page) {
-                "running".to_owned()
-            } else {
-                "launcher".to_owned()
-            }
-        }))
-        .label(i18n::bind(server_desktop::app_label(page)))
-        .on(activate, move |_| {
-            layout.revise(|l| l.menu = false);
-            ui.open_desktop_app(page);
-        })
-}
-
-fn frame(ui: Ui, layout: Cage<Layout>, i: usize, content: impl Widget + 'static) -> impl Widget {
-    let page = APPS[i];
-    let state = ui.state;
-    let minimize = ui.clone();
-    col()
-        .class(state.map(move |s| {
-            let mut stack = s
-                .workbench
-                .stacking_order()
-                .iter()
-                .filter(|p| APPS.contains(p));
-            match stack.position(|p| *p == page) {
-                None => "hidden".into(),
-                Some(z) => format!(
-                    "frame layer-{z} {}",
-                    if s.workspace_page == page {
-                        "selected"
-                    } else {
-                        ""
-                    }
-                ),
-            }
-        }))
-        .style(layout.map(move |l| l.rect(i).style()))
-        .fill((
-            row().class("bar").fill((
-                text()
-                    .class("title")
-                    .content(i18n::bind(server_desktop::app_label(page))),
-                action("−", move || {
-                    minimize.focus_desktop_app(page);
-                    minimize.minimize_desktop_window();
-                }),
-                action("×", move || ui.close_desktop_launcher(page)),
-            )),
-            col().class("body").fill(content),
-            text().class("grip").content("◢"),
-        ))
-}
-
-fn files(ui: Ui) -> impl Widget {
-    widget(move |scope| {
-        let ui = ui.clone();
-        let offset = scope.cage(0usize);
-        const PAGE: usize = 100;
-        let state = ui.state;
-        let start = scope.bond(move || {
-            state.with(|s| {
-                offset
-                    .get()
-                    .min(s.remote.len().saturating_sub(1) / PAGE * PAGE)
-            })
-        });
-        let entries = scope.bond(move || {
-            state.with(|s| {
-                s.remote
-                    .iter()
-                    .skip(start.get())
-                    .take(PAGE)
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
-        });
-        let count = scope.bond(move || {
-            state.with(|s| {
-                let first = start.get();
-                let len = s.remote.len();
-                format!(
-                    "{}–{} / {}",
-                    (first + 1).min(len),
-                    (first + PAGE).min(len),
-                    len
-                )
-            })
-        });
-
-        let up = ui.clone();
-        let refresh = ui.clone();
-        col()
-            .class("files")
-            .fill((
-                row().class("toolbar").fill((
-                    action("↑", move || {
-                        let target = state.with(|s| {
-                            if s.local_desktop.is_some() {
-                                Path::new(&s.remote_path).parent().map(local_display)
-                            } else {
-                                desktop_file_picker::parent(&s.remote_path)
-                            }
-                        });
-                        if let Some(path) = target {
-                            offset.revise(|o| *o = 0);
-                            file_browser::navigate(&up, true, path);
-                        }
-                    }),
-                    action("刷新", move || refresh.refresh(true)),
-                    text().content(state.map(|s| s.remote_path.clone())),
-                )),
-                col().class("listing").fill(
-                    each(entries)
-                        .key(|entry| entry.path.clone())
-                        .children(move |item| {
-                            let entry = item.value;
-                            let ui = ui.clone();
-                            button()
-                                .class("file")
-                                .enabled(entry.map(|f| f.is_dir))
-                                .label(entry.map(|f| {
-                                    if f.is_dir {
-                                        format!("›  {}", f.name)
-                                    } else {
-                                        f.name.clone()
-                                    }
-                                }))
-                                .on(activate, move |_| {
-                                    let f = entry.get();
-                                    if f.is_dir {
-                                        offset.revise(|o| *o = 0);
-                                        file_browser::navigate(&ui, true, f.path);
-                                    }
-                                })
-                        }),
-                ),
-                row().class("toolbar count").fill((
-                    action("‹", move || {
-                        let previous = start.get().saturating_sub(PAGE);
-                        offset.revise(|o| *o = previous)
-                    }),
-                    text().content(count),
-                    action("›", move || {
-                        let next = start.get() + PAGE;
-                        if state.with(|s| next < s.remote.len()) {
-                            offset.revise(|o| *o = next);
-                        }
-                    }),
-                )),
-            ))
-            .show_in(scope)
-    })
-}
-
-fn monitor(ui: Ui) -> impl Widget {
-    let state = ui.state;
-    col().class("monitor").fill((
-        text().class("stat").content(state.map(|s| {
-            s.metrics
-                .usage
-                .as_ref()
-                .and_then(|u| u.cpu_percent)
-                .map_or_else(|| "CPU   —".into(), |n| format!("CPU   {n:.1}%"))
-        })),
-        text().class("stat").content(state.map(|s| {
-            s.metrics
-                .usage
-                .as_ref()
-                .and_then(|u| u.snapshot.memory.as_ref())
-                .map_or_else(
-                    || "RAM   —".into(),
-                    |m| {
-                        format!(
-                            "RAM   {:.1}%     {:.1} / {:.1} GiB",
-                            m.used_percent,
-                            m.used_bytes as f64 / 1073741824.,
-                            m.total_bytes as f64 / 1073741824.
-                        )
-                    },
-                )
-        })),
-        text().class("stat").content(state.map(|s| {
-            let usage = s.metrics.usage.as_ref();
-            let rx = usage.and_then(|u| u.receive_bytes_per_second);
-            let tx = usage.and_then(|u| u.transmit_bytes_per_second);
-            if rx.is_none() && tx.is_none() {
-                return i18n::translate("等待下一次采样");
-            }
-            format!("↓ {}   ↑ {}", monitor_ui::rate(rx), monitor_ui::rate(tx))
-        })),
-        text().class("title").content(i18n::bind("磁盘")),
-        col().class("volumes").fill(
-            each(state.map(|s| {
-                s.metrics
-                    .usage
-                    .iter()
-                    .flat_map(|u| &u.snapshot.disks)
-                    .enumerate()
-                    .map(|(index, d)| {
-                        (index, {
-                            format!(
-                                "{}    {} / {}",
-                                d.mount,
-                                size(d.used_bytes),
-                                size(d.total_bytes)
-                            )
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            }))
-            .key(|line| line.0)
-            .children(|item| text().content(item.value.map(|line| line.1.clone()))),
-        ),
-        action("刷新资源数值", move || ui.metrics_refresh()),
-        text().content(state.map(|s| s.metrics.updated.clone())),
-        text()
-            .class("form-error")
-            .content(state.map(|s| s.metrics.error.clone())),
-    ))
 }
 
 #[cfg(test)]
@@ -753,95 +328,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_search_combines_group_host_and_labels_without_changing_profiles() {
-        let mut config = AppConfig::default();
-        config.groups.push(arcnix_core::config::model::ServerGroup {
-            id: "g".into(),
-            name: "West".into(),
-        });
-        config.servers.push(ServerProfile {
-            host: "db.example".into(),
-            group_id: Some("g".into()),
-            tags: vec!["primary".into()],
-            ..Default::default()
-        });
-        config.servers.push(ServerProfile {
-            host: "web.example".into(),
-            ..Default::default()
-        });
-        let hosts = |query: &str| {
-            visible_profiles(&config, query)
-                .map(|p| p.host.clone())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(hosts("  WEST db primary "), ["db.example"]);
-        assert!(hosts("west web").is_empty());
-        assert_eq!(hosts("  "), ["db.example", "web.example"]);
+    fn native_assets_preserve_shared_styles_and_deduplicate_images() {
+        let mut package = BTreeMap::new();
+        let css = r#".a{mask-image:url("data:image/svg+xml,%3Csvg%2F%3E")}.b{background:url(data:image/svg+xml;base64,PHN2Zy8+)}.c{--icon:url('data:image/svg+xml,%3Csvg%2F%3E')}"#;
+        let resolved = package_css(css, &mut package).unwrap();
+        assert_eq!(
+            resolved,
+            r#".a{mask-image:url("/icons/0.svg")}.b{background:url(/icons/1.svg)}.c{--icon:url('/icons/0.svg')}"#
+        );
+        assert_eq!(package.len(), 2);
+        assert!(package.values().all(|value| value.as_ref() == b"<svg/>"));
     }
 
     #[test]
-    fn only_front_windows_cut_the_web_surface() {
-        let mut layout = Layout::new();
-        for scale in [1., 1.25, 1.5, 2.] {
-            layout.scale = scale;
-            let v = layout.viewport(17, &[Monitor, PgAdmin, Files(0)]).unwrap();
-            assert_eq!(v.epoch, 17);
-            assert_eq!(v.clip, vec![layout.rect(0).pixels(scale)]);
-            let body = v.area.unwrap();
-            assert_eq!(body.top, (134. * scale).round() as i32);
-            assert_eq!(body.bottom, (622. * scale).round() as i32);
-            assert!(
-                v.visible_rects()
-                    .iter()
-                    .all(|rect| rect.intersect(v.clip[0]).is_none())
-            );
-            assert!(
-                layout
-                    .viewport(18, &[Monitor, Files(0), PgAdmin])
-                    .unwrap()
-                    .clip
-                    .is_empty()
-            );
-        }
-        assert!(layout.viewport(19, &[Monitor, Files(0)]).is_none());
-    }
-
-    #[test]
-    fn resize_and_move_keep_controls_reachable() {
-        let layout = Layout::new();
-        let original = layout.rect(0);
-        let mut gesture = Drag {
-            index: 0,
-            original,
-            start: (250., 80.),
-            resize: false,
-        };
-        let moved = gesture.update(-500., -200., layout.area);
-        assert_eq!((moved.x, moved.y), (SIDEBAR, 0.));
-        assert_eq!(moved.w, original.w);
-        gesture.resize = true;
-        let grown = gesture.update(3000., 3000., layout.area);
-        assert_eq!(grown.x, original.x);
-        assert_eq!(grown.x + grown.w, layout.area.x + layout.area.w);
-        assert_eq!(grown.y + grown.h, layout.area.h);
-        let small = gesture.update(-1000., -1000., layout.area);
-        assert_eq!((small.w, small.h), (320., 200.));
-    }
-
-    #[test]
-    fn menu_cuts_even_the_top_web_surface() {
-        let mut layout = Layout::new();
-        layout.menu = true;
-        let port = layout.viewport(1, &[PgAdmin]).unwrap();
-        assert_eq!(port.clip, vec![MENU.pixels(1.)]);
-        assert!(port.area.unwrap().intersect(port.clip[0]).is_some());
-    }
-
-    #[test]
-    fn zero_area_on_minimize_hides_the_child() {
-        let mut layout = Layout::new();
-        layout.area.w = 0.;
-        layout.area.h = 0.;
-        assert!(layout.viewport(1, &[PgAdmin]).is_none());
+    fn native_package_accepts_the_full_application_stylesheet() {
+        let mut package = BTreeMap::new();
+        let css = package_css(&app_css(), &mut package).unwrap();
+        assert!(css.contains(".desktop-window"));
+        assert!(css.contains(".glyph-search"));
+        assert!(!css.contains("data:image/svg+xml"));
+        assert!(package.values().all(|v| v.windows(4).any(|s| s == b"<svg")));
+        window().unwrap();
     }
 }

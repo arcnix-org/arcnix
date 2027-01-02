@@ -144,6 +144,10 @@ impl Workbench {
         self.stack.push(page);
     }
 
+    pub(crate) fn slot(&self, page: WorkspacePage) -> usize {
+        self.slots.get(&page).copied().unwrap_or_default()
+    }
+
     #[cfg(all(windows, feature = "native-desktop"))]
     pub(crate) fn stacking_order(&self) -> &[WorkspacePage] {
         &self.stack
@@ -348,7 +352,7 @@ pub(crate) fn show_desktop_label(s: &State) -> &'static str {
     }
 }
 
-fn window_class(page: WorkspacePage) -> String {
+pub(crate) fn window_class(page: WorkspacePage) -> String {
     match page {
         WorkspacePage::Files(id) => format!("files-window-{id}"),
         _ if page.tab_window().is_some() => format!(
@@ -1621,7 +1625,7 @@ pub(crate) fn desktop(ui: Ui) -> impl Widget {
                             "window": page.tab_window(),
                             "class": window_class(page),
                             "order": index + 1,
-                            "slot": s.workbench.slots.get(&page).copied().unwrap_or_default(),
+                            "slot": s.workbench.slot(page),
                             "bounds": layout.bounds,
                             "maximized": layout.maximized,
                         }))

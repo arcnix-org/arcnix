@@ -89,13 +89,13 @@ opt-level = 2
 [profile.dev.package."sha2:0.10.9"]
 opt-level = 3
 
-# Use one coherent Glory UI stack with native window observers.
+# Use one coherent Glory UI stack with native window observers and SVG painting.
 [patch.crates-io]
-glory-apace = { git = "https://github.com/glory-rs/glory", rev = "3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39" }
-glory-core = { git = "https://github.com/glory-rs/glory", rev = "3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39" }
-glory-html = { git = "https://github.com/glory-rs/glory", rev = "3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39" }
-glory-ui = { git = "https://github.com/glory-rs/glory", rev = "3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39" }
-glory-href = { git = "https://github.com/glory-rs/glory", rev = "3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39" }
-glory-render = { git = "https://github.com/glory-rs/glory", rev = "3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39" }
-glory-runtime-types = { git = "https://github.com/glory-rs/glory", rev = "3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39" }
-glory-style = { git = "https://github.com/glory-rs/glory", rev = "3baf6318ec78d77d16c65b32c44d4b2d3ae2fa39" }
+glory-apace = { git = "https://github.com/glory-rs/glory", rev = "ca5b5e9130e87b3e7a2dffbcd85ab404262522fa" }
+glory-core = { git = "https://github.com/glory-rs/glory", rev = "ca5b5e9130e87b3e7a2dffbcd85ab404262522fa" }
+glory-html = { git = "https://github.com/glory-rs/glory", rev = "ca5b5e9130e87b3e7a2dffbcd85ab404262522fa" }
+glory-ui = { git = "https://github.com/glory-rs/glory", rev = "ca5b5e9130e87b3e7a2dffbcd85ab404262522fa" }
+glory-href = { git = "https://github.com/glory-rs/glory", rev = "ca5b5e9130e87b3e7a2dffbcd85ab404262522fa" }
+glory-render = { git = "https://github.com/glory-rs/glory", rev = "ca5b5e9130e87b3e7a2dffbcd85ab404262522fa" }
+glory-runtime-types = { git = "https://github.com/glory-rs/glory", rev = "ca5b5e9130e87b3e7a2dffbcd85ab404262522fa" }
+glory-style = { git = "https://github.com/glory-rs/glory", rev = "ca5b5e9130e87b3e7a2dffbcd85ab404262522fa" }
