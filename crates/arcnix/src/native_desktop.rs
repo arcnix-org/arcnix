@@ -43,10 +43,14 @@ fn package_css(css: &str, package: &mut BTreeMap<String, Bytes>) -> std::io::Res
 mod charts;
 use charts::{ChartImages, ChartProvider};
 
+const SINGLE_IMAGE_DECODED_BYTES: u64 = 32 * 1024 * 1024;
+const DECODED_IMAGE_CACHE_BYTES: usize = 96 * 1024 * 1024;
+
 pub(super) struct HostWindow {
     pub(super) window: WindowApp,
     css: String,
     pub(super) charts: ChartSource,
+    wallpapers: Arc<std::sync::OnceLock<PathBuf>>,
 }
 
 pub(super) fn window() -> std::result::Result<HostWindow, Box<dyn std::error::Error>> {
@@ -64,13 +68,19 @@ pub(super) fn window() -> std::result::Result<HostWindow, Box<dyn std::error::Er
     })?;
     let images = ChartImages::default();
     let charts = images.clone();
+    let wallpapers = Arc::new(std::sync::OnceLock::new());
     let window = WindowApp::with_config(glory::apace::Config {
         base_url: Url::parse("asset://app/")?,
-        provider: Some(Arc::new(ChartProvider { loader, images })),
-        // A packaged 3840 × 2160 RGBA wallpaper needs 31.64 MiB.
+        provider: Some(Arc::new(ChartProvider {
+            loader,
+            images,
+            wallpapers: wallpapers.clone(),
+        })),
+        // A packaged 3840 × 2160 RGBA wallpaper needs 31.64 MiB; keep enough
+        // total cache headroom so chart SVGs, icons and previews do not evict it.
         resources: glory::apace::assets::ResourceLimits {
-            image_decoded_bytes: 32 * 1024 * 1024,
-            image_cache_bytes: 32 * 1024 * 1024,
+            image_decoded_bytes: SINGLE_IMAGE_DECODED_BYTES,
+            image_cache_bytes: DECODED_IMAGE_CACHE_BYTES,
             ..Default::default()
         },
         ..Default::default()
@@ -80,6 +90,7 @@ pub(super) fn window() -> std::result::Result<HostWindow, Box<dyn std::error::Er
         window,
         css,
         charts: Rc::new(move |svg| charts.publish(svg)),
+        wallpapers,
     })
 }
 
@@ -397,11 +408,15 @@ impl Desktop {
 
 pub(super) fn run(
     HostWindow {
-        mut window, css, ..
+        mut window,
+        css,
+        wallpapers,
+        ..
     }: HostWindow,
     ui: Ui,
     root: impl Widget,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let _ = wallpapers.set(wallpaper_ui::cache_root(&ui));
     let (tx, rx) = async_channel::bounded(1);
     let renderer = window.renderer().clone();
     ui.scope.spawn(async move {
@@ -518,5 +533,53 @@ mod tests {
         assert!(!css.contains("data:image/svg+xml"));
         assert!(package.values().all(|v| v.windows(4).any(|s| s == b"<svg")));
         window().unwrap();
+    }
+
+    #[test]
+    fn native_provider_serves_expiring_previews_and_keeps_wallpaper_cache_headroom() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use glory_apace::assets::{NetHandler, NetProvider, Request};
+
+        struct Capture(mpsc::SyncSender<std::result::Result<Vec<u8>, String>>);
+        impl NetHandler for Capture {
+            fn bytes(self: Box<Self>, _url: String, bytes: Bytes) {
+                let _ = self.0.send(Ok(bytes.to_vec()));
+            }
+            fn error(self: Box<Self>, _url: String, error: String) {
+                let _ = self.0.send(Err(error));
+            }
+        }
+
+        // 3840 * 2160 * 4 bytes = 33,177,600 bytes (31.64 MiB).
+        const {
+            assert!(SINGLE_IMAGE_DECODED_BYTES >= 3840 * 2160 * 4);
+            assert!(DECODED_IMAGE_CACHE_BYTES as u64 >= 3 * SINGLE_IMAGE_DECODED_BYTES);
+        }
+
+        let provider = ChartProvider {
+            loader: Loader::new(LoadConfig::default()).unwrap(),
+            images: ChartImages::default(),
+            wallpapers: Arc::new(std::sync::OnceLock::new()),
+        };
+        let fetch = |url: &str| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            provider.fetch(
+                1,
+                Request::get(Url::parse(url).unwrap()),
+                Box::new(Capture(tx)),
+            );
+            rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        };
+
+        let png = b"\x89PNG\r\n\x1a\npreview".to_vec();
+        let preview = crate::media::preview::Preview::image(png.clone(), "image/png").unwrap();
+        let url = format!("asset://app{}", preview.path());
+        assert_eq!(fetch(&url).unwrap(), png);
+        assert!(fetch(&format!("{url}?query=1")).is_err());
+        drop(preview);
+        assert!(fetch(&url).is_err());
+        assert!(fetch("asset://app/wallpaper-cache/missing.webp").is_err());
     }
 }
