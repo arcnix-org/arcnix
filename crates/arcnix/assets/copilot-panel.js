@@ -2,17 +2,32 @@
 // links and images left out; code blocks come as text with a Copy button.
 (() => {
     const rendered = new WeakMap();
+    let deferredSelection = false;
+    function selectionInside(target) {
+        const selection = document.getSelection?.();
+        if (!selection || selection.isCollapsed || !selection.rangeCount) return false;
+        const range = selection.getRangeAt(0);
+        return target.contains(range.startContainer) || target.contains(range.endContainer);
+    }
     function renderReplies() {
+        deferredSelection = false;
         for (const host of document.querySelectorAll('.copilot-markdown-host')) {
             const target = host.querySelector('.copilot-markdown');
             const html = host.querySelector('.copilot-markdown-source')?.textContent;
             if (!target || html === undefined || rendered.get(target) === html) continue;
+            if (rendered.has(target) && selectionInside(target)) {
+                deferredSelection = true;
+                continue;
+            }
             rendered.set(target, html);
             const template = document.createElement('template');
             template.innerHTML = html;
             target.replaceChildren(template.content);
         }
     }
+    document.addEventListener('selectionchange', () => {
+        if (deferredSelection) renderReplies();
+    });
     document.addEventListener('click', event => {
         const button = event.target.closest?.('.copilot-copy');
         const code = button?.closest('.copilot-code')?.querySelector('.copilot-code-text')?.textContent;
