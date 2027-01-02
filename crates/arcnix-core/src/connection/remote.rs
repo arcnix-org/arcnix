@@ -58,6 +58,9 @@ pub struct DirectoryListing {
     pub skipped_unsupported: usize,
 }
 
+const TRANSFER_CHUNK_SIZE: usize = 512 * 1024;
+const DOCUMENT_CHUNK_SIZE: usize = 256 * 1024;
+
 // Read the wire name before any client-OS path conversion. Browsing may
 // report skipped names, but recursive operations must fail on incomplete trees.
 fn next_child(directory: &mut ssh2::File) -> Result<Option<(Vec<u8>, ssh2::FileStat)>> {
@@ -332,6 +335,7 @@ pub struct RemoteSession {
     /// The connection's socket, kept only to shut it down from another thread.
     socket: Option<TcpStream>,
     sftp: Option<Sftp>,
+    overwrite_rename_unsupported: AtomicBool,
     pub(super) host_os: std::sync::OnceLock<crate::connection::host::HostOs>,
     connection_id: std::sync::OnceLock<String>,
 }
@@ -733,6 +737,7 @@ impl PendingConnection {
             session,
             socket,
             sftp,
+            overwrite_rename_unsupported: AtomicBool::new(false),
             host_os: Default::default(),
             connection_id: Default::default(),
         })
@@ -905,7 +910,7 @@ impl RemoteSession {
         );
         let mut file = self.sftp()?.open(&path)?;
         let mut bytes = Vec::new();
-        let mut buffer = [0u8; 32768];
+        let mut buffer = vec![0u8; DOCUMENT_CHUNK_SIZE];
         loop {
             check()?;
             let count = file.read(&mut buffer)?;
@@ -1049,6 +1054,13 @@ impl RemoteSession {
         progress: impl Fn(u64),
     ) -> Result<crate::files::text_files::Version> {
         ensure!(bytes.len() <= limit, "Document exceeds the upload limit.");
+        check()?;
+        let checked = self.text_path(path)?;
+        let preflight = self.sftp()?.lstat(&checked)?;
+        ensure!(
+            stat_can_match_versioned_sync(&preflight, baseline, bytes.len())?,
+            "The server file changed. Your cached copy was kept."
+        );
         let verify = || -> Result<_> {
             check()?;
             Ok(self.read_versioned_file(path, limit, &|| true)?.1)
@@ -1116,7 +1128,7 @@ impl RemoteSession {
         let result = (|| {
             let mut written = 0;
             progress(0);
-            for chunk in bytes.chunks(32768) {
+            for chunk in bytes.chunks(DOCUMENT_CHUNK_SIZE) {
                 check()?;
                 output.write_all(chunk).map_err(|error| {
                     crate::connection::transport_error::stream_error(&self.session, error)
@@ -1809,32 +1821,38 @@ impl RemoteSession {
             depth <= TREE_DEPTH_LIMIT,
             "目录深度超过 {TREE_DEPTH_LIMIT} 层"
         );
-        let (_, entries) = self.list_dir(&tree_remote(root, relative))?;
+        let entries = self.list_tree_dir(&tree_remote(root, relative), cancel)?;
         let mut names = std::collections::HashSet::new();
-        for entry in entries {
+        for (name, path, stat) in entries {
             check_cancel(cancel)?;
             if for_download {
-                validate_download_name(&entry.name)?;
+                validate_download_name(&name)?;
             } else {
-                file_actions::validate_name(&entry.name)?;
+                file_actions::validate_name(&name)?;
             }
             let name_key = if cfg!(windows) && for_download {
-                entry.name.to_lowercase()
+                name.to_lowercase()
             } else {
-                entry.name.clone()
+                name.clone()
             };
             ensure!(names.insert(name_key), "目标文件名发生大小写冲突");
-            ensure!(!entry.is_symlink, "目录包含符号链接：{}", entry.path);
-            let relative = if relative.is_empty() {
-                entry.name
+            let metadata = if tree_stat_complete(&stat) {
+                stat
             } else {
-                format!("{relative}/{}", entry.name)
+                self.sftp()?.lstat(Path::new(&path))?
             };
-            let metadata = self.sftp()?.lstat(Path::new(&entry.path))?;
+            ensure!(
+                !metadata.file_type().is_symlink(),
+                "目录包含符号链接：{path}"
+            );
+            let relative = if relative.is_empty() {
+                name
+            } else {
+                format!("{relative}/{name}")
+            };
             ensure!(
                 metadata.is_dir() || metadata.is_file(),
-                "目录包含非普通文件：{}",
-                entry.path
+                "目录包含非普通文件：{path}"
             );
             plan.push(
                 relative.clone(),
@@ -1851,6 +1869,49 @@ impl RemoteSession {
             }
         }
         Ok(())
+    }
+
+    fn list_tree_dir(
+        &self,
+        path: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<(String, String, ssh2::FileStat)>> {
+        validate_path(path)?;
+        let canonical = self
+            .sftp()?
+            .realpath_bytes(Path::new(path))
+            .context("Cannot resolve remote directory")?;
+        let canonical = String::from_utf8(canonical)
+            .context("远程目录的实际路径不是 UTF-8，请打开 / 或其他 UTF-8 路径")?;
+        validate_path(&canonical)?;
+        let mut entries = Vec::new();
+        let mut directory = self
+            .sftp()?
+            .opendir(Path::new(&canonical))
+            .context("Cannot open remote directory")?;
+        while let Some((filename, stat)) =
+            next_child(&mut directory).context("Cannot list remote directory")?
+        {
+            check_cancel(cancel)?;
+            ensure!(
+                entries.len() < TREE_ENTRY_LIMIT,
+                "目录超过 {TREE_ENTRY_LIMIT} 个项目"
+            );
+            let Some(name) = addressable_name(filename) else {
+                bail!("目录中有非 UTF-8 文件名或含反斜杠的名称，无法完整读取目录：{canonical}");
+            };
+            let entry_path = format!("{}/{name}", canonical.trim_end_matches('/'));
+            validate_path(&entry_path)?;
+            entries.push((name, entry_path, stat));
+        }
+        entries.sort_by(|(a_name, _, a_stat), (b_name, _, b_stat)| {
+            b_stat
+                .is_dir()
+                .cmp(&a_stat.is_dir())
+                .then_with(|| a_name.to_lowercase().cmp(&b_name.to_lowercase()))
+                .then_with(|| a_name.cmp(b_name))
+        });
+        Ok(entries)
     }
 
     pub(crate) fn login_home(&self) -> Result<String> {
@@ -2393,19 +2454,27 @@ impl RemoteSession {
             .context("无法保留目标权限，未覆盖原文件")?;
         // SFTP v3 ignores rename flags and OpenSSH's ordinary rename refuses
         // replacement. The Rust ssh2 wrapper lacks the posix-rename binding.
-        // Try the protocol operation first, then use one guarded same-directory
-        // Linux mv; never unlink the existing file or copy directly into it.
+        // Try the protocol operation first until the server reports flags are
+        // unsupported, then use one guarded same-directory Linux mv; never
+        // unlink the existing file or copy directly into it.
         verify()?;
-        match self.sftp()?.rename(
-            Path::new(partial),
-            Path::new(destination),
-            Some(RenameFlags::OVERWRITE | RenameFlags::ATOMIC),
-        ) {
-            Ok(()) => return Ok(()),
-            Err(error) if matches!(error.code(), ErrorCode::SFTP(4 | 8 | 11)) => {}
-            Err(error) => return Err(error).context("无法发布覆盖文件"),
+        if !self.overwrite_rename_unsupported.load(Ordering::Relaxed) {
+            match self.sftp()?.rename(
+                Path::new(partial),
+                Path::new(destination),
+                Some(RenameFlags::OVERWRITE | RenameFlags::ATOMIC),
+            ) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.code() == ErrorCode::SFTP(8) => {
+                    self.overwrite_rename_unsupported
+                        .store(true, Ordering::Relaxed);
+                }
+                Err(error) if matches!(error.code(), ErrorCode::SFTP(4 | 11)) => {
+                    verify()?;
+                }
+                Err(error) => return Err(error).context("无法发布覆盖文件"),
+            }
         }
-        verify()?;
         let from = shell_path(partial);
         let to = shell_path(destination);
         let command = format!(
@@ -3368,6 +3437,28 @@ fn check_cancel(cancel: &AtomicBool) -> Result<()> {
     }
     Ok(())
 }
+fn stat_can_match_versioned_sync(
+    stat: &ssh2::FileStat,
+    baseline: &crate::files::text_files::Version,
+    candidate_len: usize,
+) -> Result<bool> {
+    if !stat.is_file() || stat.file_type().is_symlink() {
+        return Ok(false);
+    }
+    let mode = stat.perm.context("Remote permissions unavailable")? & 0o7777;
+    let matches_baseline = stat.size == Some(baseline.size)
+        && stat.mtime == baseline.modified
+        && mode == baseline.mode
+        && stat.uid == baseline.uid
+        && stat.gid == baseline.gid;
+    let can_match_retry = stat.size == Some(candidate_len as u64);
+    Ok(matches_baseline || can_match_retry)
+}
+
+fn tree_stat_complete(stat: &ssh2::FileStat) -> bool {
+    stat.perm.is_some() && (stat.is_dir() || stat.file_type().is_symlink() || stat.size.is_some())
+}
+
 fn copy_with_progress(
     input: &mut impl Read,
     output: &mut impl Write,
@@ -3376,7 +3467,7 @@ fn copy_with_progress(
     progress: &mut impl FnMut(u64, u64),
 ) -> Result<()> {
     let mut transferred = 0u64;
-    let mut buffer = [0u8; 64 * 1024];
+    let mut buffer = vec![0u8; TRANSFER_CHUNK_SIZE];
     progress(0, total);
     loop {
         check_cancel(cancel)?;
@@ -3608,7 +3699,7 @@ mod tests {
     #[test]
     fn transfer_cancellation_is_typed_and_stops_copy() {
         let cancel = AtomicBool::new(false);
-        let data = vec![42u8; 200_000];
+        let data = vec![42u8; TRANSFER_CHUNK_SIZE * 3];
         let mut output = Vec::new();
         let result = copy_with_progress(
             &mut data.as_slice(),
@@ -3622,7 +3713,96 @@ mod tests {
             },
         );
         assert!(result.unwrap_err().is::<TransferCancelled>());
-        assert_eq!(output.len(), 65536);
+        assert_eq!(output.len(), TRANSFER_CHUNK_SIZE);
+    }
+
+    #[test]
+    fn versioned_sync_preflight_fast_rejects_mismatched_stat_and_keeps_retry_window() {
+        let baseline = crate::files::text_files::Version {
+            hash: [7; 32],
+            size: 1024,
+            modified: Some(1_700_000_000),
+            mode: 0o640,
+            uid: Some(1000),
+            gid: Some(1000),
+        };
+        let regular = |size, mtime, perm: u32| ssh2::FileStat {
+            size: Some(size),
+            uid: Some(1000),
+            gid: Some(1000),
+            perm: Some(0o100000 | perm),
+            atime: None,
+            mtime,
+        };
+        assert!(
+            stat_can_match_versioned_sync(
+                &regular(1024, Some(1_700_000_000), 0o640),
+                &baseline,
+                2048
+            )
+            .unwrap()
+        );
+        // A lost reply after publishing 2048 bytes has a new size/mtime, so content digest still
+        // runs.
+        assert!(
+            stat_can_match_versioned_sync(
+                &regular(2048, Some(1_700_000_010), 0o640),
+                &baseline,
+                2048
+            )
+            .unwrap()
+        );
+        // Neither baseline nor candidate size matches: reject immediately without downloading up to
+        // 64 MiB.
+        assert!(
+            !stat_can_match_versioned_sync(
+                &regular(4096, Some(1_700_000_010), 0o640),
+                &baseline,
+                2048
+            )
+            .unwrap()
+        );
+        // Symlink or directory never qualifies even if byte size matches.
+        let symlink = ssh2::FileStat {
+            perm: Some(0o120777),
+            ..regular(1024, Some(1_700_000_000), 0o777)
+        };
+        assert!(!stat_can_match_versioned_sync(&symlink, &baseline, 1024).unwrap());
+    }
+
+    #[test]
+    fn tree_scan_reuses_complete_readdir_stats_and_requests_lstat_when_incomplete() {
+        let complete_file = ssh2::FileStat {
+            size: Some(128),
+            uid: None,
+            gid: None,
+            perm: Some(0o100644),
+            atime: None,
+            mtime: Some(1),
+        };
+        let complete_dir = ssh2::FileStat {
+            size: None,
+            perm: Some(0o040755),
+            ..complete_file
+        };
+        let complete_link = ssh2::FileStat {
+            size: None,
+            perm: Some(0o120777),
+            ..complete_file
+        };
+        let missing_size = ssh2::FileStat {
+            size: None,
+            ..complete_file
+        };
+        let missing_perm = ssh2::FileStat {
+            perm: None,
+            ..complete_file
+        };
+        assert!(tree_stat_complete(&complete_file));
+        assert!(tree_stat_complete(&complete_dir));
+        assert!(tree_stat_complete(&complete_link));
+        assert!(!tree_stat_complete(&missing_size));
+        assert!(!tree_stat_complete(&missing_perm));
     }
     #[test]
     fn detects_source_size_change() {
