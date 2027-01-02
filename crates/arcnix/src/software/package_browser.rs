@@ -371,28 +371,61 @@ fn environment_label(state: Cage<State>) -> impl Widget {
 }
 
 #[cfg(all(windows, feature = "native-desktop"))]
+fn native_writable(s: &State) -> bool {
+    let center = &s.software.app_center;
+    center.pending.is_none()
+        && center.error.is_empty()
+        && center.inventory.as_ref().is_some_and(|inv| {
+            inv.hosted_tasks
+                && !inv.manager.uses_native_terminal()
+                && software_source(s) == Source::Native(inv.manager)
+                && (inv.is_root || inv.sudo_available)
+        })
+}
+
+#[cfg(all(windows, feature = "native-desktop"))]
 pub(crate) fn native_packages(ui: Ui) -> impl Widget {
     let state = ui.state;
     let detect = ui.clone();
+    let refresh = ui.clone();
+    let rows = ui.clone();
     col().class("packages").fill((
         row().class("software-toolbar").fill((
             environment_label(state),
-            text().class("count").content(i18n::bind("只读")),
+            when(state.map(|s| !native_writable(s)), || {
+                text().class("count").content(i18n::bind("只读"))
+            }),
             button()
                 .label(i18n::bind("重新识别系统"))
                 .enabled(state.map(can_detect))
-                .on(activate, move |_| detect.software_detect()),
+                .on(activate, move |_| {
+                    detect.software_detect();
+                    detect.app_center_refresh();
+                }),
+            when(state.map(native_writable), move || {
+                let refresh = refresh.clone();
+                button()
+                    .label(i18n::bind("更新软件源索引"))
+                    .enabled(state.map(|s| ready(s) && !scripts_ui::busy(s)))
+                    .on(activate, move |_| {
+                        refresh.software_preview(PackageAction::RefreshIndex)
+                    })
+            }),
         )),
         row()
             .class("software-toolbar")
             .fill(query_controls(ui.clone())),
+        text().class("software-error").content(i18n::bind(
+            state.map(|s| s.software.app_center.error.clone()),
+        )),
         package_status(state),
         when(state.map(has_pager), move || pager(ui.clone())),
         col().class("listing").fill(
             each(state.map(|s| s.software.packages.clone()).with_partial_eq())
                 .key(|pkg| pkg.name.clone())
-                .children(|item| {
+                .children(move |item| {
                     let pkg = item.value;
+                    let actions = rows.clone();
                     col().class("package").fill((
                         text()
                             .class("caption")
@@ -400,6 +433,11 @@ pub(crate) fn native_packages(ui: Ui) -> impl Widget {
                         text()
                             .class("count")
                             .content(pkg.map(|p| p.summary.clone())),
+                        when(state.map(native_writable), move || {
+                            row()
+                                .class("software-toolbar")
+                                .fill(package_actions(actions.clone(), pkg))
+                        }),
                     ))
                 }),
         ),
@@ -473,6 +511,62 @@ fn package_page(ui: Ui) -> impl Widget {
     ))
 }
 
+fn package_actions(ui: Ui, package: Cage<Package>) -> impl Widget {
+    let state = ui.state;
+    let install = ui.clone();
+    let upgrade = ui.clone();
+    let remove = ui.clone();
+    fragment((
+        sapid::button()
+            .class("button compact package-action")
+            .name(i18n::bind(package.map(|p| {
+                format!(
+                    "{} {}",
+                    if p.installed {
+                        "已安装"
+                    } else {
+                        "预览安装"
+                    },
+                    p.name
+                )
+            })))
+            .label(i18n::bind(package.map(|p| {
+                if p.installed {
+                    "已安装"
+                } else {
+                    "安装…"
+                }
+                .to_string()
+            })))
+            .enabled(
+                state.map(move |s| ready(s) && !scripts_ui::busy(s) && !package.get().installed),
+            )
+            .on_press(move || {
+                install.software_preview(PackageAction::Install(vec![package.get().name]))
+            }),
+        when(package.map(|p| p.installed), move || {
+            let upgrade = upgrade.clone();
+            let remove = remove.clone();
+            row().class("source-package-actions").fill((
+                btn("Upgrade…", move || {
+                    upgrade.software_source_action(
+                        vec![package.get().name],
+                        arcnix_core::software::software_install::Action::Upgrade,
+                    )
+                })
+                .enabled(state.map(|s| ready(s) && !scripts_ui::busy(s))),
+                btn("Remove…", move || {
+                    remove.software_source_action(
+                        vec![package.get().name],
+                        arcnix_core::software::software_install::Action::Remove,
+                    )
+                })
+                .enabled(state.map(|s| ready(s) && !scripts_ui::busy(s))),
+            ))
+        }),
+    ))
+}
+
 fn package_table(ui: Ui) -> impl Widget {
     let state = ui.state;
     col().class("software-packages").fill((
@@ -491,9 +585,6 @@ fn package_table(ui: Ui) -> impl Widget {
                 .key(|p| p.name.clone())
                 .children(move |item| {
                     let package = item.value;
-                    let install = ui.clone();
-                    let upgrade = ui.clone();
-                    let remove = ui.clone();
                     row().class("software-package-row").fill((
                         text()
                             .class("package-name")
@@ -508,55 +599,7 @@ fn package_table(ui: Ui) -> impl Widget {
                         text()
                             .class("package-description")
                             .content(package.map(|p| p.summary.clone())),
-                        sapid::button()
-                            .class("button compact package-action")
-                            .name(i18n::bind(package.map(|p| {
-                                format!(
-                                    "{} {}",
-                                    if p.installed {
-                                        "已安装"
-                                    } else {
-                                        "预览安装"
-                                    },
-                                    p.name
-                                )
-                            })))
-                            .label(i18n::bind(package.map(|p| {
-                                if p.installed {
-                                    "已安装"
-                                } else {
-                                    "安装…"
-                                }
-                                .to_string()
-                            })))
-                            .enabled(state.map(move |s| {
-                                ready(s) && !scripts_ui::busy(s) && !package.get().installed
-                            }))
-                            .on_press(move || {
-                                install.software_preview(PackageAction::Install(vec![
-                                    package.get().name,
-                                ]))
-                            }),
-                        when(package.map(|p| p.installed), move || {
-                            let upgrade = upgrade.clone();
-                            let remove = remove.clone();
-                            row().class("source-package-actions").fill((
-                                btn("Upgrade…", move || {
-                                    upgrade.software_source_action(
-                                        vec![package.get().name],
-                                        arcnix_core::software::software_install::Action::Upgrade,
-                                    )
-                                })
-                                .enabled(state.map(|s| ready(s) && !scripts_ui::busy(s))),
-                                btn("Remove…", move || {
-                                    remove.software_source_action(
-                                        vec![package.get().name],
-                                        arcnix_core::software::software_install::Action::Remove,
-                                    )
-                                })
-                                .enabled(state.map(|s| ready(s) && !scripts_ui::busy(s))),
-                            ))
-                        }),
+                        package_actions(ui.clone(), package),
                     ))
                 }),
         ),

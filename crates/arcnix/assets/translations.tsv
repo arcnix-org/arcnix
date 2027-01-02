@@ -1758,6 +1758,7 @@ journal 查询时间范围无效	Invalid bounded journal time window
 秒	s
 分钟	min
 只在此服务器的资源页打开时读取只读样本。离开后不再发送新请求，已发出的读取可能完成；客户端关闭期间不采集历史。	Read-only samples are collected only while this server's Resources page is open. Leaving the page stops new requests; an in-flight read may finish. No history is collected while the client is closed.
+每张图上方显示最新采样值。曲线断开表示缺少数据。	The latest reading appears above each chart. Gaps indicate missing data.
 悬停或用左右方向键查看采样值。曲线断开表示缺少数据。	Hover or use the left and right arrow keys to inspect a sample. Gaps indicate missing data.
 每 {} 秒	Every {} s
 采样已暂停 · 最近成功 {}	Sampling paused · Last success {}

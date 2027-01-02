@@ -1,4 +1,6 @@
 //! Charts consume Rust-owned, session-only samples; they never fetch data.
+#[cfg(all(windows, feature = "native-desktop"))]
+mod native;
 mod plot;
 
 use crate::i18n::desktop as i18n;
@@ -138,6 +140,81 @@ fn cpu_modes(state: Cage<State>) -> impl Widget {
 pub(crate) fn panel(ui: Ui, section: monitor_ui::Section) -> impl Widget {
     let state = ui.state;
     let resume = ui.clone();
+    let tips = "Hover or use the left and right arrow keys to inspect a sample. Gaps indicate missing data.";
+    #[cfg(all(windows, feature = "native-desktop"))]
+    let tips = if crate::native_desktop::active() {
+        "The latest reading appears above each chart. Gaps indicate missing data."
+    } else {
+        tips
+    };
+    let controls = fragment((
+        row().class("resource-trend-toolbar").fill((
+            row().class("help-heading").fill((
+                text()
+                    .class("section-title")
+                    .content(i18n::bind("Session trends")),
+                crate::help_ui::tip_raw("Session trends", i18n::bind(tips)),
+            )),
+            row().class("script-actions resource-trend-windows").fill(
+                each(vec![(60u16, "1 min"), (300, "5 min"), (900, "15 min")])
+                    .key(|(n, _)| *n)
+                    .children(move |item| {
+                        let (seconds, label) = item.value.get();
+                        btn(label, move || state.revise(|s| s.metrics.window = seconds)).class(
+                            state.map(move |s| {
+                                if (if s.metrics.window == 0 {
+                                    300
+                                } else {
+                                    s.metrics.window
+                                }) == seconds
+                                {
+                                    "choice active"
+                                } else {
+                                    "choice"
+                                }
+                                .to_owned()
+                            }),
+                        )
+                    }),
+            ),
+            btn("Clear history", move || {
+                state.revise(|s| {
+                    s.metrics.history = Default::default();
+                    s.metrics.origin = None;
+                    observability::metrics_leave(s);
+                })
+            }),
+            sapid::button()
+                .class("button")
+                .label(i18n::bind(state.map(|s| {
+                    if s.metrics.paused {
+                        "Resume sampling"
+                    } else {
+                        "Pause sampling"
+                    }
+                    .to_owned()
+                })))
+                .on_press(move || {
+                    let paused = state.revise(|s| {
+                        s.metrics.paused = !s.metrics.paused;
+                        observability::metrics_leave(s);
+                        s.metrics.paused
+                    });
+                    if !paused {
+                        resume.metrics_refresh();
+                    }
+                }),
+        )),
+        when(section == monitor_ui::Section::Cpu, move || {
+            cpu_modes(state)
+        }),
+    ));
+    #[cfg(all(windows, feature = "native-desktop"))]
+    if crate::native_desktop::active() {
+        return col()
+            .class("resource-trends")
+            .fill((controls, native::charts(state, section)));
+    }
     // Desktop state also changes for pointer, task and window events. Only lay
     // out the history again when its samples or presentation actually change.
     let cache = std::cell::RefCell::new(None);
@@ -162,22 +239,10 @@ pub(crate) fn panel(ui: Ui, section: monitor_ui::Section) -> impl Widget {
         value
     });
     col().class("resource-trends").fill((
-        row().class("resource-trend-toolbar").fill((
-            row().class("help-heading").fill((
-                text().class("section-title").content(i18n::bind("Session trends")),
-                crate::help_ui::tip_raw("Session trends", i18n::bind(
-                    "Hover or use the left and right arrow keys to inspect a sample. Gaps indicate missing data.",
-                )),
-            )),
-            row().class("script-actions resource-trend-windows").fill(each(vec![(60u16,"1 min"),(300,"5 min"),(900,"15 min")]).key(|(n,_)|*n).children(move|item|{let (seconds,label)=item.value.get();btn(label,move||state.revise(|s|s.metrics.window=seconds)).class(state.map(move|s|if (if s.metrics.window==0{300}else{s.metrics.window})==seconds{"choice active"}else{"choice"}.to_owned()))})),
-            btn("Clear history",move||state.revise(|s|{s.metrics.history=Default::default();s.metrics.origin=None;observability::metrics_leave(s);})),
-            sapid::button().class("button").label(i18n::bind(state.map(|s|if s.metrics.paused{"Resume sampling"}else{"Pause sampling"}.to_owned()))).on_press(move||{
-                let paused=state.revise(|s|{s.metrics.paused= !s.metrics.paused;observability::metrics_leave(s);s.metrics.paused});
-                if !paused{resume.metrics_refresh();}
-            }),
-        )),
-        when(section == monitor_ui::Section::Cpu, move || cpu_modes(state)),
-        text().class("resource-trend-data hidden").content(chart_data),
+        controls,
+        text()
+            .class("resource-trend-data hidden")
+            .content(chart_data),
         view().class(match section {
             monitor_ui::Section::Gpu => "resource-trend-plots plot-gpu",
             monitor_ui::Section::Cpu => "resource-trend-plots plot-cpu",

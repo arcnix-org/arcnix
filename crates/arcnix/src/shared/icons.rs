@@ -117,6 +117,30 @@ icons! {
 }
 
 pub(crate) fn glyph(icon: Icon) -> impl Widget {
+    // The native renderer does not apply the Wry host's CSS image masks.
+    #[cfg(all(windows, feature = "native-desktop"))]
+    if crate::native_desktop::active() {
+        let mark = match icon {
+            Icon::Close => "×",
+            Icon::Refresh => "刷新",
+            Icon::RestoreDefaults => "重置",
+            Icon::Up | Icon::Expand => "↑",
+            Icon::Download | Icon::Collapse => "↓",
+            Icon::ChevronRight | Icon::Go => "→",
+            Icon::More => "…",
+            Icon::Minus => "−",
+            Icon::Plus => "+",
+            Icon::Search => "搜索",
+            Icon::Info => "i",
+            Icon::Edit => "编辑",
+            Icon::Stop => "■",
+            Icon::Play => "▶",
+            Icon::Pause => "Ⅱ",
+            Icon::Clear => "×",
+            _ => icon.name(),
+        };
+        return text().class("native-glyph").content(i18n::bind(mark));
+    }
     text()
         .class(format!("action-glyph glyph-{}", icon.name()))
         .content("")

@@ -14,7 +14,7 @@ pub(crate) fn new_server(ui: &Ui) {
     ui.open_dialog(Dialog::Server);
 }
 
-fn new_group(ui: &Ui) {
+pub(crate) fn new_group(ui: &Ui) {
     ui.state.revise(|s| s.group_name.clear());
     ui.open_dialog(Dialog::Group { id: None });
 }

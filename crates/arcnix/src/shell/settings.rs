@@ -228,7 +228,7 @@ pub(crate) struct SettingsState {
 }
 
 impl Ui {
-    fn change_debug_mode(&self, enabled: bool) {
+    pub(crate) fn change_debug_mode(&self, enabled: bool) {
         if self.writable.get() {
             self.update_preferences(|settings| settings.debug_mode = enabled);
         } else {

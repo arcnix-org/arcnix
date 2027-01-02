@@ -12,6 +12,14 @@ use wingy::window::Window;
 
 use super::*;
 
+thread_local! {
+    static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn active() -> bool {
+    ACTIVE.get()
+}
+
 const APPS: [WorkspacePage; 5] = [Files(0), Monitor, PgAdmin, Settings, AppCenter];
 type Frames = [Rect; APPS.len()];
 const SIDEBAR: f64 = 208.;
@@ -113,8 +121,8 @@ impl Layout {
                 Rect {
                     x: 556.,
                     y: 188.,
-                    w: 450.,
-                    h: 450.,
+                    w: 680.,
+                    h: 570.,
                 },
                 Rect {
                     x: 292.,
@@ -125,8 +133,8 @@ impl Layout {
                 Rect {
                     x: 400.,
                     y: 104.,
-                    w: 560.,
-                    h: 534.,
+                    w: 748.,
+                    h: 606.,
                 },
                 Rect {
                     x: 298.,
@@ -379,6 +387,7 @@ pub(super) fn run(
     mut window: WindowApp,
     ui: Ui,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    ACTIVE.set(true);
     let layout = ui.scope.cage(Layout::new());
     let (tx, rx) = async_channel::bounded(1);
     let renderer = window.renderer().clone();
@@ -440,6 +449,10 @@ fn screen(ui: Ui, layout: Cage<Layout>) -> impl Widget {
     let connect = ui.clone();
     let disconnect = ui.clone();
     let add = ui.clone();
+    let manage = ui.clone();
+    let settings = ui.clone();
+    let manager = ui.clone();
+    let prefs = ui.clone();
     let sessions = state.map(|s| {
         visible_profiles(&s.config, &s.search)
             .map(|p| (p.id.clone(), p.name.clone(), s.server_connection(&p.id).0))
@@ -504,6 +517,16 @@ fn screen(ui: Ui, layout: Cage<Layout>) -> impl Widget {
                             }),
                         ))
                     })),
+                row().class("rail-row rail-tools").fill((
+                    action("管理", move || manage.open_dialog(Dialog::NativeServers)),
+                    action("设置", move || {
+                        if settings.state.with(server_desktop::visible) {
+                            settings.open_desktop_app(Settings);
+                        } else {
+                            settings.open_dialog(Dialog::NativePreferences);
+                        }
+                    }),
+                )),
                 text()
                     .class("notice")
                     .content(state.map(|s| s.notice.clone())),
@@ -520,7 +543,10 @@ fn screen(ui: Ui, layout: Cage<Layout>) -> impl Widget {
                     frame(ui.clone(), layout, 0, files(ui.clone())),
                     frame(ui.clone(), layout, 1, monitor(ui.clone())),
                     frame(ui.clone(), layout, 2, pgadmin_ui::page(ui.clone())),
-                    frame(ui.clone(), layout, 3, preferences(ui.clone())),
+                    when(state.map(|s| s.workbench.window_visible(Settings)), {
+                        let ui = ui.clone();
+                        move || frame(ui.clone(), layout, 3, preferences(ui.clone()))
+                    }),
                     when(
                         state.map(|s| {
                             s.local_desktop.is_none() && s.workbench.window_visible(AppCenter)
@@ -548,21 +574,115 @@ fn screen(ui: Ui, layout: Cage<Layout>) -> impl Widget {
                     text().content(i18n::bind("选择服务器，或在本机体验 Arcnix 桌面。")),
                 ))
             }),
+            when(
+                state.map(|s| s.dialog == Some(Dialog::NativeServers)),
+                move || server_manager(manager.clone()),
+            ),
+            when(
+                state.map(|s| s.dialog == Some(Dialog::NativePreferences)),
+                move || {
+                    let close = prefs.clone();
+                    modal(
+                        prefs.clone(),
+                        "Settings",
+                        preferences(prefs.clone()),
+                        action("关闭", move || close.close_dialog()),
+                    )
+                },
+            ),
             servers::dialogs(ui.clone()),
+            configuration_backup_ui::dialogs(ui.clone()),
+            updates_ui::dialog(ui.clone()),
+            software_install_ui::dialogs(ui.clone()),
+            scripts_ui::dialogs(ui.clone()),
+            fragment((
+                operations::dialogs(ui.clone()),
+                resource_ports_ui::dialog(ui.clone()),
+                process_details_ui::dialog(ui.clone()),
+            )),
             fingerprint_dialog(ui),
         ))
 }
 
+fn server_manager(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    let create = ui.clone();
+    let import = ui.clone();
+    let groups = ui.clone();
+    let servers = ui.clone();
+    let rows = state.map(|s| {
+        s.config
+            .available_servers()
+            .map(|p| {
+                let group = s
+                    .config
+                    .groups
+                    .iter()
+                    .find(|g| Some(&g.id) == p.group_id.as_ref());
+                let name =
+                    group.map_or_else(|| p.name.clone(), |g| format!("{} / {}", g.name, p.name));
+                (p.id.clone(), name)
+            })
+            .collect::<Vec<_>>()
+    });
+    modal(
+        ui.clone(),
+        "服务器管理工作台",
+        col().class("form-stack").fill((
+            row().class("toolbar").fill((
+                action("新建分组", move || servers::new_group(&create)),
+                action("导入 SSH 配置", move || {
+                    import.open_dialog(Dialog::Import)
+                }),
+            )),
+            text().class("caption").content(i18n::bind("服务器分组")),
+            each(state.map(|s| s.config.groups.clone()))
+                .key(|g| g.id.clone())
+                .children(move |item| {
+                    let group = item.value;
+                    let edit = groups.clone();
+                    let dissolve = groups.clone();
+                    row().class("manage-row").fill((
+                        text().class("title").content(group.map(|g| g.name.clone())),
+                        action("重命名", move || {
+                            let g = group.get();
+                            state.revise(|s| s.group_name = g.name);
+                            edit.open_dialog(Dialog::Group { id: Some(g.id) });
+                        }),
+                        action("解散分组", move || {
+                            dissolve.open_dialog(Dialog::DissolveGroup(group.get().id))
+                        }),
+                    ))
+                }),
+            text().class("caption").content(i18n::bind("服务器")),
+            each(rows).key(|p| p.0.clone()).children(move |item| {
+                let profile = item.value;
+                let edit = servers.clone();
+                let remove = servers.clone();
+                row().class("manage-row").fill((
+                    text().class("title").content(profile.map(|p| p.1.clone())),
+                    action("编辑", move || {
+                        servers::edit_server(&edit, &profile.get().0)
+                    }),
+                    action("删除", move || {
+                        remove.open_dialog(Dialog::DeleteServer(profile.get().0))
+                    }),
+                ))
+            }),
+        )),
+        action("关闭", move || ui.close_dialog()),
+    )
+}
+
+fn available_launchers(s: &State) -> Vec<WorkspacePage> {
+    let available = server_desktop::available_apps(s);
+    APPS.into_iter()
+        .filter(|page| available.contains(page))
+        .collect()
+}
+
 fn launchers(ui: Ui, layout: Cage<Layout>, menu: bool) -> impl Widget {
-    let apps = ui
-        .state
-        .map(|s| {
-            let available = server_desktop::available_apps(s);
-            APPS.into_iter()
-                .filter(|p| available.contains(p))
-                .collect::<Vec<_>>()
-        })
-        .with_partial_eq();
+    let apps = ui.state.map(available_launchers).with_partial_eq();
     each(apps).key(index).children(move |item| {
         let page = item.value.get();
         let ui = ui.clone();
@@ -658,6 +778,82 @@ fn preference<T: Copy + PartialEq + 'static, L: Into<String>, const N: usize>(
 }
 
 fn preferences(ui: Ui) -> impl Widget {
+    use navigation::SettingsSection as Tab;
+    let state = ui.state;
+    let tabs = Tab::ALL
+        .into_iter()
+        .map(|tab| {
+            let choose = ui.clone();
+            button()
+                .class(state.map(move |s| {
+                    if s.settings_section == tab {
+                        "context-link active"
+                    } else {
+                        "context-link"
+                    }
+                    .to_owned()
+                }))
+                .label(i18n::bind(tab.label()))
+                .on(activate, move |_| {
+                    state.revise(|s| s.settings_section = tab);
+                    if tab == Tab::Assistant {
+                        choose.check_ai_key();
+                    }
+                })
+        })
+        .collect::<Vec<_>>();
+    col().class("native-settings").fill((
+        row().class("context-links").fill(tabs),
+        text()
+            .class("form-error")
+            .content(state.map(|s| s.settings.error.clone())),
+        each(state.map(|s| vec![s.settings_section]))
+            .key(|tab| *tab as u8)
+            .children(move |item| {
+                let body = match item.value.get() {
+                    Tab::General => fragment(general_preferences(ui.clone())),
+                    Tab::Files => {
+                        fragment((hidden_preference(&ui), preferences_ui::display(ui.clone())))
+                    }
+                    Tab::Transfers => fragment(preferences_ui::transfers(ui.clone())),
+                    Tab::Monitoring => fragment(refresh_preference(&ui)),
+                    Tab::Connection => fragment(preferences_ui::connection(ui.clone())),
+                    Tab::Logging => fragment(preferences_ui::logging(ui.clone())),
+                    Tab::Assistant => fragment(assistant_ui::panel(ui.clone())),
+                    Tab::Updates => fragment(updates_ui::panel(ui.clone())),
+                    Tab::About => fragment(settings::about(ui.clone(), false)),
+                };
+                col().class("settings-page").fill(body)
+            }),
+    ))
+}
+
+fn hidden_preference(ui: &Ui) -> impl Widget + use<> {
+    preference(
+        ui,
+        "Show hidden files",
+        [(false, "Off"), (true, "On")],
+        |s| s.show_hidden_files,
+        Ui::change_hidden_files,
+    )
+}
+
+fn refresh_preference(ui: &Ui) -> impl Widget + use<> {
+    col().class("preference").fill((
+        preference(
+            ui,
+            "Resource refresh interval",
+            AppSettings::RESOURCE_INTERVALS.map(|n| (n, format!("Every {n} seconds"))),
+            |s| s.resource_interval_seconds,
+            Ui::change_resource_interval,
+        ),
+        text().class("count").content(i18n::bind(
+            "Default resource refresh interval for server desktops.",
+        )),
+    ))
+}
+
+fn general_preferences(ui: Ui) -> impl Widget {
     col().class("preferences").fill((
         text()
             .class("pref-heading")
@@ -686,24 +882,12 @@ fn preferences(ui: Ui) -> impl Widget {
         ),
         preference(
             &ui,
-            "Show hidden files",
+            "Debug mode",
             [(false, "Off"), (true, "On")],
-            |s| s.show_hidden_files,
-            Ui::change_hidden_files,
+            |s| s.debug_mode,
+            Ui::change_debug_mode,
         ),
-        preference(
-            &ui,
-            "Resource refresh interval",
-            AppSettings::RESOURCE_INTERVALS.map(|n| (n, format!("Every {n} seconds"))),
-            |s| s.resource_interval_seconds,
-            Ui::change_resource_interval,
-        ),
-        text().class("count").content(i18n::bind(
-            "Default resource refresh interval for server desktops.",
-        )),
-        text()
-            .class("form-error")
-            .content(ui.state.map(|s| s.settings.error.clone())),
+        configuration_backup_ui::panel(ui.clone()),
     ))
 }
 
@@ -819,6 +1003,54 @@ fn files(ui: Ui) -> impl Widget {
 }
 
 fn monitor(ui: Ui) -> impl Widget {
+    use monitor_ui::Section;
+    let state = ui.state;
+    let tabs = Section::ALL
+        .into_iter()
+        .map(|tab| {
+            let choose = ui.clone();
+            when(
+                state.map(move |s| s.local_desktop.is_none() || tab.samples_metrics()),
+                move || {
+                    let choose = choose.clone();
+                    button()
+                        .class(state.map(move |s| {
+                            if s.metrics.section == tab {
+                                "context-link active"
+                            } else {
+                                "context-link"
+                            }
+                            .to_owned()
+                        }))
+                        .label(i18n::bind(tab.label()))
+                        .on(activate, move |_| choose.monitor_select(tab))
+                },
+            )
+        })
+        .collect::<Vec<_>>();
+    col().class("native-settings").fill((
+        row().class("context-links").fill(tabs),
+        each(state.map(|s| vec![s.metrics.section]))
+            .key(|section| *section as u8)
+            .children(move |item| {
+                let section = item.value.get();
+                if section == Section::Overview {
+                    fragment(monitor_overview(ui.clone()))
+                } else {
+                    fragment(
+                        col().class("native-detail").fill((
+                            row()
+                                .class("script-actions")
+                                .fill(monitor_ui::window_tools(ui.clone())),
+                            monitor_ui::section_content(ui.clone(), section),
+                        )),
+                    )
+                }
+            }),
+    ))
+}
+
+fn monitor_overview(ui: Ui) -> impl Widget {
     let state = ui.state;
     col().class("monitor").fill((
         text().class("stat").content(state.map(|s| {
@@ -940,6 +1172,16 @@ mod tests {
             visible_files(&files, false).nth(100).unwrap().name,
             "file102"
         );
+    }
+
+    #[test]
+    fn local_sessions_keep_settings_but_hide_server_package_management() {
+        let mut state = State::new(AppConfig::default(), String::new(), String::new());
+        assert_eq!(available_launchers(&state), APPS);
+        state.local_desktop = Some(local_desktop::Target::Native);
+        let apps = available_launchers(&state);
+        assert!(apps.contains(&Settings));
+        assert!(!apps.contains(&AppCenter));
     }
 
     #[test]

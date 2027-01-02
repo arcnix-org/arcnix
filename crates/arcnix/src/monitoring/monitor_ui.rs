@@ -19,7 +19,7 @@ pub(crate) enum Section {
 }
 
 impl Section {
-    const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::Overview,
         Self::Cpu,
         Self::Gpu,
@@ -149,7 +149,7 @@ impl Ui {
         }
     }
 
-    fn monitor_select(&self, section: Section) {
+    pub(crate) fn monitor_select(&self, section: Section) {
         let previous = self.state.revise(|s| {
             let current = active(s)?;
             if current == section || s.dialog.is_some() {
@@ -269,18 +269,22 @@ pub(crate) fn page(ui: Ui) -> impl Widget {
             .key(|section| *section as u8)
             .children(move |item| {
                 let section = item.value.get();
-                let content = match section {
-                    Section::Disks => fragment(disks_ui::page(ui.clone())),
-                    Section::Processes => fragment(processes_ui::page(ui.clone())),
-                    Section::Services => fragment(operations::page(ui.clone())),
-                    Section::Logs => fragment(observability::logs(ui.clone())),
-                    _ => fragment(samples(ui.clone(), section)),
-                };
-                col()
-                    .class(format!("monitor-content {}", section.class()))
-                    .fill(content)
+                section_content(ui.clone(), section)
             }),
     ))
+}
+
+pub(crate) fn section_content(ui: Ui, section: Section) -> impl Widget {
+    let content = match section {
+        Section::Disks => fragment(disks_ui::page(ui.clone())),
+        Section::Processes => fragment(processes_ui::page(ui.clone())),
+        Section::Services => fragment(operations::page(ui.clone())),
+        Section::Logs => fragment(observability::logs(ui.clone())),
+        _ => fragment(samples(ui.clone(), section)),
+    };
+    col()
+        .class(format!("monitor-content {}", section.class()))
+        .fill(content)
 }
 
 fn status(s: &State) -> String {

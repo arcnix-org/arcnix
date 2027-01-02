@@ -27,7 +27,18 @@ pub(crate) enum SettingsSection {
 }
 
 impl SettingsSection {
-    fn label(self) -> &'static str {
+    pub(crate) const ALL: [Self; 9] = [
+        SettingsSection::General,
+        SettingsSection::Connection,
+        SettingsSection::Files,
+        SettingsSection::Transfers,
+        SettingsSection::Monitoring,
+        SettingsSection::Assistant,
+        SettingsSection::Logging,
+        SettingsSection::Updates,
+        SettingsSection::About,
+    ];
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::General => "General",
             Self::Connection => "Connection",
@@ -225,41 +236,31 @@ fn context_sidebar(ui: Ui) -> impl Widget {
             let ui = ui.clone();
             move || {
                 col().class("context-links").fill(
-                    each(vec![
-                        SettingsSection::General,
-                        SettingsSection::Connection,
-                        SettingsSection::Files,
-                        SettingsSection::Transfers,
-                        SettingsSection::Monitoring,
-                        SettingsSection::Assistant,
-                        SettingsSection::Logging,
-                        SettingsSection::Updates,
-                        SettingsSection::About,
-                    ])
-                    .key(|section| *section as u8)
-                    .children({
-                        let ui = ui.clone();
-                        move |item| {
-                            let section = item.value.get();
-                            let choose = ui.clone();
-                            sapid::button()
-                                .class(state.map(move |s| {
-                                    if s.settings_section == section {
-                                        "context-link active"
-                                    } else {
-                                        "context-link"
-                                    }
-                                    .to_owned()
-                                }))
-                                .label(i18n::bind(section.label()))
-                                .on_press(move || {
-                                    choose.state.revise(|s| s.settings_section = section);
-                                    if section == SettingsSection::Assistant {
-                                        choose.check_ai_key();
-                                    }
-                                })
-                        }
-                    }),
+                    each(SettingsSection::ALL.to_vec())
+                        .key(|section| *section as u8)
+                        .children({
+                            let ui = ui.clone();
+                            move |item| {
+                                let section = item.value.get();
+                                let choose = ui.clone();
+                                sapid::button()
+                                    .class(state.map(move |s| {
+                                        if s.settings_section == section {
+                                            "context-link active"
+                                        } else {
+                                            "context-link"
+                                        }
+                                        .to_owned()
+                                    }))
+                                    .label(i18n::bind(section.label()))
+                                    .on_press(move || {
+                                        choose.state.revise(|s| s.settings_section = section);
+                                        if section == SettingsSection::Assistant {
+                                            choose.check_ai_key();
+                                        }
+                                    })
+                            }
+                        }),
                 )
             }
         }),

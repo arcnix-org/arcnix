@@ -81,6 +81,10 @@ enum Dialog {
         path: String,
         selected: Option<arcnix_core::files::file_associations::FileApp>,
     },
+    #[cfg(all(windows, feature = "native-desktop"))]
+    NativeServers,
+    #[cfg(all(windows, feature = "native-desktop"))]
+    NativePreferences,
     SoftwareInstall,
     SystemUpdate(arcnix_core::software::system_update::Operation),
     SoftwareAction(
