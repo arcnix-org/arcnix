@@ -12,11 +12,11 @@ repository = "https://github.com/arcnix-org/arcnix"
 homepage = "https://arcnix.org"
 
 [workspace.dependencies]
-glitty-core = { git = "https://github.com/taidge/glitty", branch = "main", default-features = false }
-devet-editor = { git = "https://github.com/taidge/devet", branch = "main" }
-devet-pattern = { git = "https://github.com/taidge/devet", branch = "main" }
-devet-git = { git = "https://github.com/taidge/devet", branch = "main" }
-devet-explorer = { git = "https://github.com/taidge/devet", branch = "main" }
+glitty-core = { git = "https://github.com/taidge/glitty", rev = "b9d84da06e5c1a6fcc2314fca03f49c837adb306", default-features = false }
+devet-editor = { git = "https://github.com/taidge/devet", rev = "add50f88d3c8b87ea4ec266e37f29c708e0a9406" }
+devet-pattern = { git = "https://github.com/taidge/devet", rev = "add50f88d3c8b87ea4ec266e37f29c708e0a9406" }
+devet-git = { git = "https://github.com/taidge/devet", rev = "add50f88d3c8b87ea4ec266e37f29c708e0a9406" }
+devet-explorer = { git = "https://github.com/taidge/devet", rev = "add50f88d3c8b87ea4ec266e37f29c708e0a9406" }
 anyhow = "1"
 arcnix-core = { version = "0.9.0", path = "crates/arcnix-core" }
 async-channel = "2"
@@ -59,12 +59,12 @@ sys-locale = "0.3"
 sha2 = "0.10"
 memchr = "2"
 similar = "3.2.1"
-ssh2 = { git = "https://github.com/glory-rs/ssh2-rs.git", branch = "master" }
-syntra-doc-engine = { git = "https://github.com/taidge/syntra", branch = "main" }
-syntra-export = { git = "https://github.com/taidge/syntra", branch = "main" }
-syntra-print = { git = "https://github.com/taidge/syntra", branch = "main", features = ["writer-editor"] }
-syntra-pdf-core = { git = "https://github.com/taidge/syntra", branch = "main" }
-syntra-pdf-ui = { git = "https://github.com/taidge/syntra", branch = "main" }
+ssh2 = { git = "https://github.com/glory-rs/ssh2-rs.git", rev = "ab87a5a8f0203f798c5f39791ed264f55996aa56" }
+syntra-doc-engine = { git = "https://github.com/taidge/syntra", rev = "215bf7f624108f91dab3928418dc9663f2b634c1" }
+syntra-export = { git = "https://github.com/taidge/syntra", rev = "215bf7f624108f91dab3928418dc9663f2b634c1" }
+syntra-print = { git = "https://github.com/taidge/syntra", rev = "215bf7f624108f91dab3928418dc9663f2b634c1", features = ["writer-editor"] }
+syntra-pdf-core = { git = "https://github.com/taidge/syntra", rev = "215bf7f624108f91dab3928418dc9663f2b634c1" }
+syntra-pdf-ui = { git = "https://github.com/taidge/syntra", rev = "215bf7f624108f91dab3928418dc9663f2b634c1" }
 tao = "0.38"
 tempfile = "3"
 time = "0.3"
@@ -85,6 +85,19 @@ zip = { version = "4.6.1", default-features = false }
 
 # Keep the terminal parser responsive during debug builds with heavy PTY output.
 [profile.dev.package.glitty-core]
+opt-level = 2
+
+# Keep PDF interpretation and CPU rasterization responsive during debug builds.
+[profile.dev.package.hayro-interpret]
+opt-level = 2
+
+[profile.dev.package.hayro-syntax]
+opt-level = 2
+
+[profile.dev.package.vello_common]
+opt-level = 2
+
+[profile.dev.package.vello_cpu]
 opt-level = 2
 
 # Version checks hash up to 64 MiB on every editable document open.
