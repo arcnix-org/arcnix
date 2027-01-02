@@ -209,12 +209,12 @@ dependencies = [
 [[package]]
 name = "apace-debug-timing"
 version = "0.1.5"
-source = "git+https://github.com/glory-rs/apace?rev=48fd833b060a1be949976d4c332bbc3ee35bf105#48fd833b060a1be949976d4c332bbc3ee35bf105"
+source = "git+https://github.com/glory-rs/apace?rev=86972fc7e209b464e8d41ecc7d3a3d234dda2792#86972fc7e209b464e8d41ecc7d3a3d234dda2792"
 
 [[package]]
 name = "apace-dom"
 version = "0.7.0"
-source = "git+https://github.com/glory-rs/apace?rev=48fd833b060a1be949976d4c332bbc3ee35bf105#48fd833b060a1be949976d4c332bbc3ee35bf105"
+source = "git+https://github.com/glory-rs/apace?rev=86972fc7e209b464e8d41ecc7d3a3d234dda2792#86972fc7e209b464e8d41ecc7d3a3d234dda2792"
 dependencies = [
  "accesskit",
  "anyrender",
@@ -261,7 +261,7 @@ dependencies = [
 [[package]]
 name = "apace-paint"
 version = "0.7.0"
-source = "git+https://github.com/glory-rs/apace?rev=48fd833b060a1be949976d4c332bbc3ee35bf105#48fd833b060a1be949976d4c332bbc3ee35bf105"
+source = "git+https://github.com/glory-rs/apace?rev=86972fc7e209b464e8d41ecc7d3a3d234dda2792#86972fc7e209b464e8d41ecc7d3a3d234dda2792"
 dependencies = [
  "anyrender",
  "anyrender_svg",
@@ -283,7 +283,7 @@ dependencies = [
 [[package]]
 name = "apace-shell"
 version = "0.7.0"
-source = "git+https://github.com/glory-rs/apace?rev=48fd833b060a1be949976d4c332bbc3ee35bf105#48fd833b060a1be949976d4c332bbc3ee35bf105"
+source = "git+https://github.com/glory-rs/apace?rev=86972fc7e209b464e8d41ecc7d3a3d234dda2792#86972fc7e209b464e8d41ecc7d3a3d234dda2792"
 dependencies = [
  "android-activity",
  "anyrender",
@@ -302,7 +302,7 @@ dependencies = [
 [[package]]
 name = "apace-stylo-takia"
 version = "0.7.0"
-source = "git+https://github.com/glory-rs/apace?rev=48fd833b060a1be949976d4c332bbc3ee35bf105#48fd833b060a1be949976d4c332bbc3ee35bf105"
+source = "git+https://github.com/glory-rs/apace?rev=86972fc7e209b464e8d41ecc7d3a3d234dda2792#86972fc7e209b464e8d41ecc7d3a3d234dda2792"
 dependencies = [
  "bitflags 2.13.2",
  "stylot",
@@ -313,7 +313,7 @@ dependencies = [
 [[package]]
 name = "apace-traits"
 version = "0.7.0"
-source = "git+https://github.com/glory-rs/apace?rev=48fd833b060a1be949976d4c332bbc3ee35bf105#48fd833b060a1be949976d4c332bbc3ee35bf105"
+source = "git+https://github.com/glory-rs/apace?rev=86972fc7e209b464e8d41ecc7d3a3d234dda2792#86972fc7e209b464e8d41ecc7d3a3d234dda2792"
 dependencies = [
  "atomic_refcell",
  "bitflags 2.13.2",
@@ -2346,9 +2346,9 @@ dependencies = [
  "glory-apace",
  "glory-core",
  "glory-html",
- "glory-render 0.15.0 (git+https://github.com/glory-rs/glory?rev=ca5b5e9130e87b3e7a2dffbcd85ab404262522fa)",
+ "glory-render 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
  "glory-ssr",
- "glory-style 0.15.0 (git+https://github.com/glory-rs/glory?rev=ca5b5e9130e87b3e7a2dffbcd85ab404262522fa)",
+ "glory-style 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
  "glory-ui",
  "glory-wry",
 ]
@@ -2356,7 +2356,7 @@ dependencies = [
 [[package]]
 name = "glory-apace"
 version = "0.15.0"
-source = "git+https://github.com/glory-rs/glory?rev=ca5b5e9130e87b3e7a2dffbcd85ab404262522fa#ca5b5e9130e87b3e7a2dffbcd85ab404262522fa"
+source = "git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627#e371fb4f397399ee972cb50786425694359f8627"
 dependencies = [
  "anyrender",
  "anyrender_vello_hybrid",
@@ -2367,7 +2367,7 @@ dependencies = [
  "fontique",
  "glory-core",
  "glory-html",
- "glory-render 0.15.0 (git+https://github.com/glory-rs/glory?rev=ca5b5e9130e87b3e7a2dffbcd85ab404262522fa)",
+ "glory-render 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
  "glory-ui",
  "image",
  "keyboard-types",
@@ -2381,9 +2381,9 @@ dependencies = [
 [[package]]
 name = "glory-core"
 version = "0.15.0"
-source = "git+https://github.com/glory-rs/glory?rev=ca5b5e9130e87b3e7a2dffbcd85ab404262522fa#ca5b5e9130e87b3e7a2dffbcd85ab404262522fa"
+source = "git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627#e371fb4f397399ee972cb50786425694359f8627"
 dependencies = [
- "glory-runtime-types 0.15.0 (git+https://github.com/glory-rs/glory?rev=ca5b5e9130e87b3e7a2dffbcd85ab404262522fa)",
+ "glory-runtime-types 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
 ]
 
 [[package]]
@@ -2394,16 +2394,16 @@ source = "git+https://github.com/glory-rs/glory?rev=4803e99456b1a37d1425521e12af
 [[package]]
 name = "glory-href"
 version = "0.15.0"
-source = "git+https://github.com/glory-rs/glory?rev=ca5b5e9130e87b3e7a2dffbcd85ab404262522fa#ca5b5e9130e87b3e7a2dffbcd85ab404262522fa"
+source = "git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627#e371fb4f397399ee972cb50786425694359f8627"
 
 [[package]]
 name = "glory-html"
 version = "0.15.0"
-source = "git+https://github.com/glory-rs/glory?rev=ca5b5e9130e87b3e7a2dffbcd85ab404262522fa#ca5b5e9130e87b3e7a2dffbcd85ab404262522fa"
+source = "git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627#e371fb4f397399ee972cb50786425694359f8627"
 dependencies = [
- "glory-href 0.15.0 (git+https://github.com/glory-rs/glory?rev=ca5b5e9130e87b3e7a2dffbcd85ab404262522fa)",
- "glory-render 0.15.0 (git+https://github.com/glory-rs/glory?rev=ca5b5e9130e87b3e7a2dffbcd85ab404262522fa)",
- "glory-style 0.15.0 (git+https://github.com/glory-rs/glory?rev=ca5b5e9130e87b3e7a2dffbcd85ab404262522fa)",
+ "glory-href 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
+ "glory-render 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
+ "glory-style 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
 ]
 
 [[package]]
@@ -2419,11 +2419,11 @@ dependencies = [
 [[package]]
 name = "glory-render"
 version = "0.15.0"
-source = "git+https://github.com/glory-rs/glory?rev=ca5b5e9130e87b3e7a2dffbcd85ab404262522fa#ca5b5e9130e87b3e7a2dffbcd85ab404262522fa"
+source = "git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627#e371fb4f397399ee972cb50786425694359f8627"
 dependencies = [
- "glory-href 0.15.0 (git+https://github.com/glory-rs/glory?rev=ca5b5e9130e87b3e7a2dffbcd85ab404262522fa)",
- "glory-runtime-types 0.15.0 (git+https://github.com/glory-rs/glory?rev=ca5b5e9130e87b3e7a2dffbcd85ab404262522fa)",
- "glory-style 0.15.0 (git+https://github.com/glory-rs/glory?rev=ca5b5e9130e87b3e7a2dffbcd85ab404262522fa)",
+ "glory-href 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
+ "glory-runtime-types 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
+ "glory-style 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
 ]
 
 [[package]]
@@ -2434,7 +2434,7 @@ source = "git+https://github.com/glory-rs/glory?rev=4803e99456b1a37d1425521e12af
 [[package]]
 name = "glory-runtime-types"
 version = "0.15.0"
-source = "git+https://github.com/glory-rs/glory?rev=ca5b5e9130e87b3e7a2dffbcd85ab404262522fa#ca5b5e9130e87b3e7a2dffbcd85ab404262522fa"
+source = "git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627#e371fb4f397399ee972cb50786425694359f8627"
 
 [[package]]
 name = "glory-ssr"
@@ -2444,7 +2444,7 @@ checksum = "e038e167f4d236c9c4447933e5bec925f472525c4e0fce524e03f9b83cd456ea"
 dependencies = [
  "glory-core",
  "glory-html",
- "glory-render 0.15.0 (git+https://github.com/glory-rs/glory?rev=ca5b5e9130e87b3e7a2dffbcd85ab404262522fa)",
+ "glory-render 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
  "glory-ui",
 ]
 
@@ -2456,16 +2456,16 @@ source = "git+https://github.com/glory-rs/glory?rev=4803e99456b1a37d1425521e12af
 [[package]]
 name = "glory-style"
 version = "0.15.0"
-source = "git+https://github.com/glory-rs/glory?rev=ca5b5e9130e87b3e7a2dffbcd85ab404262522fa#ca5b5e9130e87b3e7a2dffbcd85ab404262522fa"
+source = "git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627#e371fb4f397399ee972cb50786425694359f8627"
 
 [[package]]
 name = "glory-ui"
 version = "0.15.0"
-source = "git+https://github.com/glory-rs/glory?rev=ca5b5e9130e87b3e7a2dffbcd85ab404262522fa#ca5b5e9130e87b3e7a2dffbcd85ab404262522fa"
+source = "git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627#e371fb4f397399ee972cb50786425694359f8627"
 dependencies = [
  "glory-core",
- "glory-render 0.15.0 (git+https://github.com/glory-rs/glory?rev=ca5b5e9130e87b3e7a2dffbcd85ab404262522fa)",
- "glory-style 0.15.0 (git+https://github.com/glory-rs/glory?rev=ca5b5e9130e87b3e7a2dffbcd85ab404262522fa)",
+ "glory-render 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
+ "glory-style 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
 ]
 
 [[package]]
@@ -2477,7 +2477,7 @@ dependencies = [
  "base64 0.23.1",
  "glory-core",
  "glory-html",
- "glory-render 0.15.0 (git+https://github.com/glory-rs/glory?rev=ca5b5e9130e87b3e7a2dffbcd85ab404262522fa)",
+ "glory-render 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
  "glory-ui",
  "serde",
  "serde_json",
@@ -3346,7 +3346,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f3bbfca0f279b524ae7a9d47102e6d1175997d95ff5093f29cbaa0e266905c83"
 dependencies = [
  "glory",
- "glory-style 0.15.0 (git+https://github.com/glory-rs/glory?rev=ca5b5e9130e87b3e7a2dffbcd85ab404262522fa)",
+ "glory-style 0.15.0 (git+https://github.com/glory-rs/glory?rev=e371fb4f397399ee972cb50786425694359f8627)",
  "libm",
  "spade",
 ]

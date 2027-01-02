@@ -7,6 +7,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod native;
 use super::glitty::Grid;
 use super::terminal_colors;
 use crate::i18n::desktop as i18n;
@@ -90,6 +91,7 @@ pub struct SessionState {
 }
 #[derive(Clone, Default)]
 pub struct TerminalState {
+    native_focus: Option<(glory::render::NodeId, u32)>,
     pub(crate) groups: window_tabs::Groups,
     active: SessionState,
     background: Vec<SessionState>,
@@ -1737,17 +1739,7 @@ fn page(ui: Ui, window: u32) -> impl Widget {
                 view()
                     .class("terminal-surface")
                     .fill(when(state.with(|s| s.native_tick.is_some()), move || {
-                        text()
-                            .class("terminal-owned-surface")
-                            .content(state.map(move |s| {
-                                s.terminal
-                                    .groups
-                                    .selected(window)
-                                    .and_then(|id| s.terminal.session(id))
-                                    .and_then(|session| session.grid.as_ref())
-                                    .map(Grid::frame_text)
-                                    .unwrap_or_default()
-                            }))
+                        native::surface(ui.clone(), window)
                     }))
                     .name(i18n::bind(state.map(|_state| {
                         #[cfg(windows)]

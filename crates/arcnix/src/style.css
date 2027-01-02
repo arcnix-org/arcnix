@@ -63,7 +63,21 @@
 .queue-job{flex:none;min-width:0}.transfer-details-toggle{display:inline-flex!important;align-items:center;justify-content:center;flex:none!important;width:18px!important;min-width:18px!important;min-height:24px!important;height:24px!important;padding:0!important;border:0!important;background:transparent!important;color:var(--muted)!important;line-height:0!important}.transfer-details{display:flex;flex-direction:column;gap:0;flex:none;min-width:0;padding:0 12px 5px 40px;border-bottom:1px solid var(--line);background:var(--bg)}.transfer-files-summary,.transfer-files-empty{padding:5px 0;font-size:var(--font-small);color:var(--muted);line-height:1.4}.transfer-files-summary:empty{display:none}.transfer-file-row{display:grid!important;grid-template-columns:minmax(80px,1fr) 96px 116px minmax(115px,155px) 42px;align-items:center;gap:12px;min-width:0;min-height:28px;padding:4px 0;border-top:1px solid var(--line);font-size:var(--font-small);line-height:1.4}.transfer-file-path{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.transfer-file-progress-content{min-width:0;max-width:120px}.transfer-file-status{min-width:0;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.transfer-file-bytes,.transfer-file-percent{min-width:0;text-align:right;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.activity-dock:not(.collapsed):has(.transfer-details){height:min(45vh,420px)}@media(max-width:1050px){.transfer-details{padding-left:20px}.transfer-file-row{grid-template-columns:minmax(60px,1fr) 80px 100px 130px 40px;gap:8px}}@media(max-width:850px){.transfer-file-row{grid-template-columns:minmax(70px,1fr) 60px 92px 40px;gap:3px 8px;padding-block:4px}.transfer-file-path{grid-column:1/3;grid-row:1}.transfer-file-status{grid-column:3/5;grid-row:1;text-align:right}.transfer-file-progress-content{grid-column:1;grid-row:2}.transfer-file-bytes{grid-column:2/4;grid-row:2}.transfer-file-percent{grid-column:4;grid-row:2}}
 .keyboard-navigation .file-row:focus-within{outline:1px solid var(--line-hover);outline-offset:-1px}
 
-.terminal-module{display:flex;flex-direction:column;flex:1;min-height:0;min-width:0;background:var(--surface);border:1px solid var(--line);border-radius:7px;overflow:hidden}.terminal-toolbar{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--line);flex:none}.terminal-heading{font-size:var(--font-body);font-weight:600}.terminal-status{flex:1;min-width:0;color:var(--muted);font-size:var(--font-small)}.terminal-input-bridge,.terminal-state,.terminal-packets{display:none!important}.terminal-surface{flex:1;min-height:160px;min-width:0;overflow:hidden;padding:10px}.terminal-owned-surface{width:100%;height:100%;min-width:0}.terminal-error{padding:8px 12px;background:#342c21;color:#dbc6a0;font-size:var(--font-small);white-space:pre-wrap}.terminal-hint{font-size:var(--font-small);color:var(--muted);padding:6px 12px;border-top:1px solid var(--line);flex:none}
+.terminal-module{display:flex;flex-direction:column;flex:1;min-height:0;min-width:0;background:var(--surface);border:1px solid var(--line);border-radius:7px;overflow:hidden}.terminal-toolbar{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--line);flex:none}.terminal-heading{font-size:var(--font-body);font-weight:600}.terminal-status{flex:1;min-width:0;color:var(--muted);font-size:var(--font-small)}.terminal-input-bridge,.terminal-state,.terminal-packets{display:none!important}.terminal-surface{flex:1;min-height:160px;min-width:0;overflow:hidden;padding:10px}.terminal-owned-surface{width:100%;height:100%;min-width:0}
+.terminal-native { display:block; position:relative; overflow:hidden; white-space:pre; outline:none; cursor:text; }
+.terminal-native-measure, .terminal-native-run, .terminal-native-cursor { position:absolute; pointer-events:none; width:max-content; white-space:pre; }
+.terminal-native-measure { opacity:0; }
+.terminal-native-cursor { background:currentColor; opacity:.55; }
+.terminal-native:not(:focus) .terminal-native-cursor { background:none; border:1px solid currentColor; }
+.terminal-native:focus .cursor-underline { background:none; border-bottom:2px solid currentColor; }
+.terminal-native:focus .cursor-bar { background:none; border-left:2px solid currentColor; }
+.term-bold { font-weight:bold; }
+.term-italic { font-style:italic; }
+.term-dim { opacity:.65; }
+.term-underline { text-decoration:underline; }
+.term-strike { text-decoration:line-through; }
+.term-underline.term-strike { text-decoration:underline line-through; }
+.terminal-error{padding:8px 12px;background:#342c21;color:#dbc6a0;font-size:var(--font-small);white-space:pre-wrap}.terminal-hint{font-size:var(--font-small);color:var(--muted);padding:6px 12px;border-top:1px solid var(--line);flex:none}
 /* Application rail, contextual navigation, and server-scoped workspace. */
 .theme-dark{--bg:#111923;--surface:#17212e;--raised:#202d3e;--input:#111b28;--line:#293647;--text:#e2eaf4;--muted:#92a3b9;--faint:#667b95;--accent:#78adf4;--accent-bg:#263e5d;--nav-bg:#141e2b;--rail-bg:#0c1521}
 .theme-light{--bg:#f5f7fb;--surface:#fff;--raised:#edf2f9;--input:#fff;--line:#dfe5ef;--file-row-line:#edf1f6;--text:#233248;--muted:#687a92;--faint:#8796aa;--accent:#3d73ba;--accent-bg:#e7effd;--nav-bg:#f4f7fc;--rail-bg:#edf2f9}
@@ -307,6 +321,11 @@ input.sapid-text-field:disabled { color: var(--muted); cursor: default; }
 .resource-trend-ticks { display: flex; flex-direction: column; justify-content: space-between; align-items: flex-end; padding-block: 12px 30px; white-space: nowrap; }
 .resource-trend-ticks > * { line-height: 0; }
 .resource-trend-series { flex: 1; min-width: 0; position: relative; }
+/* Kartis uses a 196-unit view box with a plot from y=12 to y=166. */
+.resource-trend-guide { position:absolute; top:calc(100% * 12 / 196); bottom:calc(100% * 30 / 196); border-left:1px dashed var(--muted); pointer-events:none; }
+.resource-trend-series .resource-trend-tooltip { top:0; }
+.resource-trend-series .inspect-left { left:0; }
+.resource-trend-series .inspect-right { right:0; }
 .resource-trend-image { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill; }
 .resource-trend-series > .resource-trend-empty { position: absolute; inset: 0; display: grid; place-items: center; }
 .resource-trend-times { position: absolute; inset: auto 0 0; display: flex; justify-content: space-between; }

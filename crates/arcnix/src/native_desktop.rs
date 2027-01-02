@@ -363,6 +363,9 @@ pub(super) fn run(
             renderer.invalidate();
         }
     })?;
+    let keys = ui.clone();
+    window
+        .on_focused_view_key(move |from, key, text| terminal::native::key(&keys, from, key, text));
     window.mount(root)?;
     servers::detect_default_ssh_import(&ui);
     let mut desktop = Desktop {
