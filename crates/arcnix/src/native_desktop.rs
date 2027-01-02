@@ -2,7 +2,7 @@
 //! physical child-window region. Parked sessions keep their child views hidden.
 use std::task::{Wake, Waker};
 
-use WorkspacePage::{Files, Monitor, PgAdmin, Settings};
+use WorkspacePage::{AppCenter, Files, Monitor, PgAdmin, Settings};
 use glory::apace::shell::{Shell, WindowApp, WindowAttributes};
 use glory::style::Length::Px;
 use glory::style::Style;
@@ -12,7 +12,7 @@ use wingy::window::Window;
 
 use super::*;
 
-const APPS: [WorkspacePage; 4] = [Files(0), Monitor, PgAdmin, Settings];
+const APPS: [WorkspacePage; 5] = [Files(0), Monitor, PgAdmin, Settings, AppCenter];
 type Frames = [Rect; APPS.len()];
 const SIDEBAR: f64 = 208.;
 const DOCK: f64 = 76.;
@@ -22,7 +22,7 @@ const MENU: Rect = Rect {
     x: SIDEBAR + 16.,
     y: 20.,
     w: 256.,
-    h: 256.,
+    h: 300.,
 };
 
 pub(super) fn window() -> std::result::Result<WindowApp, Box<dyn std::error::Error>> {
@@ -127,6 +127,12 @@ impl Layout {
                     y: 104.,
                     w: 560.,
                     h: 534.,
+                },
+                Rect {
+                    x: 298.,
+                    y: 78.,
+                    w: 638.,
+                    h: 496.,
                 },
             ],
         }
@@ -514,25 +520,25 @@ fn screen(ui: Ui, layout: Cage<Layout>) -> impl Widget {
                     frame(ui.clone(), layout, 0, files(ui.clone())),
                     frame(ui.clone(), layout, 1, monitor(ui.clone())),
                     frame(ui.clone(), layout, 2, pgadmin_ui::page(ui.clone())),
-                    frame(ui.clone(), layout, 3, preferences(ui)),
+                    frame(ui.clone(), layout, 3, preferences(ui.clone())),
+                    when(
+                        state.map(|s| {
+                            s.local_desktop.is_none() && s.workbench.window_visible(AppCenter)
+                        }),
+                        move || frame(ui.clone(), layout, 4, software::native_packages(ui.clone())),
+                    ),
                     when(layout.map(|l| l.menu), move || {
                         let ui = menu.clone();
                         col().class("app-menu").style(MENU.style()).fill((
                             text()
                                 .class("title")
                                 .content(state.map(server_desktop::selected_name)),
-                            menu_item(ui.clone(), layout, 0),
-                            menu_item(ui.clone(), layout, 1),
-                            menu_item(ui.clone(), layout, 2),
-                            menu_item(ui, layout, 3),
+                            launchers(ui, layout, true),
                         ))
                     }),
                     row().class("dock").fill((
                         action("Menu", move || layout.revise(|l| l.menu = !l.menu)),
-                        launcher(launch.clone(), layout, 0),
-                        launcher(launch.clone(), layout, 1),
-                        launcher(launch.clone(), layout, 2),
-                        launcher(launch, layout, 3),
+                        launchers(launch, layout, false),
                     )),
                 ))
             })
@@ -547,28 +553,34 @@ fn screen(ui: Ui, layout: Cage<Layout>) -> impl Widget {
         ))
 }
 
-fn menu_item(ui: Ui, layout: Cage<Layout>, i: usize) -> impl Widget {
-    action(server_desktop::app_label(APPS[i]), move || {
-        layout.revise(|l| l.menu = false);
-        ui.open_desktop_app(APPS[i]);
-    })
-}
-
-fn launcher(ui: Ui, layout: Cage<Layout>, i: usize) -> impl Widget {
-    let page = APPS[i];
-    button()
-        .class(ui.state.map(move |s| {
-            if s.workbench.window_visible(page) {
-                "running".to_owned()
-            } else {
-                "launcher".to_owned()
-            }
-        }))
-        .label(i18n::bind(server_desktop::app_label(page)))
-        .on(activate, move |_| {
-            layout.revise(|l| l.menu = false);
-            ui.open_desktop_app(page);
+fn launchers(ui: Ui, layout: Cage<Layout>, menu: bool) -> impl Widget {
+    let apps = ui
+        .state
+        .map(|s| {
+            let available = server_desktop::available_apps(s);
+            APPS.into_iter()
+                .filter(|p| available.contains(p))
+                .collect::<Vec<_>>()
         })
+        .with_partial_eq();
+    each(apps).key(index).children(move |item| {
+        let page = item.value.get();
+        let ui = ui.clone();
+        button()
+            .class(ui.state.map(move |s| {
+                if !menu && s.workbench.window_visible(page) {
+                    "running"
+                } else {
+                    "launcher"
+                }
+                .to_owned()
+            }))
+            .label(i18n::bind(server_desktop::app_label(page)))
+            .on(activate, move |_| {
+                layout.revise(|l| l.menu = false);
+                ui.open_desktop_app(page);
+            })
+    })
 }
 
 fn frame(ui: Ui, layout: Cage<Layout>, i: usize, content: impl Widget + 'static) -> impl Widget {

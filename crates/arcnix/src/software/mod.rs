@@ -13,6 +13,8 @@ pub(crate) mod port_forwarding_ui;
 pub(crate) mod redis_ui;
 pub(crate) mod software_install_ui;
 
+#[cfg(all(windows, feature = "native-desktop"))]
+pub(crate) use package_browser::native_packages;
 pub(crate) use package_browser::{
     Event, SoftwareState, apply_server_reply, event, on_connection_lost, packages,
 };

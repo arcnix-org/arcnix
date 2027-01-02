@@ -16,7 +16,7 @@ button:hover,button:focus {background:#c5e4ee;}
 .welcome {position:absolute; left:208px; top:0; right:0; bottom:0; align-items:center; justify-content:center; gap:12px; color:white;}
 .heading {font-size:34px; font-weight:600;}
 .dock {position:absolute; left:208px; bottom:16px; right:0; flex-direction:row; justify-content:center; gap:8px;}
-.dock button {padding:12px 22px; background:#18334a; color:white;}
+.dock button {padding:12px 15px; background:#18334a; color:white;}
 .dock button:hover,.dock .running {background:#fff; color:#10515d;}
 .frame {position:absolute; background:#fff; overflow:hidden; box-shadow:0 10px 26px #0a263943;}
 .layer-0 {z-index:1;} .layer-1 {z-index:2;} .layer-2 {z-index:3;}
@@ -78,3 +78,13 @@ button:hover,button:focus {background:#c5e4ee;}
 .dark .stat {background:#173f48; color:#b5f0e8;}
 .dark .count {color:#adcad9;}
 .dark .form-error {color:#ffabab;}
+.layer-4 {z-index:5;}
+.packages,.software-toolbar,.package {display:flex; flex-direction:column; gap:8px; flex-shrink:0;}
+.packages {height:100%; min-height:0; padding:12px 16px; overflow:auto;}
+.software-toolbar {flex-direction:row; flex-wrap:wrap; align-items:center;}
+.software-search {flex:1; min-width:130px;}
+.packages .listing {min-height:100px;}
+.package {padding:10px; gap:4px; background:#edf3f7; border-radius:6px;}
+.software-error {color:#ab2424;}
+.dark .package,.dark .software-search {background:#24384c; color:#edf6fa;}
+.dark .software-error {color:#ffabab;}

@@ -265,6 +265,8 @@ SSH 配置文件路径	SSH configuration file
 系统识别失败	System detection failed
 {} · {} 项	{} · {} items
 已安装软件	Installed packages
+已安装软件 · 1 项	Installed packages · 1 item
+搜索结果 · 1 项	Search results · 1 item
 搜索结果	Search results
 已安装软件 · 仅显示前 {} 项	Installed packages · Showing only the first {} items
 搜索结果 · 仅显示前 {} 项，请缩小搜索范围	Search results · Showing only the first {} items. Narrow your search.

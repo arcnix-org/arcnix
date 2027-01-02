@@ -262,15 +262,17 @@ fn apt_read(query: Option<String>) -> Action {
     }
 }
 
+fn has_pager(s: &State) -> bool {
+    s.software.cursor.is_some() && software_source(s) == Source::Native(PackageManager::Apt)
+}
+
 fn pager(ui: Ui) -> impl Widget {
     let state = ui.state;
     let back = ui.clone();
     let next = ui.clone();
     row()
         .class(state.map(|s| {
-            if s.software.cursor.is_some()
-                && software_source(s) == Source::Native(PackageManager::Apt)
-            {
+            if has_pager(s) {
                 "software-toolbar".to_string()
             } else {
                 "hidden".to_string()
@@ -295,12 +297,118 @@ fn pager(ui: Ui) -> impl Widget {
         ))
 }
 
-fn package_page(ui: Ui) -> impl Widget {
+fn query_controls(ui: Ui) -> impl Widget {
     let state = ui.state;
-    let detect = ui.clone();
     let search = ui.clone();
     let enter = ui.clone();
     let installed = ui.clone();
+    fragment((
+        input()
+            .name(i18n::bind("搜索软件包"))
+            .semantics(Some(Box::new(Semantics {
+                placeholder: Some(i18n::translate("软件包名称，如 nginx、git、curl")),
+                ..Default::default()
+            })))
+            .class("software-search")
+            .value(state.map(|s| s.software.query.clone()))
+            .enabled(state.map(ready))
+            .on(value_changed, move |e| {
+                if let glory::ui::Event::ValueChanged { value, .. } = e {
+                    state.revise(|s| s.software.query = value);
+                }
+            })
+            .on(commit, move |e| {
+                if let glory::ui::Event::Commit { value, .. } = e {
+                    enter.state.revise(|s| s.software.query = value);
+                    enter.software_search();
+                }
+            }),
+        sapid::button()
+            .class("button primary")
+            .label(i18n::bind("搜索"))
+            .enabled(state.map(ready))
+            .on_press(move || search.software_search()),
+        sapid::button()
+            .class("button")
+            .label(i18n::bind("已安装"))
+            .enabled(state.map(ready))
+            .on_press(move || installed.software_installed()),
+    ))
+}
+
+fn package_status(state: Cage<State>) -> impl Widget {
+    fragment((
+        text()
+            .class("software-status")
+            .content(i18n::bind(state.map(|s| {
+                if s.software.pending.is_some() && s.software.cursor.is_some() {
+                    "正在加载…".into()
+                } else {
+                    s.software.status.clone()
+                }
+            }))),
+        text()
+            .class(state.map(|s| {
+                if s.software.error.is_empty() {
+                    "hidden"
+                } else {
+                    "software-error"
+                }
+                .to_string()
+            }))
+            .content(i18n::bind(state.map(|s| s.software.error.clone()))),
+    ))
+}
+
+fn environment_label(state: Cage<State>) -> impl Widget {
+    text().content(i18n::bind(state.map(|s| {
+        s.software
+            .environment
+            .as_ref()
+            .map(|e| format!("{}  ·  {}", e.distribution, e.manager.label()))
+            .unwrap_or_else(|| "尚未识别系统".into())
+    })))
+}
+
+#[cfg(all(windows, feature = "native-desktop"))]
+pub(crate) fn native_packages(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    let detect = ui.clone();
+    col().class("packages").fill((
+        row().class("software-toolbar").fill((
+            environment_label(state),
+            text().class("count").content(i18n::bind("只读")),
+            button()
+                .label(i18n::bind("重新识别系统"))
+                .enabled(state.map(can_detect))
+                .on(activate, move |_| detect.software_detect()),
+        )),
+        row()
+            .class("software-toolbar")
+            .fill(query_controls(ui.clone())),
+        package_status(state),
+        when(state.map(has_pager), move || pager(ui.clone())),
+        col().class("listing").fill(
+            each(state.map(|s| s.software.packages.clone()).with_partial_eq())
+                .key(|pkg| pkg.name.clone())
+                .children(|item| {
+                    let pkg = item.value;
+                    col().class("package").fill((
+                        text()
+                            .class("caption")
+                            .content(pkg.map(|p| format!("{}   {}", p.name, p.version))),
+                        text()
+                            .class("count")
+                            .content(pkg.map(|p| p.summary.clone())),
+                    ))
+                }),
+        ),
+    ))
+}
+
+fn package_page(ui: Ui) -> impl Widget {
+    let state = ui.state;
+    let detect = ui.clone();
     let refresh = ui.clone();
     col().class("package-source-page").fill((
         row().class("software-heading").fill((
@@ -325,20 +433,11 @@ fn package_page(ui: Ui) -> impl Widget {
             ))
         }),
         when(state.map(|s| s.connected), move || {
-            let search = search.clone();
-            let enter = enter.clone();
-            let installed = installed.clone();
             let refresh = refresh.clone();
             let table_ui = ui.clone();
             col().class("software-connected").fill((
                 row().class("software-environment").fill((
-                    text().content(i18n::bind(state.map(|s| {
-                        s.software
-                            .environment
-                            .as_ref()
-                            .map(|e| format!("{}  ·  {}", e.distribution, e.manager.label()))
-                            .unwrap_or_else(|| "尚未识别系统".into())
-                    }))),
+                    environment_label(state),
                     text().class("subtle").content(i18n::bind(state.map(|s| {
                         s.software
                             .environment
@@ -359,61 +458,14 @@ fn package_page(ui: Ui) -> impl Widget {
                     }))),
                 )),
                 row().class("software-toolbar").fill((
-                    input()
-                        .name(i18n::bind("搜索软件包"))
-                        .semantics(Some(Box::new(Semantics {
-                            placeholder: Some(i18n::translate("软件包名称，如 nginx、git、curl")),
-                            ..Default::default()
-                        })))
-                        .class("software-search")
-                        .value(state.map(|s| s.software.query.clone()))
-                        .enabled(state.map(ready))
-                        .on(value_changed, move |e| {
-                            if let glory::ui::Event::ValueChanged { value, .. } = e {
-                                state.revise(|s| s.software.query = value);
-                            }
-                        })
-                        .on(commit, move |e| {
-                            if let glory::ui::Event::Commit { value, .. } = e {
-                                enter.state.revise(|s| s.software.query = value);
-                                enter.software_search();
-                            }
-                        }),
-                    sapid::button()
-                        .class("button primary")
-                        .label(i18n::bind("搜索"))
-                        .enabled(state.map(ready))
-                        .on_press(move || search.software_search()),
-                    sapid::button()
-                        .class("button")
-                        .label(i18n::bind("已安装"))
-                        .enabled(state.map(ready))
-                        .on_press(move || installed.software_installed()),
+                    query_controls(table_ui.clone()),
                     sapid::button()
                         .class("button")
                         .label(i18n::bind("更新软件源索引"))
                         .enabled(state.map(|s| ready(s) && !scripts_ui::busy(s)))
                         .on_press(move || refresh.software_preview(PackageAction::RefreshIndex)),
                 )),
-                text()
-                    .class("software-status")
-                    .content(i18n::bind(state.map(|s| {
-                        if s.software.pending.is_some() && s.software.cursor.is_some() {
-                            "正在加载…".into()
-                        } else {
-                            s.software.status.clone()
-                        }
-                    }))),
-                text()
-                    .class(state.map(|s| {
-                        if s.software.error.is_empty() {
-                            "hidden"
-                        } else {
-                            "software-error"
-                        }
-                        .to_string()
-                    }))
-                    .content(i18n::bind(state.map(|s| s.software.error.clone()))),
+                package_status(state),
                 pager(table_ui.clone()),
                 package_table(table_ui),
             ))

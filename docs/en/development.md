@@ -22,6 +22,10 @@ cargo test --locked -p arcnix --features native-desktop --bin arcnix apace_child
 
 Use a separate profile to add and edit an SSH server. Search by group, host and tag, clear the filter and open This computer or a saved SSH server. Launch Files and Monitor from the dock, drag the title bars, resize from the lower right and check that overlapping windows rise on click. Files offers read-only navigation in pages of 100 entries. Check CPU, memory, network rates and disk usage in Monitor. Refresh manually and allow two samples for network rates. Check the Arcnix process tree for zero WebView2 children.
 
+In Settings, switch language and theme. Change the default resource refresh interval and check that toggling Show hidden files updates both the list and its page count. Restart with the same profile to verify the saved preferences. Server-specific refresh intervals still take precedence.
+
+On SSH desktops, App Center provides read-only package queries. Check the detected package manager, search for a package and open Installed. Use the regular desktop to install, update or remove packages.
+
 On an SSH session, open pgAdmin and start the PostgreSQL tunnel. Only a running backend creates the child WebView2. Cover it with Files and the application menu, switch sessions, minimize and restore. Repeat across monitors with different DPI. The ignored test requires an interactive Windows desktop with GPU and WebView2. It exercises the child host and clipping using a reserved loopback port. Database login needs a live server.
 
 This preview uses in-memory window positions and the bundled Tide wallpaper. Use the regular desktop for file transfers, Terminal, Code and other apps.
